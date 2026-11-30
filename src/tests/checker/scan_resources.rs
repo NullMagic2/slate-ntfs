@@ -7,6 +7,29 @@
 use super::*;
 
 #[test]
+fn freeze_startup_accepts_split_frames_and_rejects_broken_pipes() {
+    use std::os::fd::FromRawFd;
+    for frame in [FREEZE_READY, b"", b"fro", b"invalid"] {
+        let mut descriptors = [0; 2];
+        // SAFETY: pipe2 fills both descriptors; each successful descriptor is
+        // transferred exactly once to an owning File.
+        let (mut receiver, mut sender) = unsafe {
+            assert_eq!(libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC), 0);
+            (File::from_raw_fd(descriptors[0]), File::from_raw_fd(descriptors[1]))
+        };
+        let bytes = frame.to_vec();
+        let worker = std::thread::spawn(move || {
+            let split = bytes.len() / 2;
+            sender.write_all(&bytes[..split]).unwrap();
+            sender.write_all(&bytes[split..]).unwrap();
+        });
+        let result = wait_for_freeze(&mut receiver);
+        assert_eq!(result.is_ok(), frame == FREEZE_READY, "frame={frame:?}, result={result:?}");
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn force_offline_policy_never_enters_mounted_repair_pass() {
     // Deliberately invalid paths: an attempted snapshot, freeze, namespace
     // walk or repair cannot succeed. Forced mode must touch none of them.

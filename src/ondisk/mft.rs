@@ -34,6 +34,7 @@ pub mod attribute_layout {
     pub const FLAGS_OFFSET: usize = 12;
     pub const ID_OFFSET: usize = 14;
     pub const ID_END: usize = ID_OFFSET + core::mem::size_of::<u16>();
+    pub const RESIDENT_FLAGS_OFFSET: usize = 22;
     pub const FIRST_VCN_OFFSET: usize = 16;
     pub const LAST_VCN_OFFSET: usize = 24;
     pub const MAPPING_PAIRS_OFFSET: usize = 32;
@@ -598,7 +599,7 @@ impl<'a> Attribute<'a> {
         if self.nonresident {
             return Err(Error::InvalidAttribute);
         }
-        u8_at(self.data, 22)
+        u8_at(self.data, attribute_layout::RESIDENT_FLAGS_OFFSET)
     }
 
     pub fn data_size(&self) -> Result<u64> {

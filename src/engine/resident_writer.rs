@@ -12,7 +12,7 @@ use super::metadata_tx::read_target;
 use super::mft::{Attribute, MftRecord, ATTR_BITMAP, ATTR_DATA};
 use super::upcase::{UpcaseTable, UPCASE_BYTES};
 use super::volume::{ReadAt, Volume};
-use super::volume_info::{VolumeInfo, VOLUME_IS_DIRTY};
+use super::volume_info::{VolumeInfo, VOLUME_FULL_CHECK_REQUIRED, VOLUME_IS_DIRTY};
 use super::write_plan::{map_metadata, plan_nonresident_overwrite, METADATA_MAP_BYTES};
 use super::{Error, Result};
 
@@ -239,6 +239,7 @@ impl Writer {
         let log = &self.log;
         volume.read_attribute(data, 0, other)?;
         let mut reset_clean_log = false;
+        let mut reset_checkpoint_page = None;
         let mut clean_head = 0;
         let resume_lsn = if other.iter().all(|b| *b == 0xff) {
             // A never-used journal is blank throughout. Read it in large
@@ -260,14 +261,14 @@ impl Writer {
             let identical = other == &upcase[..4096];
             let a = RestartPage::parse(other, 512)?;
             let b = RestartPage::parse(&mut upcase[..4096], 512)?;
-            if a.chkdsk_marker && b.chkdsk_marker {
-                // A checker verified the volume and voided the log history.
-                // Start the log over above its marker, as Windows does at mount.
-                if a.current_lsn != b.current_lsn {
+            if super::logfile::classify_restart_pair(Ok(a), Ok(b)) == super::logfile::LogState::CheckedVolume {
+                if a.checked_marker_lsn.is_none() && a.log_bytes != log_bytes {
                     return Err(Error::InvalidLog);
                 }
+                // A checker verified the volume and voided the log history.
+                // Start the log over above its marker, as Windows does at mount.
                 reset_clean_log = true;
-                clean_head = a.current_lsn;
+                clean_head = a.current_lsn.max(b.current_lsn);
                 None
             } else {
                 let restart = if a.current_lsn >= b.current_lsn { a } else { b };
@@ -301,13 +302,21 @@ impl Writer {
                 } else {
                     false
                 };
-                if own_checkpoint {
+                let resumable_checkpoint = own_checkpoint
+                    && restart.client.is_some_and(|client| client.index == 0 && client.sequence == 0)
+                    && reserve_resident(restart).is_ok();
+                if resumable_checkpoint {
                     Some(restart.current_lsn)
                 } else {
-                    if !clean_pair
-                        || restart.system_page_bytes != 4096
-                        || restart.log_page_bytes != 4096
-                        || !matches!((restart.major_version, restart.minor_version), (1, 1) | (2, 0))
+                    if own_checkpoint {
+                        reset_checkpoint_page =
+                            Some(empty_checkpoint_offset(restart)? / LOG_PAGE_BYTES * LOG_PAGE_BYTES);
+                    }
+                    if !own_checkpoint
+                        && (!clean_pair
+                            || restart.system_page_bytes != 4096
+                            || restart.log_page_bytes != 4096
+                            || !matches!((restart.major_version, restart.minor_version), (1, 1) | (2, 0)))
                     {
                         rejection("journal requires recovery or has unsupported restart-page geometry/version");
                         return Err(Error::Unsupported);
@@ -386,7 +395,7 @@ impl Writer {
                 return Err(Error::InvalidRecord);
             }
         }
-        let bits = (64 - log_bytes.leading_zeros()) - 3;
+        let bits = u64::BITS - sequence_bits_for_log(log_bytes);
         if resume_lsn.is_some_and(|lsn| lsn < max_lsn) {
             return Err(Error::InvalidLog);
         }
@@ -394,7 +403,14 @@ impl Writer {
         if generation > u64::MAX >> bits {
             return Err(Error::Overflow);
         }
-        let first_lsn = resume_lsn.unwrap_or((generation << bits) | ((4 * 4096 + 64) / 8));
+        let mut first_page = log_page_layout::LEGACY_FIRST_RECORD_PAGE as u64 * LOG_PAGE_BYTES;
+        if reset_checkpoint_page == Some(first_page) {
+            first_page += LOG_PAGE_BYTES;
+        }
+        let first_lsn = resume_lsn.unwrap_or(
+            (generation << bits)
+                | ((first_page + log_page_layout::RECORD_DATA_OFFSET as u64) / lfs_layout::LSN_OFFSET_UNIT_BYTES),
+        );
         self.boot = boot;
         self.log_bytes = log_bytes;
         self.volume = volume_offset;
@@ -426,18 +442,27 @@ impl Writer {
         let (payload, rest) = rest.split_at_mut(4096);
         if !self.resume_log {
             if self.reset_clean_log {
-                // No metadata has changed, and both original restart pages
-                // still certify clean shutdown. Remove obsolete records and
-                // tail copies before publishing our higher-generation head.
-                // A failure here leaves metadata untouched and admission can
-                // retry from the original clean pair. Never erase the pair.
-                // Each write covers as much of one piece as the buffer holds.
+                // Metadata is unchanged. Retain the checked authority or restart
+                // pair and empty checkpoint while erasing obsolete pages.
+                // Publish the higher-generation checkpoint only after flushing.
+                self.log.read(io, 0, page)?;
+                let preserved = RestartPage::parse(page, super::mft::FIXUP_STRIDE as u16)
+                    .ok()
+                    .and_then(|restart| empty_checkpoint_offset(restart).ok())
+                    .map(|offset| offset / LOG_PAGE_BYTES * LOG_PAGE_BYTES);
                 let blank = rest.len().min(MAX_WRITE) / LOG_PAGE as usize * LOG_PAGE as usize;
                 rest[..blank].fill(0xff);
                 let mut at = RESTART_PAIR_BYTES;
                 while at < self.log_bytes {
+                    if preserved == Some(at) {
+                        at += LOG_PAGE_BYTES;
+                        continue;
+                    }
                     let (physical, run) = self.log.span(at)?;
-                    let n = run.min(self.log_bytes - at).min(blank as u64);
+                    let mut n = run.min(self.log_bytes - at).min(blank as u64);
+                    if let Some(checkpoint) = preserved.filter(|&checkpoint| checkpoint > at && checkpoint < at + n) {
+                        n = checkpoint - at;
+                    }
                     io.write_at(physical, &rest[..n as usize])?;
                     at += n;
                 }
@@ -460,8 +485,11 @@ impl Writer {
                 },
                 rest,
             )?;
-            record_page(io, &self.log, Slot { offset: 4 * 4096, lsn: self.current_lsn }, &rest[..n], 0, page)?;
-            self.log.write(io, 4 * 4096, page)?;
+            let sequence_bits = sequence_bits_for_log(self.log_bytes);
+            let offset =
+                lsn_stream_offset(self.current_lsn, sequence_bits, self.log_bytes)? / LOG_PAGE_BYTES * LOG_PAGE_BYTES;
+            record_page(io, &self.log, Slot { offset, lsn: self.current_lsn }, &rest[..n], 0, page)?;
+            self.log.write(io, offset, page)?;
             io.flush()?;
             encode_initial_restart(page, self.log_bytes, self.current_lsn)?;
             write_restarts(io, &self.log, page)?;
@@ -641,12 +669,42 @@ impl Writer {
         Ok(())
     }
 
+    /// Retain confirmed scan damage across clean shutdown and idle parking.
+    /// The assessed serial binds the journaled update to this volume.
+    pub fn require_offline_check<I: WriteIo>(
+        &mut self,
+        io: &mut I,
+        expected_serial: u64,
+        scratch: &mut [u8],
+    ) -> Result<bool> {
+        if self.boot.serial_number != expected_serial {
+            return Err(Error::InvalidRecord);
+        }
+        if (!self.initialized && !self.parked) || self.failed || scratch.len() < SCRATCH_BYTES {
+            return Err(Error::Io);
+        }
+        let required = VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED;
+        if self.volume_flags & required == required {
+            return Ok(false);
+        }
+        self.resume(io, scratch)?;
+        let old = self.volume_flags | VOLUME_IS_DIRTY;
+        let new = old | required;
+        let result = self.publish_volume_flag(io, old, new, scratch).and_then(|()| self.checkpoint(io, scratch));
+        if result.is_err() {
+            self.failed = true;
+        } else {
+            self.volume_flags |= required;
+        }
+        result.map(|()| true)
+    }
+
     /// True once an error has ended the session; every later change is refused.
     pub fn failed(&self) -> bool {
         self.failed
     }
 
-    /// True while an idle session rests in the published clean state.
+    /// True while an idle session rests at its published checkpoint.
     pub fn parked(&self) -> bool {
         self.parked
     }
@@ -668,10 +726,9 @@ impl Writer {
         self.current_lsn
     }
 
-    /// Publish the clean state of an idle session without ending it, so an
-    /// unplugged idle volume needs no recovery. The caller guarantees that
-    /// no file is open for writing. This is the unmount sequence; resume is
-    /// the matching mount sequence.
+    /// Publish an idle checkpoint without ending the session. Confirmed
+    /// offline-check requests retain their dirty flag. The caller guarantees
+    /// no file is open for writing; resume uses the matching mount sequence.
     pub fn park<I: WriteIo>(&mut self, io: &mut I, scratch: &mut [u8]) -> Result<()> {
         if self.parked {
             return Ok(());
@@ -699,23 +756,34 @@ impl Writer {
 }
 
 fn empty_checkpoint_offset(restart: RestartPage) -> Result<u64> {
-    reserve_resident(restart)?;
     let client = restart.client.ok_or(Error::InvalidLog)?;
-    if client.index != 0 || client.sequence != 0 || restart.chkdsk_marker {
+    if restart.chkdsk_marker
+        || restart.system_page_bytes != LOG_PAGE_BYTES as u32
+        || restart.log_page_bytes != LOG_PAGE_BYTES as u32
+        || restart.record_data_offset != log_page_layout::RECORD_DATA_OFFSET as u16
+        || !matches!(
+            (restart.major_version, restart.minor_version),
+            (log_page_layout::VERSION_LEGACY, log_page_layout::MINOR_LEGACY)
+                | (log_page_layout::VERSION_CURRENT, log_page_layout::MINOR_CURRENT)
+        )
+        || client.oldest_lsn != restart.current_lsn
+        || client.restart_lsn != restart.current_lsn
+    {
         return Err(Error::Unsupported);
     }
-    lsn_stream_offset(restart.current_lsn, restart.sequence_bits, restart.log_bytes)
+    super::replay::LogWindow::new(restart)?.offset(restart.current_lsn)
 }
 fn validate_empty_checkpoint(page: &mut [u8], restart: RestartPage, at: u64) -> Result<()> {
-    let page = RecordPage::parse(page, 512, 64)?;
+    let client = restart.client.ok_or(Error::InvalidLog)?;
+    let page = RecordPage::parse(page, super::mft::FIXUP_STRIDE as u16, restart.record_data_offset)?;
     if page.page_count != 1 || page.last_lsn != restart.current_lsn || page.last_end_lsn != restart.current_lsn {
         return Err(Error::InvalidLog);
     }
-    let record = page.contained_record_at((at % 4096) as usize)?;
+    let record = page.contained_record_at((at % LOG_PAGE_BYTES) as usize)?;
     if record.this_lsn != restart.current_lsn
-        || record.record_type != 2
-        || record.client_index != 0
-        || record.client_sequence != 0
+        || record.record_type != lfs_layout::CHECKPOINT_RECORD
+        || record.client_index != client.index
+        || record.client_sequence != client.sequence
     {
         return Err(Error::InvalidLog);
     }

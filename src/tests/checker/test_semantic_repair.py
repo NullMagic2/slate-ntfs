@@ -1478,7 +1478,7 @@ def main():
                 run(CHECKER,'--repair-to',source,target,ok=False)
                 assert digest(source)==before and not target.exists()
                 print('PASS',case,'conflicting evidence refused, source unchanged',flush=True);continue
-            repair_args = ['--index-check=quick'] if case.endswith('-quick') else []
+            repair_args = ['--quick'] if case.endswith('-quick') else []
             run(CHECKER, *repair_args, '--repair-to', source, target)
             run(CHECKER, '--audit', target)
             assert digest(source)==before

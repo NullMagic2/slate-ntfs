@@ -17,6 +17,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests/support"))
 from ntfs_image import ROOT,CHECKER,run,u,put,attr,attrs,decode,protect,first_extent,operation,record,page,restart,digest
 
+PREPARE_TRANSACTION = 25
+COMMIT_TRANSACTION = 26
+FORGET_TRANSACTION = 27
+OPEN_ATTRIBUTE_TABLE_DUMP = 29
+ATTRIBUTE_NAMES_DUMP = 30
+DIRTY_PAGE_TABLE_DUMP = 31
+TRANSACTION_TABLE_DUMP = 32
+TRANSACTION_ACTIVE = 1
+TRANSACTION_PREPARED = 2
+
 def geometry(path):
     with path.open('rb') as f:
         boot=f.read(512); cluster=u(boot,11,2)*boot[13]; size=1<<-int.from_bytes(boot[64:65],'little',signed=True)
@@ -63,15 +73,20 @@ def write_log(path,g,specs,version=1,tail=False,group=False,checkpoint=None,tabl
         payload=bytearray(payload)
         if kind==2: put(payload,8,lsns[0],8)
         if tables and kind==2:
-            for field,index in ((16,0),(24,1),(32,3),(40,4)):
+            for field, code in ((16, OPEN_ATTRIBUTE_TABLE_DUMP), (24, ATTRIBUTE_NAMES_DUMP),
+                                (32, DIRTY_PAGE_TABLE_DUMP), (40, TRANSACTION_TABLE_DUMP)):
+                index = next(j for j, entry in enumerate(specs) if entry[-1] == 1 and u(entry[0], 0, 2) == code)
                 put(payload,field,lsns[index],8)
                 table_payload=specs[index][0]
                 put(payload,48+(field-16)//2,u(table_payload,6,2),4)
-        if tables and i in (3,4):
+        if tables and kind == 1 and u(payload, 0, 2) in (DIRTY_PAGE_TABLE_DUMP, TRANSACTION_TABLE_DUMP):
             start=u(payload,4,2)+24
-            if i==3: put(payload,start+24,lsns[2],8)
+            if u(payload, 0, 2) == DIRTY_PAGE_TABLE_DUMP:
+                put(payload,start+24,lsns[2],8)
             else:
-                for off in (8,16,24):put(payload,start+off,lsns[2],8)
+                previous = max(j for j in range(i) if specs[j][1] != 0)
+                put(payload, start + 8, lsns[2], 8)
+                for off in (16,24):put(payload,start+off,lsns[previous],8)
         if kind==1 and u(payload,0,2)==28: put(payload,u(payload,4,2)+24,lsns[i],8)
         raw=record(lsns[i],payload,tid,0 if prev<0 else lsns[prev],kind)
         put(raw,16,0 if undo<0 else lsns[undo],8)
@@ -138,6 +153,25 @@ def main():
                 run_case(d,base,f'repeated-v{version}-{commit}',lambda g:specs(g,commit),b'CCCC' if commit else b'AAAA',version=version)
             run_case(d,base,f'tail-v{version}',specs,b'CCCC',version=version,tail=True)
             run_case(d,base,f'group-v{version}',specs,b'CCCC',version=version,group=True)
+        def prepared(g, finish=None, reuse=False):
+            seq = specs(g, commit=False)
+            previous = len(seq) - 1
+            seq.append((op(PREPARE_TRANSACTION, undo_code=0), 24, previous, previous, 1))
+            if finish is not None:
+                previous = len(seq) - 1
+                undo = previous if finish == COMMIT_TRANSACTION else -1
+                seq.append((op(finish, undo_code=0), 24, previous, undo, 1))
+            if reuse:
+                seq.append((resident(g, b'CCCC', b'DDDD'), 24, -1, -1, 1))
+            return seq
+        for version in (1, 2):
+            run_case(d, base, f'prepared-v{version}', prepared, b'CCCC', version=version)
+            run_case(d, base, f'prepared-committed-v{version}',
+                     lambda g: prepared(g, COMMIT_TRANSACTION), b'CCCC', version=version)
+            run_case(d, base, f'prepared-forgotten-v{version}',
+                     lambda g: prepared(g, FORGET_TRANSACTION), b'CCCC', version=version)
+            run_case(d, base, f'prepared-reused-v{version}',
+                     lambda g: prepared(g, FORGET_TRANSACTION, True), b'CCCC', version=version)
         # Forget ends an epoch; the same numeric transaction ID starts anew.
         # Its undo-next must be zero, not a checkpoint record.
         def reused(g):
@@ -177,7 +211,7 @@ def main():
                     (op(24,undo_code=1),24,2,1,1),
                     (resident(g,b'BBBB',b'CCCC'),24,3,1,1)]
         run_case(d,base,'completed-top-level-action',top_level,b'BBBB')
-        def nonempty(g):
+        def nonempty(g, prepared=False, commit=True):
             def table(size,entries,slots=None):
                 b=bytearray(24+size*(slots or len(entries)));put(b,0,size,2);put(b,2,slots or len(entries),2);put(b,4,len(entries),2)
                 for i,e in enumerate(entries):b[24+i*size:24+i*size+len(e)]=e
@@ -189,15 +223,24 @@ def main():
             names=struct.pack('<HH',64,8)+'$I30'.encode('utf-16le')+b'\0\0'+bytes(4)
             dp=bytearray(40);put(dp,0,0xffffffff,4);put(dp,4,24,4);put(dp,8,1024,4);put(dp,12,1,4)
             loc=location(g,g['files']['winner.bin'][0]);put(dp,16,loc['vcn'],8);put(dp,32,loc['lcn'],8)
-            tx=bytearray(40);put(tx,0,0xffffffff,4);tx[4]=1
-            return [(op(29,redo=table(40,[o,root],128),undo_code=0),0,-1,-1,1),
-                    (op(30,redo=names,undo_code=0),0,-1,-1,1),
-                    (resident(g,b'AAAA',b'CCCC'),24,-1,-1,1),
-                    (op(31,redo=table(40,[dp]),undo_code=0),0,-1,-1,1),
-                    (op(32,redo=table(40,[tx]),undo_code=0),0,-1,-1,1),
-                    (checkpoint(),0,-1,-1,2),(op(26,undo_code=0),24,2,2,1)]
+            tx=bytearray(40);put(tx,0,0xffffffff,4);tx[4]=TRANSACTION_PREPARED if prepared else TRANSACTION_ACTIVE
+            seq = [(op(OPEN_ATTRIBUTE_TABLE_DUMP,redo=table(40,[o,root],128),undo_code=0),0,-1,-1,1),
+                    (op(ATTRIBUTE_NAMES_DUMP,redo=names,undo_code=0),0,-1,-1,1),
+                    (resident(g,b'AAAA',b'CCCC'),24,-1,-1,1)]
+            if prepared:
+                seq.append((op(PREPARE_TRANSACTION, undo_code=0), 24, 2, 2, 1))
+            previous = len(seq) - 1
+            seq.extend([(op(DIRTY_PAGE_TABLE_DUMP,redo=table(40,[dp]),undo_code=0),0,-1,-1,1),
+                        (op(TRANSACTION_TABLE_DUMP,redo=table(40,[tx]),undo_code=0),0,-1,-1,1),
+                        (checkpoint(),0,-1,-1,2)])
+            if commit:
+                seq.append((op(COMMIT_TRANSACTION, undo_code=0), 24, previous, previous, 1))
+            return seq
         for version in (1,2):
             run_case(d,base,f'checkpoint-spanning-v{version}',nonempty,b'CCCC',version=version,checkpoint=5,tables=True)
+            run_case(d, base, f'checkpoint-prepared-v{version}',
+                     lambda g: nonempty(g, prepared=True, commit=False), b'CCCC',
+                     version=version, checkpoint=6, tables=True)
     print('Advanced replay fixture suite passed.',flush=True)
 
 if __name__=='__main__':main()

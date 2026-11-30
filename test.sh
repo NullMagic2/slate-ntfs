@@ -41,6 +41,14 @@ No selector (or --list) lists choices without running tests. No implicit all.
   checker:recovery-copy      Authenticated DATA loss and publication resume
   checker:recovery-critical  Redundant boot/MFT recovery and authority refusal
   checker:recovery-encoded   Compressed loss, opaque ciphertext and low-space continuation
+  checker:checked-markers IMAGE OUTPUT  Checked-log authority and partial/dirty controls
+  checker:log-resize    Copy log sizing, allocation ownership and interruption controls
+  checker:log-resize-journal Durable resize/resume policies (ignored cases need SLATE_NTFS_TEST_BASE_IMAGE)
+  checker:online-scan  Snapshot protocol, resource controls and deferred queues
+  checker:spotfix-plan Spot-repair handler suites on dirty fixture copies (SLATE_SPOT_*)
+  checker:spotfix-commands Exported corruption streams and guarded full-repair dispatch
+  checker:spotfix-native Native log framing, acknowledgement and durable publication controls
+  checker:spotfix-surface Queued surface checks and archive-backed recovery/resume controls
   checker:cancellation Terminal confirmation and cooperative worker termination
   checker:status       Dirty status and checker CLI
   checker:capture      Read-only recovery-case capture
@@ -48,6 +56,10 @@ No selector (or --list) lists choices without running tests. No implicit all.
   boot:prompt          Optional fsck boot prompt unit tests
   writer:native        Native journaled resident writer
   writer:data          Copy-only data overwrite lab
+  writer:checked-markers Checked-log initialization, clean restart and interruption
+  writer:offline-check Retained dirty/full-check flags, park/resume and failure boundaries
+  writer:current-checkpoint Empty LFS 2.0 checkpoint handoff and interruption
+  writer:foreign-checkpoint Nonzero-client checkpoint handoff and interruption
   writer:lifecycle     Core creation/deletion on SLATE_LIFECYCLE_SOURCE copy
   writer:metadata [DIR] B-tree rename/move, native ACLs, $MFT growth, crash matrix (root)
   writer:namespace-safety DIR Direct-engine descendant-move refusal
@@ -84,6 +96,7 @@ No selector (or --list) lists choices without running tests. No implicit all.
   kernel:geometry-vm   Geometry, scattered metadata and full-volume deletion (--help)
   kernel:deletion-matrix-vm  Private VM: namespace, ACL, open-file and native storage deletion
   kernel:boot-repair-vm Scheduled repair, interruption/resume and NTFS root ordering
+  kernel:online-scan-vm Mounted snapshots, queued repair and block claims on private disks
   kernel:shutdown-vm   Isolated systemd logout/reboot/USB removal (--help for paths)
   kernel:reclaim-vm    Concurrent fsync/deletion and traced reclaim latency (--help)
   kernel:privileges DIR Explicit SACL/restore grants and default refusal
@@ -238,6 +251,28 @@ case "$selector" in
         export RUST_TEST_THREADS=1
         exec cargo test --manifest-path src/tools/Cargo.toml --lib --locked "$filter" "$@"
         ;;
+    checker:checked-markers) exec python3 src/tests/checker/test_checked_markers.py "$@" ;;
+    checker:log-resize) exec python3 src/tests/checker/test_log_resize.py "$@" ;;
+    checker:log-resize-journal)
+        exec cargo test --manifest-path src/tools/Cargo.toml --lib --locked recovery_io::log_resize_journal_tests:: "$@"
+        ;;
+    checker:spotfix-commands)
+        cargo test --lib --locked corruption:: "$@"
+        cargo test --manifest-path src/tools/Cargo.toml --lib --locked exported_ "$@"
+        ;;
+    checker:spotfix-native)
+        cargo test --lib --locked corruption::tests::native_ "$@"
+        cargo test --manifest-path src/tools/Cargo.toml --lib --locked recovery_io::index_repair_journal_tests::native_ "$@"
+        ;;
+    checker:spotfix-surface)
+        exec cargo test --manifest-path src/tools/Cargo.toml --lib --locked native_surface_ "$@"
+        ;;
+    checker:spotfix-plan)
+        exec cargo test --manifest-path src/tools/Cargo.toml --lib --locked spot_repair:: -- --ignored --nocapture --test-threads=1 "$@"
+        ;;
+    checker:online-scan)
+        cargo test --manifest-path src/tools/Cargo.toml --lib --locked checker::scan_resource_tests:: "$@"
+        exec cargo test --manifest-path src/tools/Cargo.toml --lib --locked forced_offline_queue_tests:: "$@" ;;
     checker:cancellation) exec cargo test --manifest-path src/tools/Cargo.toml --test cancellation --locked "$@" ;;
     checker:status) exec bash src/tests/checker/test_checkfs.sh "$@" ;;
     checker:capture) exec bash src/tests/checker/test_recovery_case.sh "$@" ;;
@@ -245,6 +280,10 @@ case "$selector" in
     boot:prompt) exec cargo test --manifest-path src/tools/Cargo.toml --bin fsck_ntfsrs --locked 'tests::' "$@" ;;
     writer:native) exec python3 src/tests/writer/test_native_writer.py "$@" ;;
     writer:data) exec bash src/tests/writer/test_write_lab.sh "$@" ;;
+    writer:foreign-checkpoint) exec cargo test --test writer_lifecycle --locked checked_markers::foreign_client_checkpoint "$@" ;;
+    writer:offline-check) exec cargo test --test writer_lifecycle --locked offline_check_request "$@" ;;
+    writer:current-checkpoint) exec cargo test --test writer_lifecycle --locked checked_markers::current_lfs_checkpoint "$@" ;;
+    writer:checked-markers) exec cargo test --test writer_lifecycle --locked checked_markers::checked_log_handoff "$@" ;;
     writer:lifecycle) exec cargo test --test writer_lifecycle --locked "$@" ;;
     writer:metadata) exec python3 src/tests/writer/test_metadata_writer.py "$@" ;;
     writer:namespace-safety) exec python3 src/tests/writer/test_namespace_safety.py "$@" ;;
@@ -299,6 +338,7 @@ case "$selector" in
     kernel:shutdown) exec python3 kernel/tests/test_kernel_shutdown.py "$@" ;;
     kernel:geometry-vm) exec python3 kernel/tests/test_geometry_vm.py "$@" ;;
     kernel:deletion-matrix-vm) exec python3 kernel/tests/test_deletion_matrix_vm.py "$@" ;;
+    kernel:online-scan-vm) exec python3 kernel/tests/test_online_scan_vm.py "$@" ;;
     kernel:shutdown-vm) exec python3 kernel/tests/test_shutdown_vm.py "$@" ;;
     kernel:boot-repair-vm) exec python3 kernel/tests/test_boot_repair_vm.py "$@" ;;
     kernel:reclaim-vm) exec python3 kernel/tests/test_reclaim_vm.py "$@" ;;

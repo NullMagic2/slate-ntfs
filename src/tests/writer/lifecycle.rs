@@ -15,6 +15,8 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
 };
 
+#[path = "checked_markers.rs"]
+mod checked_markers;
 #[path = "compressed_completion.rs"]
 mod compressed_completion;
 #[path = "concurrent_reclaim.rs"]
@@ -1311,6 +1313,82 @@ fn assert_volume_flags(image: &mut Image, boot: BootSector, expected: u16) {
         .read_exact_at(boot.mft_mirror_lcn * cluster_of(boot) + VOLUME_RECORD * record_of(boot) as u64, &mut raw)
         .unwrap();
     assert_eq!(VolumeInfo::from_record(&MftRecord::parse(&mut raw, 512).unwrap()).unwrap().flags, expected);
+}
+
+#[test]
+fn offline_check_request_survives_parking_and_clean_shutdown() {
+    use ntfs_rs::volume_info::{VOLUME_FULL_CHECK_REQUIRED, VOLUME_IS_DIRTY};
+    let source =
+        std::env::var("SLATE_LIFECYCLE_SOURCE").expect("Set SLATE_LIFECYCLE_SOURCE to a fresh disposable image");
+    let (mut image, path, boot) = open_copy(&source, "offline-check-request");
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    let mut writer = start(&mut image, boot, &mut scratch);
+    writer.require_offline_check(&mut image, boot.serial_number, &mut scratch).unwrap();
+    let flags = VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED;
+    assert_volume_flags(&mut image, boot, flags);
+    let before = (image.writes, image.flushes);
+    writer.require_offline_check(&mut image, boot.serial_number, &mut scratch).unwrap();
+    assert_eq!((image.writes, image.flushes), before);
+    writer.park(&mut image, &mut scratch).unwrap();
+    assert!(writer.parked());
+    let before = (image.writes, image.flushes);
+    assert!(writer.require_offline_check(&mut image, boot.serial_number ^ 1, &mut scratch).is_err());
+    assert_eq!((image.writes, image.flushes), before);
+    assert!(!writer.require_offline_check(&mut image, boot.serial_number, &mut scratch).unwrap());
+    assert_eq!((image.writes, image.flushes), before);
+    assert!(writer.parked());
+    assert_volume_flags(&mut image, boot, flags);
+    writer.resume(&mut image, &mut scratch).unwrap();
+    writer.set_volume_label(&mut image, &"pending check".encode_utf16().collect::<Vec<_>>(), &mut scratch).unwrap();
+    writer.finish(&mut image, &mut scratch).unwrap();
+    assert_volume_flags(&mut image, boot, flags);
+    assert!(Writer::prepare(&mut image, boot, &mut scratch).is_err());
+    drop(image);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn offline_check_request_failure_poisoning_preserves_dirty_shutdown() {
+    let source =
+        std::env::var("SLATE_LIFECYCLE_SOURCE").expect("Set SLATE_LIFECYCLE_SOURCE to a fresh disposable image");
+    let mut checked = 0;
+    for fail_flush in [false, true] {
+        let mut limit = 0;
+        let mut point = 0;
+        loop {
+            let (mut image, path, boot) = open_copy(&source, "offline-check-failure");
+            let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+            let mut writer = start(&mut image, boot, &mut scratch);
+            let before = if fail_flush { image.flushes } else { image.writes };
+            if point != 0 {
+                if fail_flush {
+                    image.fail_flush = Some(before + point);
+                } else {
+                    image.fail_write = Some(before + point);
+                }
+            }
+            let result = writer.require_offline_check(&mut image, boot.serial_number, &mut scratch);
+            if point == 0 {
+                result.unwrap();
+                limit = (if fail_flush { image.flushes } else { image.writes }) - before;
+            } else {
+                assert!(result.is_err());
+                assert!(writer.failed());
+                let writes = image.writes;
+                assert!(writer.finish(&mut image, &mut scratch).is_err());
+                assert_eq!(image.writes, writes);
+                checked += 1;
+            }
+            drop(image);
+            std::fs::remove_file(path).unwrap();
+            point += 1;
+            if point > limit {
+                break;
+            }
+        }
+    }
+    assert!(checked > 0);
+    println!("offline_check_request_failed_boundaries={checked}");
 }
 
 #[test]

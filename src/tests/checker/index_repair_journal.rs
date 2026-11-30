@@ -7,6 +7,323 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+pub(super) fn repair_journal_count(journal: &Path) -> u64 {
+    const COUNT_OFFSET: usize = 32;
+    let mut header = vec![0; InPlaceOperation::Repair.header_bytes()];
+    File::open(journal).unwrap().read_exact(&mut header).unwrap();
+    u64_at(&header, COUNT_OFFSET).unwrap()
+}
+
+pub(super) fn repair_journal_boundaries(journal: &Path) -> u64 {
+    const JOURNAL_PUBLICATION_POINTS: u64 = 4;
+    repair_journal_count(journal) + JOURNAL_PUBLICATION_POINTS
+}
+
+#[test]
+#[ignore = "requires SLATE_NATIVE_SPOTFIX_SURFACE: dirty copies of the native surface controls"]
+fn native_surface_requests_recheck_readable_ranges() {
+    // Readable ranges need no remapping. Windows treats a range that is not one
+    // mapped run (BadClusters) or lies past the volume (BadFreeClusters, clamped)
+    // as nothing to do, so every request here is acknowledged.
+    let directory = std::path::PathBuf::from(std::env::var_os("SLATE_NATIVE_SPOTFIX_SURFACE").unwrap());
+    for name in ["allocated", "free", "stale", "resident", "absent", "allocated-outside", "free-outside"] {
+        let source = directory.join(format!("{name}.img"));
+        let boot = checker::probe(&source).unwrap().boot;
+        assert_eq!(checker::native_spotfix_status(&source).unwrap().commands.surface_requests, 1, "{name}");
+        let outcome = native_spotfix_outcome(&source, &mut |_| {}).unwrap();
+        assert!(!outcome.force_full_check, "{name}");
+        let plan = outcome.plan;
+        assert_eq!(native_log_in_plan(&source, boot, &plan).unwrap().state.unwrap().checkpoint.pending, 0, "{name}");
+        assert!(checker::consistency::audit_reader(
+            PlannedImage::open(&source, &plan).unwrap(),
+            boot,
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+            Default::default(),
+            plan.index_cache_bytes,
+        )
+        .unwrap()
+        .passed(), "{name}");
+        assert_eq!(checker::native_spotfix_status(&source).unwrap().state.unwrap().checkpoint.pending, 1);
+        println!("native_surface_case={name} audit=passed pending_candidate=0 source_unchanged=1");
+    }
+}
+
+#[test]
+#[ignore = "requires SLATE_NATIVE_SPOTFIX_SOURCE, SLATE_NATIVE_CORRUPT_ACK and SLATE_SPOTFIX_OUTPUT"]
+fn native_spotfix_acknowledgement_survives_every_publication_boundary() {
+    use std::os::unix::fs::FileExt;
+    const DIRTY_GUARDS: u64 = 2;
+    const TEAR_OFFSET: usize = 24;
+    const TEAR_BYTES: usize = 16;
+    let source = std::path::PathBuf::from(std::env::var_os("SLATE_NATIVE_SPOTFIX_SOURCE").unwrap());
+    let expected_log = std::fs::read(std::env::var_os("SLATE_NATIVE_CORRUPT_ACK").unwrap()).unwrap();
+    let output = std::path::PathBuf::from(std::env::var_os("SLATE_SPOTFIX_OUTPUT").unwrap()).join("publication");
+    std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+    std::fs::create_dir(&output).unwrap();
+    let status = checker::native_spotfix_status(&source).unwrap();
+    assert!(status.state.unwrap().checkpoint.pending > 0);
+    let boot = checker::probe(&source).unwrap().boot;
+    let ordinary = structural_repair_plan(&source, &mut |_| {}, PlanInputs::default()).unwrap();
+    assert!(native_log_in_plan(&source, boot, &ordinary).unwrap().reset);
+    let planned = native_spotfix_plan(&source, &mut |_| {}).unwrap();
+    let mut volume = PlannedImage::volume(&source, &planned, boot).unwrap();
+    let mft_image = checker::consistency::mft_image(&mut volume).unwrap();
+    let mft = MftRecord::from_decoded(&mft_image).unwrap();
+    let family = checker::native_spotfix_family(&mut volume, &mft).unwrap().unwrap();
+    let record = MftRecord::from_decoded(&family).unwrap();
+    let data = record.stream(ATTR_DATA, ntfs_rs::corruption::STREAM_NAME).unwrap();
+    let mut actual = vec![0; expected_log.len()];
+    volume.read_attribute(data, 0, &mut actual).unwrap();
+    assert!(actual == expected_log, "candidate differs from the native acknowledgement");
+    drop(volume);
+    let reference = output.join("reference.img");
+    let image = output.join("interrupted.img");
+    std::fs::copy(&source, &reference).unwrap();
+    std::fs::copy(&source, &image).unwrap();
+    let open = |path: &Path| OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let reference_journal = output.join("reference.journal");
+    apply_in_place_journal(
+        open(&reference),
+        &reference_journal,
+        false,
+        None,
+        InPlaceOperation::NativeSpotfix,
+        None,
+        &mut |_| {},
+    )
+    .unwrap();
+    let completed = reference_journal.with_extension("journal.completed");
+    assert!(retained_native_spotfix(&completed).unwrap());
+    let boundaries = repair_journal_boundaries(&completed);
+    let mut reader = File::open(&completed).unwrap();
+    let mut header = vec![0; InPlaceOperation::NativeSpotfix.header_bytes()];
+    reader.read_exact(&mut header).unwrap();
+    let count = repair_journal_count(&completed);
+    let mut patches = Vec::new();
+    for _ in 0..count {
+        patches.push(read_repair_patch(&mut reader, std::fs::metadata(&source).unwrap().len()).unwrap());
+    }
+    let reset = || {
+        let file = open(&image);
+        for patch in &patches {
+            file.write_all_at(&patch.before, patch.physical).unwrap();
+        }
+        for guard in patches.iter().take(DIRTY_GUARDS as usize) {
+            file.write_all_at(&guard.before, guard.physical).unwrap();
+        }
+        file.sync_all().unwrap();
+    };
+    for boundary in 1..=boundaries {
+        reset();
+        let journal = output.join(format!("{boundary}.journal"));
+        let error = apply_in_place_journal(
+            open(&image),
+            &journal,
+            false,
+            None,
+            InPlaceOperation::NativeSpotfix,
+            Some(boundary),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("injected"), "{boundary}: {error}");
+        if journal.exists() {
+            if boundary == count - 1 {
+                let acknowledgement = &patches[(count - DIRTY_GUARDS - 1) as usize];
+                assert!(acknowledgement.before.len() >= TEAR_OFFSET + TEAR_BYTES);
+                open(&image)
+                    .write_all_at(
+                        &acknowledgement.before[TEAR_OFFSET..TEAR_OFFSET + TEAR_BYTES],
+                        acknowledgement.physical + TEAR_OFFSET as u64,
+                    )
+                    .unwrap();
+            }
+            apply_in_place_journal(
+                open(&image),
+                &journal,
+                true,
+                None,
+                InPlaceOperation::NativeSpotfix,
+                None,
+                &mut |_| {},
+            )
+            .unwrap();
+        }
+        compare_recovery_files(&mut File::open(&image).unwrap(), &mut File::open(&reference).unwrap()).unwrap();
+        assert_eq!(checker::native_spotfix_stored_status(&image).unwrap().state.unwrap().checkpoint.pending, 0);
+    }
+    let noop = output.join("empty.journal");
+    apply_in_place_journal(open(&image), &noop, false, None, InPlaceOperation::NativeSpotfix, None, &mut |_| {})
+        .unwrap();
+    assert!(!noop.exists());
+    std::fs::remove_file(image).unwrap();
+    println!("native_spotfix_boundaries={boundaries} native_ack_bytes=matched torn_ack_resume=passed ordinary_repair_reset=1");
+}
+
+#[test]
+#[ignore = "requires SLATE_NATIVE_SPOTFIX_CONTROLS and SLATE_SPOTFIX_OUTPUT"]
+fn native_unusable_logs_force_a_full_check_then_reset() {
+    use ntfs_rs::volume_info::{VOLUME_FULL_CHECK_REQUIRED, VOLUME_IS_DIRTY};
+    let controls = std::path::PathBuf::from(std::env::var_os("SLATE_NATIVE_SPOTFIX_CONTROLS").unwrap());
+    let output = std::path::PathBuf::from(std::env::var_os("SLATE_SPOTFIX_OUTPUT").unwrap()).join("unusable");
+    std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+    std::fs::create_dir(&output).unwrap();
+    for name in ["bad-checkpoint", "unknown-command"] {
+        let image = output.join(format!("{name}.img"));
+        std::fs::copy(controls.join(format!("{name}.img")), &image).unwrap();
+        assert!(native_log_unusable(&checker::native_spotfix_status(&image).unwrap()), "{name}");
+        let open = || OpenOptions::new().read(true).write(true).open(&image).unwrap();
+        // Windows /spotfix: ForceFullChkdsk sets the flags and keeps the log.
+        let journal = output.join(format!("{name}-spotfix.journal"));
+        apply_in_place_journal(open(), &journal, false, None, InPlaceOperation::NativeSpotfix, None, &mut |_| {})
+            .unwrap_or_else(|error| panic!("{name} spotfix: {error}"));
+        let flags = checker::probe(&image).unwrap().info.flags;
+        assert_eq!(
+            flags & (VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED),
+            VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED
+        );
+        assert!(native_log_unusable(&checker::native_spotfix_status(&image).unwrap()), "{name}: log changed");
+        // Windows /F: the full repair resets the log and clears the request.
+        let journal = output.join(format!("{name}-repair.journal"));
+        apply_in_place_journal(open(), &journal, false, None, InPlaceOperation::Repair, None, &mut |_| {})
+            .unwrap_or_else(|error| panic!("{name} repair: {error}"));
+        let after = checker::native_spotfix_stored_status(&image).unwrap();
+        assert!(after.reset && !after.unusable, "{name}: {after:?}");
+        assert_eq!(checker::probe(&image).unwrap().info.flags & (VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED), 0);
+        assert!(structural_repair_plan(&image, &mut |_| {}, PlanInputs::default()).unwrap().is_empty());
+        std::fs::remove_file(&image).unwrap();
+        println!("native_unusable={name} spotfix=full_check_forced repair=log_reset clean_after=1");
+    }
+}
+
+#[test]
+#[ignore = "requires SLATE_NATIVE_SPOTFIX_CONTROLS"]
+fn native_full_check_reset_does_not_replay_stale_commands() {
+    let controls = std::path::PathBuf::from(std::env::var_os("SLATE_NATIVE_SPOTFIX_CONTROLS").unwrap());
+    let source = controls.join("reset-log.img");
+    let status = checker::native_spotfix_status(&source).unwrap();
+    assert!(status.reset && status.state.is_none());
+    assert_eq!(status.commands.records, 0);
+    let plan = structural_repair_plan(&source, &mut |_| {}, PlanInputs::default()).unwrap();
+    let boot = checker::probe(&source).unwrap().boot;
+    let settled = native_log_in_plan(&source, boot, &plan).unwrap();
+    assert!(settled.reset && settled.state.is_none());
+    println!("native_reset_marker=accepted stale_commands=0 full_audit=passed");
+}
+
+fn command_stream(code: u16) -> Vec<u8> {
+    use ntfs_rs::bytes::{p16, p32};
+    use ntfs_rs::corruption as layout;
+    let mut bytes = vec![0; layout::RECORD_HEADER_BYTES];
+    bytes[layout::VERSION_OFFSET] = layout::VERSION;
+    p16(&mut bytes, layout::COMMAND_OFFSET, code).unwrap();
+    p32(&mut bytes, layout::LENGTH_OFFSET, layout::RECORD_HEADER_BYTES as u32).unwrap();
+    p32(&mut bytes, layout::COMMAND_LENGTH_OFFSET, layout::COMMAND_HEADER_BYTES as u32).unwrap();
+    bytes
+}
+
+#[test]
+fn exported_commands_validate_the_entire_stream_before_dispatch() {
+    use ntfs_rs::corruption::Command;
+    let mut file = checker::consistency::scratch_file().unwrap();
+    let mut bytes = command_stream(Command::NoOp as u16);
+    bytes.extend(command_stream(Command::FullCheck as u16));
+    file.write_all(&bytes).unwrap();
+    let summary = checker::read_spotfix_commands(&mut file).unwrap();
+    assert_eq!((summary.records, summary.no_ops, summary.full_check_requests), (2, 1, 1));
+    file.write_all(&[0]).unwrap();
+    assert!(checker::read_spotfix_commands(&mut file).is_err());
+}
+
+#[test]
+fn exported_commands_refuse_unknown_codes_and_oversized_records() {
+    use ntfs_rs::bytes::p32;
+    use ntfs_rs::corruption as layout;
+    let mut file = checker::consistency::scratch_file().unwrap();
+    file.write_all(&command_stream(u16::MAX)).unwrap();
+    assert!(checker::read_spotfix_commands(&mut file).unwrap_err().to_string().contains("unsupported"));
+    file.set_len(0).unwrap();
+    file.rewind().unwrap();
+    let mut bytes = command_stream(layout::Command::NoOp as u16);
+    bytes.resize(layout::MAX_COMMAND_BYTES + 1, 0);
+    let length = bytes.len() as u32;
+    p32(&mut bytes, layout::LENGTH_OFFSET, length).unwrap();
+    file.write_all(&bytes).unwrap();
+    assert!(checker::read_spotfix_commands(&mut file).is_err());
+    file.set_len(0).unwrap();
+    assert!(checker::read_spotfix_commands(&mut file).is_err());
+}
+
+#[test]
+#[ignore = "requires SLATE_SPOTFIX_COMMANDS and SLATE_SPOTFIX_FIXTURES owned controls"]
+fn exported_spotfix_commands_use_guarded_repair_and_resume() {
+    use ntfs_rs::corruption::Command;
+    let commands = std::path::PathBuf::from(std::env::var_os("SLATE_SPOTFIX_COMMANDS").unwrap());
+    let fixtures = std::path::PathBuf::from(std::env::var_os("SLATE_SPOTFIX_FIXTURES").unwrap());
+    let output = std::path::PathBuf::from(std::env::var_os("SLATE_SPOTFIX_OUTPUT").unwrap());
+    std::fs::create_dir(&output).unwrap();
+    let source = fixtures.join("ea.img");
+    let clean = std::path::PathBuf::from(std::env::var_os("SLATE_SPOTFIX_CLEAN").unwrap());
+    let expected_path = std::path::PathBuf::from(std::env::var_os("SLATE_SPOTFIX_EXPECTED").unwrap());
+    let original = std::fs::read(&source).unwrap();
+    let boot = checker::probe(&source).unwrap().boot;
+    let image = output.join("working.img");
+    let open = || OpenOptions::new().read(true).write(true).open(&image).unwrap();
+    let expected = std::fs::read(expected_path).unwrap();
+    let mut full_boundaries = 0;
+    for code in Command::NoOp as u16..=Command::IndexCycle as u16 {
+        let command = Command::from_code(code).unwrap();
+        let summary = checker::inspect_spotfix_commands(&commands.join(format!("verb-{code}.bin"))).unwrap();
+        let journal = output.join(format!("verb-{code}.journal"));
+        std::fs::write(&image, &original).unwrap();
+        let result = spotfix_commands_claimed(open(), &journal, boot.serial_number, summary, None, &mut |_| {});
+        if command.requires_surface_recovery() || matches!(command, Command::NoOp | Command::ProactiveScan) {
+            assert!(result.is_err(), "{command:?}");
+            assert!(!journal.exists());
+            assert!(std::fs::read(&image).unwrap() == original);
+            if !command.requires_surface_recovery() {
+                std::fs::copy(&clean, &image).unwrap();
+                spotfix_commands_claimed(open(), &journal, boot.serial_number, summary, None, &mut |_| {}).unwrap();
+                assert!(!journal.exists());
+                assert!(std::fs::read(&image).unwrap() == std::fs::read(&clean).unwrap());
+            }
+        } else {
+            result.unwrap();
+            assert!(std::fs::read(&image).unwrap() == expected, "{command:?}: repair differs");
+            if command == Command::FullCheck {
+                full_boundaries = repair_journal_boundaries(&journal.with_extension("journal.completed"));
+                std::fs::copy(&image, output.join("full-check-result.img")).unwrap();
+            }
+        }
+        println!("exported_command={command:?} passed=1");
+    }
+    let summary = checker::inspect_spotfix_commands(&commands.join("verb-1.bin")).unwrap();
+    let bad_serial_journal = output.join("wrong-serial.journal");
+    std::fs::write(&image, &original).unwrap();
+    assert!(spotfix_commands_claimed(open(), &bad_serial_journal, !boot.serial_number, summary, None, &mut |_| {})
+        .unwrap_err()
+        .to_string()
+        .contains("another volume"));
+    assert!(!bad_serial_journal.exists());
+    assert!(std::fs::read(&image).unwrap() == original);
+    for boundary in 1..=full_boundaries {
+        std::fs::write(&image, &original).unwrap();
+        let journal = output.join(format!("interrupt-{boundary}.journal"));
+        let error =
+            spotfix_commands_claimed(open(), &journal, boot.serial_number, summary, Some(boundary), &mut |_| {})
+                .unwrap_err();
+        assert!(error.to_string().contains("injected"), "{boundary}: {error}");
+        if journal.exists() {
+            apply_in_place_journal(open(), &journal, true, None, InPlaceOperation::Repair, None, &mut |_| {}).unwrap();
+        }
+        assert!(std::fs::read(&image).unwrap() == expected, "{boundary}: resume differs");
+    }
+    assert!(std::fs::read(&source).unwrap() == original);
+    std::fs::remove_file(image).unwrap();
+    println!("exported_commands=20 interruption_boundaries={full_boundaries} source_unchanged=1");
+}
+
 #[test]
 #[ignore = "requires SLATE_NTFS_TEST_WINDOWS_CLEAN_IMAGE, a retained clean Windows volume"]
 fn persistent_volume_setting_keeps_assessment_and_write_admission_separate() {
@@ -139,12 +456,13 @@ fn selected_index_policy_is_bound_to_the_journal_and_every_resume() {
     let ticket = checker::read_spotfix_ticket(&queue).unwrap();
     assert_eq!(ticket.index_audit, options);
     checker::verify_spotfix_worklist(&queue, &mut audit, ticket).unwrap();
+    let retained_queue = checker::SpotfixQueue::open(&queue).unwrap();
     let mismatched_journal = directory.join("mismatched.journal");
     let error = apply_in_place_journal(
         OpenOptions::new().read(true).write(true).open(&damaged).unwrap(),
         &mismatched_journal,
         false,
-        Some((&queue, ticket)),
+        Some(&retained_queue),
         InPlaceOperation::Repair,
         None,
         &mut |_| {},
@@ -162,7 +480,7 @@ fn selected_index_policy_is_bound_to_the_journal_and_every_resume() {
             open(),
             &journal,
             false,
-            Some((&queue, ticket)),
+            Some(&retained_queue),
             InPlaceOperation::RepairWithOptions(RepairOptions { index_audit: options, ..Default::default() }),
             Some(boundary),
             &mut |_| {},
@@ -634,4 +952,57 @@ fn optional_metadata_repair_resumes(source: &std::path::Path) {
     }
     assert_eq!(std::fs::read(&source).unwrap(), original);
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+// Ground truth: Windows logged each corpus command itself (logged/windows.img)
+// and Windows /spotfix repaired a copy (spotfix/windows.img). Our in-place
+// spot repair runs on another copy (ours/spot.img) for side-by-side checks.
+#[test]
+#[ignore = "requires SLATE_SPOTFIX_CORPUS: directories with logged/windows.img from the Windows guest"]
+fn native_spotfix_corpus() {
+    use ntfs_rs::volume_info::{VOLUME_FULL_CHECK_REQUIRED, VOLUME_IS_DIRTY};
+    let corpus = std::path::PathBuf::from(std::env::var_os("SLATE_SPOTFIX_CORPUS").unwrap());
+    let mut cases: Vec<_> = std::fs::read_dir(&corpus).unwrap().map(|entry| entry.unwrap().path()).collect();
+    cases.sort();
+    for case in cases {
+        let logged = case.join("logged/windows.img");
+        if !logged.exists() {
+            continue;
+        }
+        let ours = case.join("ours");
+        let _ = std::fs::remove_dir_all(&ours);
+        std::fs::create_dir(&ours).unwrap();
+        let image = ours.join("spot.img");
+        assert!(std::process::Command::new("cp").arg("--sparse=always").arg(&logged).arg(&image).status().unwrap().success());
+        let before = checker::native_spotfix_stored_status(&image).unwrap();
+        let journal = ours.join("spot.journal");
+        // bad.txt: volume byte ranges ("start end") that read as EIO, as the
+        // Windows guest saw them (blkdebug).
+        let bad: Vec<(u64, u64)> = std::fs::read_to_string(case.join("bad.txt"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace().map(|part| part.parse::<u64>().unwrap());
+                Some((parts.next()?, parts.next()?))
+            })
+            .collect();
+        super::spot_repair::inject_unreadable(&bad);
+        let open = || OpenOptions::new().read(true).write(true).open(&image).unwrap();
+        let result = apply_in_place_journal(open(), &journal, false, None, InPlaceOperation::NativeSpotfix, None, &mut |_| {});
+        super::spot_repair::inject_unreadable(&[]);
+        let after = checker::native_spotfix_stored_status(&image).unwrap();
+        let flags = checker::probe(&image).unwrap().info.flags;
+        let boot = checker::probe(&image).unwrap().boot;
+        let audit = checker::consistency::audit(&image, boot, Default::default()).unwrap();
+        let errors: Vec<_> = audit.findings.iter().filter(|f| f.is_error).map(|f| format!("{}@{:?}", f.code, f.record)).collect();
+        println!(
+            "corpus_case={} result={} pending {}->{} full_check_flags={} audit_errors={:?}",
+            case.file_name().unwrap().to_string_lossy(),
+            result.as_ref().map_or_else(|error| format!("error:{error}"), |_| "ok".into()),
+            before.state.map_or(0, |state| state.checkpoint.pending),
+            after.state.map_or(0, |state| state.checkpoint.pending),
+            u8::from(flags & (VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED) == VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED),
+            errors
+        );
+    }
 }

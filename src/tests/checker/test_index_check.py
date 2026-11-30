@@ -109,7 +109,7 @@ def check_out_of_range_parent(source, destination):
     before = digest(destination)
     reports = {}
     for mode in ("full", "quick"):
-        report = audit(destination, f"--index-check={mode}")
+        report = audit(destination, *(["--quick"] if mode == "quick" else []))
         assert any(
             finding["code"] == "invalid-parent-reference"
             and finding["record"] == 6
@@ -142,7 +142,7 @@ def main():
         mutate(args.base, image, case)
         before = digest(image)
         reports = {
-            mode: audit(image, f"--index-check={mode}")
+            mode: audit(image, *(["--quick"] if mode == "quick" else []))
             for mode in ("full", "quick")
         }
         assert reports["full"]["errors"] > 0, (case, reports)
@@ -172,7 +172,7 @@ def main():
             repaired = args.output / f"{case}-{mode}.img"
             result = subprocess.run(
                 [
-                    str(CHECKER), f"--index-check={mode}", "--repair-to",
+                    str(CHECKER), *(["--quick"] if mode == "quick" else []), "--repair-to",
                     str(image), str(repaired),
                 ],
                 capture_output=True,
@@ -181,7 +181,7 @@ def main():
             assert result.returncode == 0, (
                 case, mode, result.stdout, result.stderr,
             )
-            assert audit(repaired, f"--index-check={mode}")["errors"] == 0
+            assert audit(repaired, *(["--quick"] if mode == "quick" else []))["errors"] == 0
             if mode == "quick" and case in ("sequence", "name", "namespace"):
                 assert audit(repaired)["errors"] > 0, (
                     "balanced entries must be retained"

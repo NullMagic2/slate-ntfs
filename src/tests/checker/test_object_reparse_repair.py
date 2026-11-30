@@ -453,7 +453,7 @@ def execute(directory, selected):
         run('cp', '--reflink=auto', '--sparse=always', base, source)
         expected = make_case(source, case)
         before = digest(source)
-        flags = ['--index-check=quick'] if case == 'paired-quick' else []
+        flags = ['--quick'] if case == 'paired-quick' else []
         run(CHECKER, *flags, '--repair-to', source, target)
         run(CHECKER, '--audit', target)
         assert digest(source) == before

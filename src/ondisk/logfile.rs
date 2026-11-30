@@ -8,10 +8,20 @@ use super::bytes::{range, range_mut, u16_at, u32_at, u64_at};
 use super::mft::apply_fixups;
 use super::{Error, Result};
 
+/// Checked-state wire fields shared by encoders and offline publication.
+pub mod checked_marker_layout {
+    pub const SIGNATURE: &[u8; 4] = b"CHKD";
+    pub const SIGNATURE_BYTES: usize = SIGNATURE.len();
+    pub const RESERVED_OFFSET: usize = SIGNATURE_BYTES;
+    pub const LSN_OFFSET: usize = RESERVED_OFFSET + core::mem::size_of::<u32>();
+    pub const PREFIX_BYTES: usize = LSN_OFFSET + core::mem::size_of::<u64>();
+}
+
 /// LFS record framing shared by the parser, encoders and recovery analysis.
 pub mod lfs_layout {
     pub const ALIGNMENT: usize = core::mem::size_of::<u64>();
     pub const LSN_OFFSET_UNIT_BYTES: u64 = core::mem::size_of::<u64>() as u64;
+    pub const LSN_OFFSET_UNIT_BITS: u32 = LSN_OFFSET_UNIT_BYTES.trailing_zeros();
     pub const THIS_LSN_OFFSET: usize = 0;
     pub const CLIENT_SEQUENCE_OFFSET: usize = 28;
     pub const CLIENT_INDEX_OFFSET: usize = 30;
@@ -33,6 +43,7 @@ pub mod log_operation {
     pub const NOOP: u16 = 0;
     pub const COMPENSATION: u16 = 1;
     pub const INITIALIZE_FILE_RECORD: u16 = 2;
+    pub const UPDATE_RESIDENT_VALUE: u16 = 7;
     pub const UPDATE_NONRESIDENT_VALUE: u16 = 8;
     pub const UPDATE_MAPPING_PAIRS: u16 = 9;
     pub const DELETE_DIRTY_CLUSTERS: u16 = 10;
@@ -94,6 +105,10 @@ pub const MIN_LOG_BYTES: u64 = 48 * LOG_PAGE_BYTES;
 /// The largest journal: its size is a 32-bit field, so the last whole page below 4 GiB.
 pub const MAX_LOG_BYTES: u64 = u32::MAX as u64 / LOG_PAGE_BYTES * LOG_PAGE_BYTES;
 
+pub(crate) const fn sequence_bits_for_log(log_bytes: u64) -> u32 {
+    log_bytes.leading_zeros() + lfs_layout::LSN_OFFSET_UNIT_BITS
+}
+
 /// Whether a journal of this size is one the writer and tools work with.
 pub fn supported_log_bytes(bytes: u64) -> bool {
     (MIN_LOG_BYTES..=MAX_LOG_BYTES).contains(&bytes) && bytes % LOG_PAGE_BYTES == 0
@@ -108,7 +123,7 @@ pub enum LogState {
     /// The newer validated restart copy records a clean shutdown. A retained
     /// client still requires checkpoint validation before write authorization.
     CleanShutdown,
-    /// Both checked-volume markers validate and carry the same LSN.
+    /// A protected primary signature or an agreeing sequence-marker pair validates.
     CheckedVolume,
     /// The newer valid restart copy has at least one active client.
     ReplayRequired,
@@ -129,6 +144,8 @@ pub struct RestartPage {
     pub active_clients: bool,
     pub clean_shutdown: bool,
     pub chkdsk_marker: bool,
+    /// A sequence-bearing marker has a floor independent of historical clients.
+    pub checked_marker_lsn: Option<u64>,
     pub client: Option<LogClient>,
 }
 
@@ -183,7 +200,7 @@ impl RestartPage {
         {
             return Err(Error::InvalidLog);
         }
-        let checked = &page[..4] == b"CHKD";
+        let checked = &page[..checked_marker_layout::SIGNATURE_BYTES] == checked_marker_layout::SIGNATURE;
         let usa_count = u16_at(page, 6).map_err(|_| Error::InvalidLog)?;
         if checked && usa_count == 0 {
             if u16_at(page, 4).map_err(|_| Error::InvalidLog)? != 0 {
@@ -192,7 +209,14 @@ impl RestartPage {
         } else {
             apply_fixups(page, bytes_per_sector, 0x1e, restart_offset).map_err(|_| Error::InvalidLog)?;
         }
-        if !checked && u64_at(page, 8).map_err(|_| Error::InvalidLog)? != 0 {
+        let checked_marker_lsn = if checked && usa_count == 0 {
+            Some(u64_at(page, checked_marker_layout::LSN_OFFSET).map_err(|_| Error::InvalidLog)?)
+        } else {
+            None
+        };
+        if checked_marker_lsn.is_none()
+            && u64_at(page, checked_marker_layout::LSN_OFFSET).map_err(|_| Error::InvalidLog)? != 0
+        {
             return Err(Error::InvalidLog);
         }
         let area = range(page, restart_offset, RESTART_AREA_HEADER_BYTES).map_err(|_| Error::InvalidLog)?;
@@ -218,7 +242,7 @@ impl RestartPage {
             || restart_offset.checked_add(restart_length).is_none_or(|end| end > page.len())
             || log_bytes < u64::from(system_page_bytes) * 2
             || log_bytes > MAX_LOG_BYTES
-            || sequence_bits != 67 - (64 - log_bytes.leading_zeros())
+            || sequence_bits != sequence_bits_for_log(log_bytes)
             || record_header_bytes < 0x30
             || record_header_bytes % 8 != 0
             || data_offset < record_header_bytes
@@ -261,37 +285,45 @@ impl RestartPage {
             record_data_offset: data_offset,
             major_version,
             minor_version,
-            current_lsn: if checked { u64_at(page, 8) } else { u64_at(area, 0) }.map_err(|_| Error::InvalidLog)?,
+            current_lsn: checked_marker_lsn.unwrap_or(u64_at(area, 0).map_err(|_| Error::InvalidLog)?),
             log_bytes,
             sequence_bits,
             active_clients: !checked && used_client != NO_CLIENT,
             clean_shutdown: !checked && u16_at(area, 0x0e).map_err(|_| Error::InvalidLog)? & 2 != 0,
             chkdsk_marker: checked,
+            checked_marker_lsn,
             client,
         })
     }
 }
 
-/// Publish a checked-volume marker in a restart-page prefix. This replaces
-/// the transfer-protection fields and preserves the page geometry and area.
-/// The caller must validate the page and make both marker copies durable.
+/// Encode only the signature, retaining all restart protection and history bytes.
+/// This format alone does not authorize replay suppression or writable admission.
+pub fn encode_checked_signature(prefix: &mut [u8]) -> Result<()> {
+    range_mut(prefix, 0, checked_marker_layout::SIGNATURE_BYTES)?.copy_from_slice(checked_marker_layout::SIGNATURE);
+    Ok(())
+}
+
+/// Encode the sequence-bearing prefix, retaining bytes beyond its fixed fields.
+/// The caller validates geometry and makes both restart copies durable.
 pub fn encode_checked_marker(prefix: &mut [u8], lsn: u64) -> Result<()> {
-    let header = range_mut(prefix, 0, 16)?;
-    header[..4].copy_from_slice(b"CHKD");
-    header[4..8].fill(0);
-    header[8..16].copy_from_slice(&lsn.to_le_bytes());
+    use checked_marker_layout::{LSN_OFFSET, PREFIX_BYTES, RESERVED_OFFSET};
+    let header = range_mut(prefix, 0, PREFIX_BYTES)?;
+    encode_checked_signature(header)?;
+    header[RESERVED_OFFSET..LSN_OFFSET].fill(0);
+    header[LSN_OFFSET..PREFIX_BYTES].copy_from_slice(&lsn.to_le_bytes());
     Ok(())
 }
 
 /// Translate an LFS sequence/offset value to its byte position in the
 /// circular stream. This does not prove that the page still holds that LSN.
 pub fn lsn_stream_offset(lsn: u64, sequence_bits: u32, log_bytes: u64) -> Result<u64> {
-    if !(3..64).contains(&sequence_bits) {
+    if !(lfs_layout::LSN_OFFSET_UNIT_BITS..u64::BITS).contains(&sequence_bits) {
         return Err(Error::InvalidLog);
     }
-    let offset_bits = 64 - sequence_bits;
+    let offset_bits = u64::BITS - sequence_bits;
     let mask = (1_u64 << offset_bits) - 1;
-    let offset = (lsn & mask).checked_mul(8).ok_or(Error::Overflow)?;
+    let offset = (lsn & mask).checked_mul(lfs_layout::LSN_OFFSET_UNIT_BYTES).ok_or(Error::Overflow)?;
     if offset >= log_bytes {
         return Err(Error::InvalidLog);
     }
@@ -441,8 +473,8 @@ impl<'a> RestartTable<'a> {
     }
 }
 
-/// Both redundant restart pages are required for an affirmative inactive
-/// result. If either copy is invalid, no write permission can follow.
+/// Both restart pages must validate. A protected signature-only primary
+/// invalidates history; sequence-bearing publication requires agreeing copies.
 pub fn classify_restart_pair(first: Result<RestartPage>, second: Result<RestartPage>) -> LogState {
     let (Ok(a), Ok(b)) = (first, second) else {
         return LogState::NeedsReview;
@@ -451,13 +483,25 @@ pub fn classify_restart_pair(first: Result<RestartPage>, second: Result<RestartP
         || a.log_page_bytes != b.log_page_bytes
         || (a.major_version, a.minor_version) != (b.major_version, b.minor_version)
         || a.log_bytes != b.log_bytes
-        || a.chkdsk_marker != b.chkdsk_marker
-        || (a.current_lsn == b.current_lsn && !a.same_checkpoint(b))
     {
         return LogState::NeedsReview;
     }
-    if a.chkdsk_marker {
-        return if a.current_lsn == b.current_lsn { LogState::CheckedVolume } else { LogState::NeedsReview };
+    if a.chkdsk_marker && a.checked_marker_lsn.is_none() && !b.chkdsk_marker {
+        return LogState::CheckedVolume;
+    }
+    if a.chkdsk_marker || b.chkdsk_marker {
+        return if a.chkdsk_marker
+            && b.chkdsk_marker
+            && a.checked_marker_lsn.is_some()
+            && a.checked_marker_lsn == b.checked_marker_lsn
+        {
+            LogState::CheckedVolume
+        } else {
+            LogState::NeedsReview
+        };
+    }
+    if a.current_lsn == b.current_lsn && !a.same_checkpoint(b) {
+        return LogState::NeedsReview;
     }
     // Equal checkpoints with a partially published clean flag still need recovery.
     let latest = if a.current_lsn > b.current_lsn
@@ -828,8 +872,11 @@ pub fn encode_initial_restart(page: &mut [u8], log_bytes: u64, checkpoint_lsn: u
     if page.len() != LOG_PAGE_BYTES as usize || !supported_log_bytes(log_bytes) {
         return Err(Error::Unsupported);
     }
-    let sequence_bits = 67 - (64 - log_bytes.leading_zeros());
-    if lsn_stream_offset(checkpoint_lsn, sequence_bits, log_bytes)? != 4 * 4096 + 64 {
+    let sequence_bits = sequence_bits_for_log(log_bytes);
+    let offset = lsn_stream_offset(checkpoint_lsn, sequence_bits, log_bytes)?;
+    if offset < log_page_layout::LEGACY_FIRST_RECORD_PAGE as u64 * LOG_PAGE_BYTES
+        || offset % LOG_PAGE_BYTES != log_page_layout::RECORD_DATA_OFFSET as u64
+    {
         return Err(Error::InvalidLog);
     }
     page.fill(0);
@@ -1069,455 +1116,5 @@ pub fn encode_record_fragment(page: &mut [u8], file_offset: u32, record: &[u8], 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn page(active: bool, lsn: u64) -> [u8; 4096] {
-        let mut page = [0_u8; 4096];
-        page[..4].copy_from_slice(b"RSTR");
-        page[4..6].copy_from_slice(&0x1e_u16.to_le_bytes());
-        page[6..8].copy_from_slice(&9_u16.to_le_bytes());
-        page[0x10..0x14].copy_from_slice(&4096_u32.to_le_bytes());
-        page[0x14..0x18].copy_from_slice(&4096_u32.to_le_bytes());
-        page[0x18..0x1a].copy_from_slice(&0x30_u16.to_le_bytes());
-        page[0x1a..0x1c].copy_from_slice(&1_u16.to_le_bytes());
-        page[0x1c..0x1e].copy_from_slice(&1_u16.to_le_bytes());
-        let ra = 0x30;
-        page[ra..ra + 8].copy_from_slice(&lsn.to_le_bytes());
-        page[ra + 8..ra + 10].copy_from_slice(&1_u16.to_le_bytes());
-        page[ra + 0x0a..ra + 0x0c].copy_from_slice(&NO_CLIENT.to_le_bytes());
-        page[ra + 0x0c..ra + 0x0e].copy_from_slice(&(if active { 0_u16 } else { NO_CLIENT }).to_le_bytes());
-        page[ra + 0x10..ra + 0x14].copy_from_slice(&46_u32.to_le_bytes());
-        page[ra + 0x14..ra + 0x16].copy_from_slice(&0xe0_u16.to_le_bytes());
-        page[ra + 0x16..ra + 0x18].copy_from_slice(&0x40_u16.to_le_bytes());
-        page[ra + 0x18..ra + 0x20].copy_from_slice(&0x100000_u64.to_le_bytes());
-        page[ra + 0x24..ra + 0x26].copy_from_slice(&0x30_u16.to_le_bytes());
-        page[ra + 0x26..ra + 0x28].copy_from_slice(&0x40_u16.to_le_bytes());
-        if active {
-            let client = ra + 0x40;
-            page[client..client + 8].copy_from_slice(&8_u64.to_le_bytes());
-            page[client + 8..client + 0x10].copy_from_slice(&9_u64.to_le_bytes());
-            page[client + 0x10..client + 0x14].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
-            page[client + 0x14..client + 0x16].copy_from_slice(&2_u16.to_le_bytes());
-            page[client + 0x1c..client + 0x20].copy_from_slice(&8_u32.to_le_bytes());
-            page[client + 0x20..client + 0x28].copy_from_slice(&[b'N', 0, b'T', 0, b'F', 0, b'S', 0]);
-        }
-        page[0x1e..0x20].copy_from_slice(&0x1234_u16.to_le_bytes());
-        for sector in 0..8 {
-            let tail = (sector + 1) * 512 - 2;
-            let original = [page[tail], page[tail + 1]];
-            page[0x20 + sector * 2..0x22 + sector * 2].copy_from_slice(&original);
-            page[tail..tail + 2].copy_from_slice(&0x1234_u16.to_le_bytes());
-        }
-        page
-    }
-
-    #[test]
-    fn equal_checkpoint_lsn_cannot_choose_conflicting_client_states() {
-        let a = RestartPage::parse(&mut page(false, 10), 512).unwrap();
-        let b = RestartPage::parse(&mut page(true, 10), 512).unwrap();
-        assert_eq!(classify_restart_pair(Ok(a), Ok(b)), LogState::NeedsReview);
-        assert_eq!(classify_restart_pair(Ok(b), Ok(a)), LogState::NeedsReview);
-    }
-
-    #[test]
-    fn restart_pair_uses_newer_copy() {
-        let mut first = page(true, 10);
-        let mut second = page(false, 11);
-        assert_eq!(
-            classify_restart_pair(RestartPage::parse(&mut first, 512), RestartPage::parse(&mut second, 512)),
-            LogState::NoActiveClients
-        );
-        let mut first = page(false, 10);
-        let mut second = page(true, 11);
-        assert_eq!(
-            classify_restart_pair(RestartPage::parse(&mut first, 512), RestartPage::parse(&mut second, 512)),
-            LogState::ReplayRequired
-        );
-    }
-
-    #[test]
-    fn clean_shutdown_retains_a_valid_client_without_requiring_replay() {
-        let mut first = page(true, 10);
-        let mut second = page(true, 11);
-        second[0x3e..0x40].copy_from_slice(&2_u16.to_le_bytes());
-        let first = RestartPage::parse(&mut first, 512).unwrap();
-        let second = RestartPage::parse(&mut second, 512).unwrap();
-        assert!(second.active_clients);
-        assert!(second.client.is_some());
-        assert!(second.clean_shutdown);
-        assert_eq!(classify_restart_pair(Ok(first), Ok(second)), LogState::CleanShutdown);
-
-        // A later dirty copy supersedes the earlier clean shutdown.
-        let newer = RestartPage::parse(&mut page(true, 12), 512).unwrap();
-        assert_eq!(classify_restart_pair(Ok(second), Ok(newer)), LogState::ReplayRequired);
-    }
-
-    #[test]
-    fn clean_shutdown_does_not_hide_torn_or_conflicting_restart_copies() {
-        let mut clean = page(true, 11);
-        clean[0x3e..0x40].copy_from_slice(&2_u16.to_le_bytes());
-        let parsed = RestartPage::parse(&mut clean.clone(), 512).unwrap();
-        let dirty = RestartPage::parse(&mut page(true, 11), 512).unwrap();
-        assert_eq!(classify_restart_pair(Ok(parsed), Ok(dirty)), LogState::ReplayRequired);
-        assert_eq!(classify_restart_pair(Ok(dirty), Ok(parsed)), LogState::ReplayRequired);
-        let mut conflicting = dirty;
-        conflicting.client.as_mut().unwrap().sequence += 1;
-        assert_eq!(classify_restart_pair(Ok(parsed), Ok(conflicting)), LogState::NeedsReview);
-        clean[510] ^= 1;
-        assert_eq!(classify_restart_pair(Ok(parsed), RestartPage::parse(&mut clean, 512)), LogState::NeedsReview);
-    }
-
-    #[test]
-    fn torn_or_invalid_copy_requires_review() {
-        let mut first = page(false, 10);
-        let mut second = page(false, 11);
-        second[510] ^= 1;
-        assert_eq!(
-            classify_restart_pair(RestartPage::parse(&mut first, 512), RestartPage::parse(&mut second, 512)),
-            LogState::NeedsReview
-        );
-    }
-
-    #[test]
-    fn validates_active_ntfs_client_and_rejects_wrong_name() {
-        let mut bytes = page(true, 10);
-        let restart = RestartPage::parse(&mut bytes, 512).unwrap();
-        assert_eq!(restart.client.unwrap().restart_lsn, 9);
-        let mut bytes = page(true, 10);
-        bytes[0x30 + 0x40 + 0x20] = b'X';
-        assert!(matches!(RestartPage::parse(&mut bytes, 512), Err(Error::InvalidLog)));
-    }
-
-    #[test]
-    fn checked_marker_preserves_geometry_and_suppresses_old_clients() {
-        let mut first = page(true, 10);
-        let mut second = page(true, 9);
-        // Client bytes are historical after checked-volume publication.
-        first[0x30 + 0x40 + 0x20] = b'X';
-        let tail = first[16..].to_vec();
-        encode_checked_marker(&mut first, 12).unwrap();
-        encode_checked_marker(&mut second, 12).unwrap();
-        assert_eq!(&first[16..], tail);
-        assert_eq!(&first[..8], b"CHKD\0\0\0\0");
-        let a = RestartPage::parse(&mut first, 512).unwrap();
-        let b = RestartPage::parse(&mut second, 512).unwrap();
-        assert_eq!(a.current_lsn, 12);
-        assert!(!a.active_clients);
-        assert!(a.client.is_none());
-        assert_eq!(classify_restart_pair(Ok(a), Ok(b)), LogState::CheckedVolume);
-    }
-
-    #[test]
-    fn checked_marker_pairs_reject_partial_or_conflicting_publication() {
-        let regular = RestartPage::parse(&mut page(false, 10), 512).unwrap();
-        let mut a = page(false, 10);
-        encode_checked_marker(&mut a, 12).unwrap();
-        let checked = RestartPage::parse(&mut a, 512).unwrap();
-        assert_eq!(classify_restart_pair(Ok(checked), Ok(regular)), LogState::NeedsReview);
-        let mut b = page(false, 10);
-        encode_checked_marker(&mut b, 13).unwrap();
-        let other = RestartPage::parse(&mut b, 512).unwrap();
-        assert_eq!(classify_restart_pair(Ok(checked), Ok(other)), LogState::NeedsReview);
-        let mut bad = page(false, 10);
-        bad[4..8].fill(0);
-        assert!(RestartPage::parse(&mut bad, 512).is_err());
-        encode_checked_marker(&mut bad, 12).unwrap();
-        bad[4] = 1;
-        assert!(RestartPage::parse(&mut bad, 512).is_err());
-        bad[4] = 0;
-        bad[0x18..0x1a].copy_from_slice(&4096u16.to_le_bytes());
-        assert!(RestartPage::parse(&mut bad, 512).is_err());
-        assert!(encode_checked_marker(&mut [0; 15], 12).is_err());
-    }
-
-    #[test]
-    fn checkpoint_header_and_lsn_mapping_are_bounded() {
-        let mut bytes = [0_u8; 0x40];
-        bytes[..4].copy_from_slice(&1_u32.to_le_bytes());
-        bytes[8..0x10].copy_from_slice(&80_u64.to_le_bytes());
-        bytes[0x28..0x30].copy_from_slice(&96_u64.to_le_bytes());
-        bytes[0x3c..0x40].copy_from_slice(&0x28_u32.to_le_bytes());
-        let parsed = NtfsCheckpoint::parse(&bytes).unwrap();
-        assert_eq!(parsed.start_lsn, 80);
-        assert_eq!(parsed.transactions_bytes, 0x28);
-        assert_eq!(lsn_stream_offset(0x1234, 46, 0x100000), Ok(0x91a0));
-        assert_eq!(lsn_stream_offset(0x20000, 46, 0x100000), Err(Error::InvalidLog));
-        bytes[0x28..0x30].fill(0);
-        assert_eq!(NtfsCheckpoint::parse(&bytes), Err(Error::InvalidLog));
-    }
-
-    #[test]
-    fn restart_table_rejects_free_chain_cycles() {
-        let mut bytes = [0_u8; 0x68];
-        bytes[..2].copy_from_slice(&0x28_u16.to_le_bytes());
-        bytes[2..4].copy_from_slice(&2_u16.to_le_bytes());
-        bytes[4..6].copy_from_slice(&1_u16.to_le_bytes());
-        bytes[0x10..0x14].copy_from_slice(&0x40_u32.to_le_bytes());
-        bytes[0x14..0x18].copy_from_slice(&0x40_u32.to_le_bytes());
-        bytes[0x18..0x1c].copy_from_slice(&u32::MAX.to_le_bytes());
-        let table = RestartTable::parse(&bytes).unwrap();
-        let mut count = 0;
-        table
-            .visit_allocated(|_| {
-                count += 1;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(count, 1);
-        bytes[0x40..0x44].copy_from_slice(&0x40_u32.to_le_bytes());
-        assert_eq!(RestartTable::parse(&bytes), Err(Error::InvalidLog));
-    }
-
-    fn record_page() -> [u8; 4096] {
-        let mut page = [0_u8; 4096];
-        page[..4].copy_from_slice(b"RCRD");
-        page[4..6].copy_from_slice(&0x28_u16.to_le_bytes());
-        page[6..8].copy_from_slice(&9_u16.to_le_bytes());
-        page[8..16].copy_from_slice(&42_u64.to_le_bytes());
-        page[0x10..0x14].copy_from_slice(&1_u32.to_le_bytes());
-        page[0x14..0x16].copy_from_slice(&1_u16.to_le_bytes());
-        page[0x16..0x18].copy_from_slice(&1_u16.to_le_bytes());
-        page[0x18..0x1a].copy_from_slice(&0x98_u16.to_le_bytes());
-        page[0x20..0x28].copy_from_slice(&42_u64.to_le_bytes());
-        page[0x3c..0x40].copy_from_slice(&0x2000_u32.to_le_bytes());
-        page[0x40..0x48].copy_from_slice(&42_u64.to_le_bytes());
-        page[0x58..0x5c].copy_from_slice(&0x28_u32.to_le_bytes());
-        page[0x60..0x64].copy_from_slice(&1_u32.to_le_bytes());
-        page[0x64..0x68].copy_from_slice(&1_u32.to_le_bytes());
-        page[0x28..0x2a].copy_from_slice(&0x1234_u16.to_le_bytes());
-        for sector in 0..8 {
-            let tail = (sector + 1) * 512 - 2;
-            let original = [page[tail], page[tail + 1]];
-            page[0x2a + sector * 2..0x2c + sector * 2].copy_from_slice(&original);
-            page[tail..tail + 2].copy_from_slice(&0x1234_u16.to_le_bytes());
-        }
-        page
-    }
-
-    #[test]
-    fn parses_single_page_lfs_and_ntfs_operation() {
-        let mut bytes = record_page();
-        bytes[0x10..0x14].copy_from_slice(&3_u32.to_le_bytes());
-        let page = RecordPage::parse(&mut bytes, 512, 0x40).unwrap();
-        assert_eq!(page.last_end_lsn, 42);
-        let mut seen = 0;
-        assert_eq!(
-            page.visit_single_page_records(|record| {
-                assert_eq!(record.this_lsn, 42);
-                assert_eq!(record.transaction_id, 1);
-                let op = record.ntfs_operation()?;
-                assert_eq!((op.redo_code, op.undo_code), (0, 0));
-                seen += 1;
-                Ok(())
-            }),
-            Ok(1)
-        );
-        assert_eq!(seen, 1);
-    }
-
-    #[test]
-    fn refuses_torn_or_overrunning_record_page() {
-        let mut bytes = record_page();
-        bytes[510] ^= 1;
-        assert!(matches!(RecordPage::parse(&mut bytes, 512, 0x40), Err(Error::InvalidLog)));
-        let mut bytes = record_page();
-        bytes[0x18..0x1a].copy_from_slice(&0x90_u16.to_le_bytes());
-        let page = RecordPage::parse(&mut bytes, 512, 0x40).unwrap();
-        assert_eq!(page.visit_single_page_records(|_| Ok(())), Err(Error::InvalidLog));
-    }
-
-    #[test]
-    fn accepts_header_only_continuation_page() {
-        let mut bytes = record_page();
-        bytes[0x10..0x14].copy_from_slice(&0_u32.to_le_bytes());
-        bytes[0x14..0x16].copy_from_slice(&3_u16.to_le_bytes());
-        bytes[0x16..0x18].copy_from_slice(&2_u16.to_le_bytes());
-        bytes[0x18..0x1a].copy_from_slice(&0_u16.to_le_bytes());
-        let page = RecordPage::parse(&mut bytes, 512, 0x40).unwrap();
-        assert_eq!((page.page_count, page.page_position), (3, 2));
-        assert_eq!(page.contained_record_at(0x40), Err(Error::InvalidLog));
-    }
-
-    #[test]
-    fn refuses_operation_payload_outside_record() {
-        let mut payload = [0_u8; 0x28];
-        payload[4..6].copy_from_slice(&0x28_u16.to_le_bytes());
-        payload[6..8].copy_from_slice(&8_u16.to_le_bytes());
-        assert_eq!(NtfsLogOperation::parse(&payload), Err(Error::InvalidLog));
-        let mut payload = [0_u8; 0x28];
-        payload[0..2].copy_from_slice(&7_u16.to_le_bytes());
-        assert_eq!(NtfsLogOperation::parse(&payload), Err(Error::InvalidLog));
-    }
-
-    #[test]
-    fn operation_and_lfs_encoders_round_trip() {
-        let mut payload = [0xa5_u8; 128];
-        let payload_len = encode_ntfs_operation(
-            &NtfsOperationInput {
-                redo_code: 7,
-                undo_code: 7,
-                target_attribute: 9,
-                target_vcn: 123,
-                lcns: &[456, 789],
-                redo: &[1, 2, 3],
-                undo: &[4, 5],
-            },
-            &mut payload,
-        )
-        .unwrap();
-        let parsed = NtfsLogOperation::parse(&payload[..payload_len]).unwrap();
-        assert_eq!((parsed.redo_code, parsed.undo_code), (7, 7));
-        assert_eq!(parsed.target_attribute, 9);
-        assert_eq!(parsed.target_vcn, 123);
-        assert_eq!(parsed.redo, &[1, 2, 3]);
-        assert_eq!(parsed.undo, &[4, 5]);
-        assert_eq!(parsed.lcns.len(), 16);
-        assert_eq!(u64_at(parsed.lcns, 0).unwrap(), 456);
-        assert_eq!(u64_at(parsed.lcns, 8).unwrap(), 789);
-
-        let mut record_bytes = [0_u8; 256];
-        let record_len = encode_lfs_record(
-            &LfsRecordInput {
-                this_lsn: 42,
-                previous_lsn: 41,
-                undo_next_lsn: 40,
-                client_sequence: 2,
-                client_index: 0,
-                record_type: 1,
-                transaction_id: 77,
-                flags: 0,
-                payload: &payload[..payload_len],
-            },
-            &mut record_bytes,
-        )
-        .unwrap();
-        let record = LfsRecord::parse(&record_bytes[..record_len]).unwrap();
-        assert_eq!(record.this_lsn, 42);
-        assert_eq!(record.previous_lsn, 41);
-        assert_eq!(record.undo_next_lsn, 40);
-        assert_eq!(record.transaction_id, 77);
-        assert_eq!(record.ntfs_operation().unwrap(), parsed);
-        record_bytes[0x28..0x2a].copy_from_slice(&4_u16.to_le_bytes());
-        assert_eq!(LfsRecord::parse(&record_bytes[..record_len]).unwrap().this_lsn, 42);
-    }
-
-    #[test]
-    fn lfs_absent_buffer_flags_round_trip_and_reject_unknown_bits() {
-        let mut bytes = [0xa5; 64];
-        let mut input = LfsRecordInput {
-            this_lsn: 42,
-            previous_lsn: 0,
-            undo_next_lsn: 0,
-            client_sequence: 0,
-            client_index: 0,
-            record_type: 1,
-            transaction_id: 24,
-            flags: 0,
-            payload: &[],
-        };
-        for flags in 0..=7 {
-            input.flags = flags;
-            let length = encode_lfs_record(&input, &mut bytes).unwrap();
-            assert_eq!(u16_at(&bytes, 0x28).unwrap(), flags);
-            let parsed = LfsRecord::parse(&bytes[..length]).unwrap();
-            assert_eq!(parsed.multi_page, flags & 1 != 0);
-        }
-        let before = bytes;
-        input.flags = 8;
-        assert_eq!(encode_lfs_record(&input, &mut bytes), Err(Error::InvalidLog));
-        assert_eq!(bytes, before);
-        bytes[0x28..0x2a].copy_from_slice(&8_u16.to_le_bytes());
-        assert_eq!(LfsRecord::parse(&bytes), Err(Error::InvalidLog));
-    }
-
-    #[test]
-    fn failed_encoding_preserves_caller_buffer() {
-        let mut payload = [0xa5_u8; 16];
-        assert_eq!(
-            encode_ntfs_operation(
-                &NtfsOperationInput {
-                    redo_code: 7,
-                    undo_code: 7,
-                    target_attribute: 1,
-                    target_vcn: 0,
-                    lcns: &[],
-                    redo: &[1],
-                    undo: &[2],
-                },
-                &mut payload,
-            ),
-            Err(Error::Truncated)
-        );
-        assert_eq!(payload, [0xa5; 16]);
-        assert_eq!(
-            encode_lfs_record(
-                &LfsRecordInput {
-                    this_lsn: 0,
-                    previous_lsn: 0,
-                    undo_next_lsn: 0,
-                    client_sequence: 0,
-                    client_index: 0,
-                    record_type: 1,
-                    transaction_id: 0,
-                    flags: 0,
-                    payload: &[1],
-                },
-                &mut payload,
-            ),
-            Err(Error::Truncated)
-        );
-        assert_eq!(payload, [0xa5; 16]);
-    }
-
-    #[test]
-    fn encoded_record_page_round_trips_and_detects_torn_sector() {
-        let mut payload = [0_u8; 64];
-        let payload_len = encode_ntfs_operation(
-            &NtfsOperationInput {
-                redo_code: 0,
-                undo_code: 0,
-                target_attribute: 0,
-                target_vcn: 0,
-                lcns: &[],
-                redo: &[],
-                undo: &[],
-            },
-            &mut payload,
-        )
-        .unwrap();
-        let mut bytes = [0_u8; 128];
-        let record_len = encode_lfs_record(
-            &LfsRecordInput {
-                this_lsn: 99,
-                previous_lsn: 98,
-                undo_next_lsn: 0,
-                client_sequence: 1,
-                client_index: 0,
-                record_type: 1,
-                transaction_id: 4,
-                flags: 0,
-                payload: &payload[..payload_len],
-            },
-            &mut bytes,
-        )
-        .unwrap();
-        let mut page = [0_u8; 4096];
-        encode_single_record_page(&mut page, 512, 0x40, 0x2000, &bytes[..record_len]).unwrap();
-        let mut valid = page;
-        let parsed = RecordPage::parse(&mut valid, 512, 0x40).unwrap();
-        assert_eq!(parsed.file_offset, 0x2000);
-        assert_eq!(parsed.contained_record_at(0x40).unwrap().this_lsn, 99);
-        assert_eq!(parsed.contained_record_at(0x48), Err(Error::InvalidLog));
-        assert_eq!(
-            parsed.visit_single_page_records(|record| {
-                assert_eq!(record.this_lsn, 99);
-                assert_eq!(record.ntfs_operation()?.redo_code, 0);
-                Ok(())
-            }),
-            Ok(1)
-        );
-        page[510] ^= 1;
-        assert!(matches!(RecordPage::parse(&mut page, 512, 0x40), Err(Error::InvalidLog)));
-    }
-}
+#[path = "../tests/core/logfile.rs"]
+mod tests;

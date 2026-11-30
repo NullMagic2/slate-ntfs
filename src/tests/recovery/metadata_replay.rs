@@ -6,7 +6,7 @@
 
 //! Metadata fixtures are encoded independently of the replay implementation.
 use ntfs_rs::bytes::{u16_at, u32_at, u64_at};
-use ntfs_rs::logfile::{encode_ntfs_operation, NtfsLogOperation, NtfsOperationInput};
+use ntfs_rs::logfile::{encode_ntfs_operation, log_operation as opcodes, NtfsLogOperation, NtfsOperationInput};
 use slate_ntfs_tools::metadata_replay::apply;
 
 fn p16(b: &mut [u8], at: usize, n: u16) {
@@ -131,6 +131,88 @@ fn resident_growth_shrink_and_failure_atomicity() {
     reject_unchanged(&mut b, &operation(7, 7, 56, 31, b"XY", b"gh"), false);
     reject_unchanged(&mut b, &operation(5, 6, 57, 0, &resident(0x80, 2, b"X"), &[]), false);
 }
+
+#[test]
+fn equal_length_attribute_header_updates_preserve_framing_and_support_undo() {
+    use ntfs_rs::mft::{attribute_layout as af, record_layout as rf, ATTR_DATA};
+    let original = file(&[resident(ATTR_DATA, 0, b"")]);
+    let at = usize::from(u16_at(&original, rf::FIRST_ATTRIBUTE_OFFSET).unwrap());
+    let header = original[at..at + u32_at(&original, at + af::LENGTH_OFFSET).unwrap() as usize].to_vec();
+    let mut sparse = header.clone();
+    p16(&mut sparse, af::FLAGS_OFFSET, af::SPARSE);
+    let encoded =
+        operation(opcodes::UPDATE_RESIDENT_VALUE, opcodes::UPDATE_RESIDENT_VALUE, at as u16, 0, &sparse, &header);
+    let mut image = original.clone();
+    execute(&mut image, &encoded, false, false);
+    assert_eq!(u16_at(&image, at + af::FLAGS_OFFSET).unwrap(), af::SPARSE);
+    assert_eq!(&image[..at], &original[..at]);
+    assert_eq!(&image[at + header.len()..], &original[at + header.len()..]);
+    execute(&mut image, &encoded, true, false);
+    assert_eq!(image, original);
+    let mut damaged = sparse.clone();
+    p32(&mut damaged, af::LENGTH_OFFSET, (header.len() + af::ALIGNMENT) as u32);
+    reject_unchanged(
+        &mut image,
+        &operation(opcodes::UPDATE_RESIDENT_VALUE, opcodes::UPDATE_RESIDENT_VALUE, at as u16, 0, &damaged, &header),
+        false,
+    );
+    damaged = sparse.clone();
+    damaged[af::NONRESIDENT_OFFSET] = 1;
+    reject_unchanged(
+        &mut image,
+        &operation(opcodes::UPDATE_RESIDENT_VALUE, opcodes::UPDATE_RESIDENT_VALUE, at as u16, 0, &damaged, &header),
+        false,
+    );
+    reject_unchanged(
+        &mut image,
+        &operation(opcodes::UPDATE_RESIDENT_VALUE, opcodes::UPDATE_RESIDENT_VALUE, at as u16, 0, &sparse, &header[1..]),
+        false,
+    );
+}
+
+#[test]
+fn equal_length_header_updates_also_apply_to_nonresident_attributes() {
+    use ntfs_rs::mft::{attribute_layout as af, record_layout as rf, ATTR_DATA};
+    use ntfs_rs::{record_edit, runlist::Extent};
+    const CLUSTER_BYTES: u64 = 4096;
+    const ATTRIBUTE_BUFFER_BYTES: usize = 128;
+    const DATA_LCN: u64 = 20;
+    let mut attribute = vec![0; ATTRIBUTE_BUFFER_BYTES];
+    let used = record_edit::build_nonresident(
+        ATTR_DATA,
+        &[],
+        &[Extent { vcn: 0, lcn: Some(DATA_LCN), len: 1 }],
+        CLUSTER_BYTES,
+        CLUSTER_BYTES,
+        CLUSTER_BYTES,
+        &mut attribute,
+    )
+    .unwrap();
+    attribute.truncate(used);
+    let original = file(&[attribute]);
+    let at = u16_at(&original, rf::FIRST_ATTRIBUTE_OFFSET).unwrap();
+    let before = af::NO_FLAGS.to_le_bytes();
+    let after = af::ENCRYPTED.to_le_bytes();
+    let encoded = operation(
+        opcodes::UPDATE_RESIDENT_VALUE,
+        opcodes::UPDATE_RESIDENT_VALUE,
+        at,
+        af::FLAGS_OFFSET as u16,
+        &after,
+        &before,
+    );
+    let mut image = original.clone();
+    execute(&mut image, &encoded, false, false);
+    assert_eq!(u16_at(&image, usize::from(at) + af::FLAGS_OFFSET).unwrap(), af::ENCRYPTED);
+    execute(&mut image, &encoded, true, false);
+    assert_eq!(image, original);
+    reject_unchanged(
+        &mut image,
+        &operation(opcodes::UPDATE_RESIDENT_VALUE, opcodes::UPDATE_RESIDENT_VALUE, at, used as u16, &after, &before),
+        false,
+    );
+}
+
 #[test]
 fn runlist_resize_and_size_field_order() {
     let mut a = vec![0; 72];

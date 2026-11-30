@@ -133,7 +133,7 @@ together and their directory layout. Update both when merging or moving code.
 
 ## Current state
 
-Current package and kernel-module version: **0.7.7**. The kernel module is `slate-ntfs.ko`, loaded as `slate_ntfs`; before 0.7.1 it was `ntfs_rs`. The filesystem type stays `ntfsrs`. Both names register that type, so the package and `mount.ntfs` unload a loaded `ntfs_rs` before loading `slate_ntfs`, and the package deletes leftover `ntfs_rs.ko` builds.
+Current package and kernel-module version: **0.7.8**. The kernel module is `slate-ntfs.ko`, loaded as `slate_ntfs`; before 0.7.1 it was `ntfs_rs`. The filesystem type stays `ntfsrs`. Both names register that type, so the package and `mount.ntfs` unload a loaded `ntfs_rs` before loading `slate_ntfs`, and the package deletes leftover `ntfs_rs.ko` builds.
 
 BitLocker metadata parsing and protector unlock run in userspace. `ntfs-mount` builds a dm-crypt mapping for XTS, CBC or CBC-plus-diffuser sectors and a dm-linear view for the relocated NTFS boot region and reserved FVE areas, then mounts that view with the ordinary NTFS kernel driver. Fully encrypted idle volumes may be written; volumes still converting mount read-only. Direct `bitlocker_key=` mounts and the kernel AES bridge are removed. TPM-only unlock and BitLocker creation/removal remain open. Retained synthetic-image mounts and the Ubuntu 22.04 module build pass; real Windows BitLocker image, crash and interoperability validation remain open.
 
@@ -145,9 +145,9 @@ Ubuntu 22.04's initramfs can load the `slate_ntfs` module for `rootfstype=ntfsrs
 
 `Volume::read_mft_zero` reads `$MFTMirr` when an interrupted write tore record 0, and replay planning takes a torn mirrored record from the mirror and any other torn record from the undo image of the first transaction in the replayed history that rewrote it; fsck's pre-replay assessment reports hibernation as unknown for a torn root folder and checks again on the replayed view. Clean Windows journal handoff validates both restart pages, retains them while removing obsolete log pages, and publishes a new standard LFS checkpoint before metadata writes. Explicit Linux-flag snapshots live in the ordinary hidden/system `.slate-metadata/linux-flags` file. Restoration checks volume serial, full MFT reference and creation time, preserves existing EAs, and prunes deleted/replaced identities; it never restores by pathname or runs automatically at mount.
 
-The writer batches bounded metadata edits, separates the live log head from the checkpoint, and packs small standard LFS transactions into a fixup-protected page. Committed metadata stays in memory until checkpoint or retention-capacity spill; spill writes already-committed targets without advancing the checkpoint or adding a flush. Larger transactions preserve the update-before-commit barrier. A transaction may take up a structure that a pending one changed, such as an index block a deletion freed; a fresh target read through its protected hold is compared with the protected form of the pending image. Idle fsync adds no flush; checkpoints retain metadata, checkpoint record, secondary restart, then primary restart ordering. A drain that only makes room for a crowded batch (`Writer::make_room`, called by the kernel before each operation) journals the batch without the post-commit flush and records `log_unflushed`; the next commit's barrier, a spill or checkpoint (`settle_log`), fsync, or the periodic drain makes it durable before any of its targets goes home, so committed transactions stay a durable prefix of the log. A batch that freed clusters still drains durably, as its quarantine ends with the drain. Retained targets spill after the next commit's own barrier rather than before it. Together these halve the device flushes of namespace-heavy work such as the Steam runtime's hard-link tree; `room_drains_keep_commit_order_durable` interrupts such a history at every write and flush. In-place initialized overwrites do not set exposure_dirty. fdatasync skips timestamp-only write_inode work while retaining data writeback and journal drain. Disposable-image interruption checks pass for extension names, fragmented append, checkpoint wrapping and truncation; Windows journal handoff and namespace-specific controls require their separate fixtures. Restart copies at the same checkpoint may differ only in the clean-shutdown flag after an interrupted publication; assessment retains the dirty classification and offline replay validates that checkpoint before publishing a converged pair. Conflicting client/checkpoint fields and torn copies remain refused by assessment.
+The writer batches bounded metadata edits, separates the live log head from the checkpoint, and packs small standard LFS transactions into a fixup-protected page. Committed metadata stays in memory until checkpoint or retention-capacity spill; spill writes already-committed targets without advancing the checkpoint or adding a flush. Larger transactions preserve the update-before-commit barrier. A transaction may take up a structure that a pending one changed, such as an index block a deletion freed; a fresh target read through its protected hold is compared with the protected form of the pending image. Idle fsync adds no flush; checkpoints retain metadata, checkpoint record, secondary restart, then primary restart ordering. A drain that only makes room for a crowded batch (`Writer::make_room`, called by the kernel before each operation) journals the batch without the post-commit flush and records `log_unflushed`; the next commit's barrier, a spill or checkpoint (`settle_log`), fsync, or the periodic drain makes it durable before any of its targets goes home, so committed transactions stay a durable prefix of the log. A batch that freed clusters still drains durably, as its quarantine ends with the drain. Retained targets spill after the next commit's own barrier rather than before it. Together these halve the device flushes of namespace-heavy work such as the Steam runtime's hard-link tree; `room_drains_keep_commit_order_durable` interrupts such a history at every write and flush. In-place initialized overwrites do not set exposure_dirty. fdatasync skips timestamp-only write_inode work while retaining data writeback and journal drain. Disposable-image interruption checks pass for extension names, fragmented append, checkpoint wrapping and truncation; Clean Windows journal handoff passes its fixture-backed crash controls; namespace and retention-capacity controls use independently populated fixtures. Restart copies at the same checkpoint may differ only in the clean-shutdown flag after an interrupted publication; assessment retains the dirty classification and offline replay validates that checkpoint before publishing a converged pair. Conflicting client/checkpoint fields and torn copies remain refused by assessment.
 
-The checker implements supported boot/MFT/family reconstruction, directory rebuilding and invalid-parent reconnection, physical DATA/metadata cross-link cloning, duplicate security-descriptor restoration, EA/reparse framing repairs, and allocation reconciliation. It can rebuild supported `$Secure` indexes from validated `$SDS` descriptors and repair supported reserved metadata families. The merged repair planner adds extension-family publication, reserved-file repair, fragmented relocation, semantic repair checks, and relative-index replay operations. `$BadClus` replacement runs use a disk-backed spool while retaining the merged extension-family repair. Audits and structural plans use disk-backed catalogs, ownership/family queues, patch images and indexes; directory rebuilds stream index pages. Exclusive offline repair streams a durable external preimage/redo journal, revalidates under the device claim and resumes interrupted writes in at most 64 KiB units; the operation remains guarded until final validation. Sector rescue scans the complete source, including allocated and free clusters, and records readable bytes and unresolved EIO ranges externally. A complete archive can be extracted or reintegrated into a new image after identity and sector checks. Native replay spools log pages, records, transaction history, schedules, target descriptors and patch images to private files. Supported histories use one disk-backed general replay planner. An online scan repairs supported allocation, EA and DATA findings, then queues the remaining worklist externally after a frozen preflight. Mounted checks, scan snapshots and preflight use the selected index policy. The external queue retains that policy; offline spot-fix repeats the same assessment before applying its durable repair journal, and interrupted repair resumes with the same policy. Legacy queues retain default full checking. General mounted repair and unreadable-byte reconstruction remain open. Mounted typed EA/DATA repair remains narrower than offline repair. The merged semantic and native-replay matrices pass on disposable WSL images; the combined Windows interoperability and crash matrix remains open. This is not a complete CHKDSK replacement.
+The checker implements supported boot/MFT/family reconstruction, directory rebuilding and invalid-parent reconnection, physical DATA/metadata cross-link cloning, duplicate security-descriptor restoration, EA/reparse framing repairs, and allocation reconciliation. It can rebuild supported `$Secure` indexes from validated `$SDS` descriptors and repair supported reserved metadata families. The merged repair planner adds extension-family publication, reserved-file repair, fragmented relocation, semantic repair checks, and relative-index replay operations. `$BadClus` replacement runs use a disk-backed spool while retaining the merged extension-family repair. Audits and structural plans use disk-backed catalogs, ownership/family queues, patch images and indexes; directory rebuilds stream index pages. Exclusive offline repair streams a durable external preimage/redo journal, revalidates under the device claim and resumes interrupted writes in at most 64 KiB units; the operation remains guarded until final validation. Sector rescue scans the complete source, including allocated and free clusters, and records readable bytes and unresolved EIO ranges externally. A complete archive can be extracted or reintegrated into a new image after identity and sector checks. Native replay spools log pages, records, transaction history, schedules, target descriptors and patch images to private files. Prepared NTFS log transactions retain redo, while active transactions contribute undo chains; checkpoint seeds and reused transaction slots keep that distinction. Equal-length logged attribute updates can cover headers on resident and nonresident streams, with complete record validation before publication. Supported histories use one disk-backed general replay planner. A validated empty LFS 1.1 or 2.0 checkpoint can hand off to the writer; conversion preserves the old checkpoint until its higher-generation replacement is durable. An online scan repairs supported allocation, EA and DATA findings, then queues the remaining worklist externally after a stable snapshot preflight. Mounted checks, scan snapshots and preflight use the selected index policy. The external queue retains that policy; offline spot-fix repeats the same assessment before applying its durable repair journal, and interrupted repair resumes with the same policy. Version 3 queues retain default full checking; versions 4 and 5 preserve the selected policy. General mounted repair and unreadable-byte reconstruction remain open. Mounted typed EA/DATA repair remains narrower than offline repair. The merged semantic and native-replay matrices pass on disposable WSL images; the combined Windows interoperability and crash matrix remains open. This is not a complete CHKDSK replacement.
 
 The CHKDSK checkpoint adds complete-family EA summaries and hard-link counts; per-file and directory duplicate-information checks; nameless-file reconnection with whole-character UTF-16 truncation and retained filename extensions; missing derived `$ObjId`/`$Reparse` creation; and semantic object-ID, quota, USN and reparse audits. Optional object-ID and reparse repairs retain file data and ACLs. Duplicate primary IDs prefer the first retained indexed slot, correcting stale generations, then the first allocated MFT claim. Duplicate index keys and owners retain their first framed row and birth fields. Orphan lookups are dropped without inventing primary IDs. Valid opaque, UNC and volume-GUID reparse payloads are preserved independently of Linux target translation. Generic index values immediately follow their keys; only the complete entry is aligned. Quota recovery retains readable controls from allocated nodes, including disconnected pages. Duplicate owner IDs retain the first framed policy; duplicate SID policies remain preserved under explicit rescan state. Missing controls inherit defaults only when no readable policy survives. Surviving lookup identities repair damaged SIDs without discarding their readable custom limits. Unprovable billing identities are cleared from derived counters for rescan; DATA and ACLs remain intact. Standard `$AttrDef` entries are rebuilt while retaining valid private definitions from damaged tables. Unrecognized live attribute types are removed while ordinary DATA and ACLs survive; intact unused private definitions remain preserved. `$UpCase` retains trusted version-specific mappings; damaged or missing tables use a fixed complete recovery profile, followed by directory rebuilding and an atomic information-checksum update. Table readers resolve extension families. Fixed-size filename and standard-information edits preserve physical attribute IDs and family-list ownership. Change-journal repair validates bounded 4 KiB records across sparse and fragmented storage, preserving valid history and parameter tails. Invalid history advances to a sparse boundary beyond retained file sequence numbers; impossible sequence ranges reset the counters and generation. Deletion clears counters across complete families, restoring standard information to its required base record when necessary. Derived system indexes and compacted SDS streams can allocate fragmented runs and split mapping descriptors across extension records. Optional copy-repair maintenance rescans old bad-cluster declarations only after every source byte is read, and compacts unused shared descriptors while retaining referenced IDs and ACL bytes. Recovery-copy and exclusive offline recovery also accept bad-cluster reassessment: the latest authenticated outcomes from a complete surface read free readable old reservations and retain currently failing clusters, while preserving error history and explicit file-loss accounting. Saved payload receives uncached verification; successful retries can release earlier failures. A complete ownership audit makes unowned released reservations available before relocation; incomplete evidence withholds early reuse. In-place journals bind the reassessment policy and preserve preimages across interruption and resume; older journals retain their original retirement policy. A read-only surface scan reports unreadable physical ranges. Selected assessment and repair outputs pass Windows checks; broader corruption, maintenance and replay comparisons remain unverified. Full CHKDSK parity remains open.
 
@@ -413,8 +413,9 @@ requested log size. Version-three jobs additionally bind security cleanup while
 older job records retain their original byte representation and meaning. An immutable canonical intent copy must match before each
 publication; durable stages resume the same operation and revalidate completed
 journals before advancing. Version-one jobs retain their fixed ordinary-repair
-meaning. Skipped cycle checking remains read-only; surface recovery requires the
-backend's full default index policy. Unsupported combinations are refused before
+meaning. Cycle skipping is preserved in checks, repairs, online queues, scheduled
+jobs and interrupted publication. Surface recovery retains full index checking
+but may skip directory cycles. Unsupported combinations are refused before
 scheduling. `--recover-data`, `--rescan-bad` and `--repair-log-size=SIZE` select
 specialized repair, and `--schedule-if-busy` retains those choices when deferred.
 `boot:scheduled` exercises record guards; `kernel:boot-repair-vm` runs disposable
@@ -505,29 +506,341 @@ regression fixtures and test-only helpers live in `src/tests/recovery/`.
 and optional test-name filter select only that scope. Modules reference external
 test files and contain no embedded test implementations.
 
+Checked log publication has two wire forms in the shared logfile module: a
+four-byte primary signature retaining restart protection and historical fields,
+and two 16-byte prefixes carrying the same explicit LSN. Recognition requires
+both restart pages to validate. Signature-only state is accepted only at the
+primary copy beside a regular secondary; dirty signature-only volumes remain
+under review. A partial or conflicting sequence-bearing pair cannot authorize
+writes. The writer retains restart authority while clearing obsolete history,
+then publishes a checkpoint above the surviving restart and live MFT LSNs.
+The external logfile tests compare complete captured publication windows;
+writer:checked-markers exercises clean restart and every initialization write
+and flush boundary. checker:checked-markers verifies dirty and partial states.
+
+Full directory-index checking is the default. Use --quick-repair for repair
+with reduced index checking and suspect-target fallback. Use --quick-check for
+read-only checking with that policy, or --quick before --schedule-repair to
+retain it for a scheduled repair.
+Generated boot and repair commands retain their recorded checking policy.
+Surface recovery continues to require full checking.
+
 The log-size commands share the `log_resize` planner in `recovery.rs` for geometry, retained
 extent planning, byte initialization and ownership audits. Copy resizing
 publishes a validated new image without replacing a destination. In-place
 resizing uses `recovery_io.rs` to claim an offline Linux device and persist an
 external preimage/redo journal before writes. It clears the mirror dirty flag
 before the primary flag, after validating the proposed clean result. Resize
-journals record the requested size and use a distinct format identifier, so a
-generic repair resume cannot consume a resize journal.
+journals record the requested size or policy and use a distinct format
+identifier, so a generic repair resume cannot consume a resize journal.
+The shared request parser accepts `auto` to retain an in-range size or choose
+the volume-based default, and `default` to select that default explicitly.
+Fragmentation alone does not trigger automatic resizing. Offline repair
+resumes the retained request rather than recomputing a different target.
+Log attributes are consolidated into the base record and validated empty
+extensions are retired. A mapping that cannot fit that record is refused
+before publication; log resizing never introduces an attribute list.
 
 `test_log_resize.py` independently checks complete disposable layouts.
 `log_resize_journal.rs` exercises the journal engine on disposable file
-descriptors; the public command still requires an exclusive block-device
-claim. Descriptor tests do not establish block-device claim behavior or
-physical power-loss behavior. Focused Windows checks of grown and shrunk
-images pass; broader Windows-created metadata compatibility remains open.
+descriptors. Run them with checker:log-resize and checker:log-resize-journal;
+ignored journal cases require an inactive disposable source image.
+Isolated Linux guests validate public device claims, exact-request resume,
+I/O errors and a full journal store. Six read-only Windows checks pass,
+including consolidated families, fragmented logs and 64 KiB clusters.
+Physical power-loss behavior remains outside these tests. Windows may
+normalize a size that is not a multiple of its allocation cluster.
 
-`checker.rs` resolves balanced or high resource budgets per frozen online
+Mounted checks keep a separate freeze helper alive until the audit finishes.
+Online scans instead establish a checkpoint and open a driver snapshot while
+briefly frozen, then thaw before auditing and preflight. Both paths poll startup
+cancellation; a lost caller closes its lease and the helper thaws.
+The snapshot descriptor pins its mount and permits reads and seeks only. The
+bridge preserves original device pages before buffered writes, direct writes
+and discard under its existing I/O lock. Snapshot reads share that lock and copy
+to userspace after releasing it. One snapshot may exist per volume; administrator
+privilege, the expected volume serial and a complete freeze gate creation.
+Its page payload allowance takes one eighth of the available index-cache budget,
+bounded to 1–64MiB, and is deducted from that cache. Pages and their bounded
+xarray index are allocated on demand. Exhaustion or a preimage-read failure
+invalidates the snapshot while ordinary writes continue. A final status check
+also rejects failure hidden by read-ahead. Final close, including caller death,
+releases its storage and mount pin. Scans require a matching driver.
+Host NTFS presentation inodes use canonical repair locks and page mappings.
+Delegated policies, read-only mounts/bind mounts and callers without initial
+namespace administrator authority cannot issue repairs. Every remaining error
+is queued even when preflight refuses its layout; the refusal remains visible,
+and offline spotfix validates the current findings before planning any write.
+New queues use SLTSPT05: serial, complete boot geometry and the exact fresh
+findings bind the selected volume, so a reconnect may change its device number.
+SLTSPT03/04 retain strict device-number identity and their original index policy.
+Spotfix first claims an offline writable block device, then captures a validated
+owner-private queue copy into an unlinked scratch file. FIFO/symlink input,
+malformed command frames, invalid record numbers and inconsistent error counts
+are refused. Replacing or modifying the supplied queue cannot alter the copy
+used for repair. Device claims remain held until the durable operation returns.
+External scan queues and exported command streams authorize a general
+structural repair: the input is validated first, but it does not narrow the
+reconstruction phases. Complete audits and the general pre-finalization
+validation remain mandatory there. The allocation-free corruption decoder
+validates all twenty version-1 command payloads and every trailing context.
+Exported record streams use the same owner-private capture rules as scan queues.
+Inspection is read-only; repair requires an exclusive device claim and an
+explicit volume serial, since exported records lack one. Metadata and full-check
+requests use complete structural repair. No-op and scan-only streams cannot
+authorize metadata changes; unknown commands and surface-recovery requests
+refuse without publication. Durable journals resume interrupted repairs, and
+exported inputs are retained.
+
+The two-argument --spotfix form follows Windows CHKDSK /spotfix on the native
+$Repair:$Corrupt log (untfs.dll NTFS_SA::SpotFixVerify and SpotFixCommandLoop).
+The decoder checks CRCs, alternating checkpoints, generation rollover and
+wrapped records. Windows' ntfs.sys discards the whole log when it mounts a volume
+whose dirty bit is clear, so a clean volume has no requests (status reports the
+log as discarded; native_spotfix_stored_status still shows the stored bytes).
+spot_repair.rs runs the pending records in log order. Each handler re-verifies
+its own targets (FrsVerify/IndexVerify semantics: a stale or foreign target is
+nothing to do) and stages edits for those objects only; no MFT-wide or
+volume-wide pass runs, so offline time follows the logged defects (milliseconds
+per record on the test volumes, against about half a second for full repair).
+Each completed record is acknowledged in ring order. The first record that
+cannot be completed stops the run: the remaining records stay pending and the
+volume flags become dirty plus full-check-required (ForceFullChkdsk, 0x0101),
+published through the same journal guards. Publication rests on scoped checks
+of every touched family and index plus the fixed system records
+(EnsureSystemFilesInUse); a failed check forces a full check with nothing
+published. An unusable log (unknown command, malformed record, unverifiable
+checkpoint) also forces a full check and is kept.
+Handlers: spot_repair_namespace.rs (Connect with file%08X.chk/dir_%08X.chk
+naming and $O/$R reconnection, BreakCycle, OrphanChildFrs), spot_repair_index.rs
+(IndexAttribute, IndexSubtree, IndexOffset, IndexEntry, IndexOrder, IndexSort,
+IndexCycle; the single index editor rebuilds one named index, $I30 or a view
+index with $Quota:$O under COLLATION_NTOFS_SID, recreating a lost $INDEX_ROOT
+and growing the allocation when the entries need it) and spot_repair_records.rs
+(BadRecord, AllocateRecord, CrossLink, SecurityEntry, InvalidSecurityId,
+BadClusters, BadFreeClusters). Family edits go through spot_repair_family.rs,
+which follows untfs.dll's NTFS_FILE_RECORD_SEGMENT. An attribute a handler adds
+(canned descriptor, empty $DATA, index root, bitmap or allocation, a reconnected
+FILE_NAME) goes to the base when it fits, else to the first set-up extension
+with room, else to a new extension record (InsertExternalAttributeRecord).
+AllocateFileRecordSegment picks that record: the lowest free MFT record is held
+while one is taken from a hint of one cluster's worth of records (later the
+last record taken), so the new extension is the second free record from there;
+NTFS_FILE_RECORD_SEGMENT::Create gives it sequence number = record number.
+When only the held record is free, the MFT grows as NTFS_MASTER_FILE_TABLE::
+Extend grows it: $MFT's $DATA gains eight records (NTFS_EXTENT_LIST::Resize
+takes clusters from just after its last one, else halves the request), the
+new space is zeroed (Fill), the record is taken from the grown part, and the
+run's end-of-run flush (NTFS_MFT_FILE::Flush) stores the bitmap (resized to the
+next quad-word; its valid length follows in the next flush, after Windows'
+log file), the $DATA (InsertMftDataIntoFile) and $MFT's names, whose
+duplicated sizes change in record 0 and in the root index. $MFT's own family
+follows InsertExternalAttributeRecord's $MFT rules: a $DATA piece goes only to
+an empty extension already mapped by the pieces before it (record 15 first),
+other attributes never to record 15 or an extension holding $DATA; the first
+$DATA piece is sized to the base's free space less 0xB8 bytes, and when no
+record can take a piece Windows' fallbacks run (list made nonresident, bitmap
+made nonresident, bitmap evicted from the base). An emptied record 11-15 is
+reinitialized as a generic system record, not freed. Flushing a family
+refreshes its FILE_NAMEs' duplicated information as NTFS_FILE_RECORD_SEGMENT::
+Flush does (QueryDuplicatedInformation, UpdateFileNames: $STANDARD_INFORMATION
+times and attributes, EA sizes or reparse tag, and the sizes of the unnamed
+$DATA's first record, whose compressed-size field is the allocated size of a
+compressed or sparse stream); the parent's index entry is left as it is. At
+the end of every run SpotFixVerify's NTFS_MFT_FILE::Flush is reproduced: three
+passes store $MFT's bitmap again (resized to one bit per record rounded to 8
+bytes, clusters past it freed), its $DATA and its list; $MFT's names and its
+root index entry take its duplicated information, and the root's own names
+are refreshed. Windows does this in every run (its attribute ids 20/21 come
+back as 26/27); here nothing is written when only ids would change, while a
+crowded base can see its bitmap move to an extension once the list is saved
+there, as in Windows. When a record $MFT's own flush takes finds only the
+record AllocateFileRecordSegment holds free, the MFT grows again (Extend) and
+the flush runs again with the new size, as NTFS_MFT_FILE::Flush loops until
+$MFT's $DATA keeps its size. A resident $MFT bitmap is read and changed in
+the record that holds it, as the run's earlier edits left that record: new
+records are taken from its bits, and a grown MFT's bitmap stays resident,
+one quad-word longer. Windows overwrites record 15 for $MFT's $DATA whatever
+it holds; when another file uses it, that file keeps it here and the piece
+goes where Windows puts it once record 15 is already $MFT's (the lowest free
+record). Windows runs (2026-11-30, b20-newpaths): with a resident $MFT bitmap
+(plain, and on a full MFT) Windows gives the same new record, $MFT mapping
+and bitmap bytes, its bitmap staying resident (one more bit for Windows'
+SpotFix log file); Windows' NTFS driver mounts such a volume neither before
+nor after either repair, and Windows' read-only check finds no problems in
+our results. With record 15 another file's extension, Windows stores the
+second $MFT piece over it, and its own read-only check then reports that
+file's attribute list corrupt; ours keeps the extension, stores the piece in
+record 16, and passes that check. The MFT growing again during its own flush
+is reached only by a family edit taking seven of the eight grown records,
+which no logged command does, and is tested on synthetic volumes. An attribute list allocated at exactly 256 KiB keeps
+that allocation when it is resized (NTFS_ATTRIBUTE::Resize). Clusters a family edit
+takes come from the volume bitmap's cursor as NTFS_BITMAP::AllocateClusters
+keeps it (MakeNonresident asks with no hint; a growing stream asks from its
+last cluster). A
+list-less family gets an attribute list (CreateAttributeList) whose entries keep
+AddEntry's order (type, $UpCase name, lowest VCN; a new entry goes before its
+equal). SaveAttributeList stores the list resident in the base when it fits,
+else makes it nonresident (one run of clusters) and then moves the base's
+largest attribute other than $STANDARD_INFORMATION to an extension until the
+nonresident list's record fits. A nonresident list is read, edited and written
+in its clusters, which grow or shrink with it. A nonresident stream whose
+mapping changes is rewritten in place when it is one piece whose mapping still
+fits its record (BadClusters always stores it again, as Windows calls
+InsertIntoFile after Hotfix); otherwise it is purged and stored again as
+NTFS_ATTRIBUTE::InsertIntoFile does: PartitionExtentList cuts the mapping into
+pieces whose mapping pairs fit an empty record (after the first piece, one
+run fewer when the rest starts with a mapped run: the extent list PartitionExtentList
+reads starts with a hole up to the rest's first VCN), every piece carries the
+stream's sizes and goes wherever it fits (never beside another piece of its
+stream), and an extension left empty is freed (Flush). Runs that continue on
+disk are one extent, as in Windows' MCB, also when a cross-link is matched
+across pieces. Compressed and sparse streams are cut the same way, each piece
+with the compressed header and the clusters it maps as its compressed size
+(CreateNonresidentRecord), except that the first piece carries the whole
+stream's total: Windows writes per-piece sizes there too and its own full
+check then reports the first piece's total allocated size as incorrect. That covers $SDS and
+index allocations split across records, a CrossLink or BadClusters remap
+across pieces or past its record's room, and a grown stream that no longer
+fits. Windows runs (2026-11-30, b20-newpaths: a full list-less base, a full
+listed family, a nonresident list, $SDS split in two pieces and $SDS
+fragmented past one record) give the same new record numbers, sequence
+numbers, extension contents, list placement (resident or nonresident, same
+clusters), list entry order and piece boundaries; only attribute ids differ,
+and Windows' read-only check finds no problems in our results. Windows runs
+(2026-11-30, b20-newpaths: a full MFT, a full MFT whose next cluster is taken
+and whose base record is crowded, and $SDS fragmented past two records) give
+the same grown $MFT mapping, sizes, zeroed records and bitmap bytes, the same
+extension record and list clusters, the same record 15 piece and $MFT
+attribute list, the same $MFT names in record 0 and the root index, and the
+same three $SDS pieces (boundaries at VCNs 221 and 441). The remaining
+differences come from Windows writing its SpotFix log file into the next
+free record (here 513, so $MFT's moved bitmap lands one record later there)
+and from the NTFS driver at mount (it allocates $MFT's attribute list to
+256 KiB, and adds a $SDS descriptor); Windows' read-only check finds no
+problems in our results. A compressed stream in four pieces with one
+unreadable cluster (BadClusters; the guest's disk returns EIO for it through
+QEMU blkdebug) gives the same hotfix and the same three new pieces as Windows
+(records 21-23 from VCNs 0, 2817 and 5649: same runs and compressed headers,
+same compressed sizes in the later pieces, same $BadClus entry); Windows'
+read-only check flags its own result there (the first piece's total), and
+finds no problems in ours. For a
+compressed stream cross-linked with $Boot, Windows reports the cross-link
+fixed but leaves the stream mapped onto $Boot and writes a zero compressed
+size into its first piece; the copy is kept here. An unreadable MFT record
+(the guest's disk returns EIO for it) is hotfixed by Windows only when the
+command logged it with sequence 0: HotFixFrsEntry passes the file reference
+where HotfixMftData expects a record number, so for any other sequence the
+$MFT VCN it looks up is out of range and Windows reports unexpected
+corruption and forces a full check (its SpotFix log: "cannot get the LCN in
+the data attribute for VCN 0x40000000006e of the MFT"); here the record the
+reference names is hotfixed whatever its sequence, as with sequence 0. With sequence 0 (Windows runs 2026-12-01: plain, a crowded base that
+splits the mapping into record 15, and a base crowded by $MFT's own resident
+list) the hotfix gives the same $MFT mapping, the same new cluster, copied
+neighbours, emptied record and $BadClus entry, the same record 15 piece and
+list placement, and the same move of $MFT's bitmap to an extension. Before
+running chkdsk the Windows guest mounts the volume, and the NTFS driver then
+makes $MFT's resident attribute list nonresident at 256 KiB; those cases are
+compared from the mounted volume.
+GenerateUsedNotFoundEntries may open a new 512 KiB $SDS block and grow the
+stream's allocation, as Windows' attribute write does; clusters that continue
+the last run join it. An exact duplicate name loses its twin as
+DeleteDuplicateFileNames does and the link count is recounted; Windows' BadFRS
+first runs NTFS_FRS_STRUCTURE::Sort, which deletes both of two identical
+indexed attributes, so the file loses every name (and then its data,
+AssureHasDataAttribute) while the parent keeps its index entry and Windows'
+own read-only check fails; that is not reproduced. CrossLink and BadClusters handle system streams too; one that
+cannot move ($MFT, $MFTMirr, $Bitmap, $Boot, $BadClus) keeps its clusters and
+the other side takes the copy. Windows runs (2026-11-29) give the same result
+for the $Quota:$O order, the $SDS growth (block, offset and run), the
+canned descriptor in an attribute-list family and the $LogFile cross-link
+(where Windows empties $LogFile and the volume no longer mounts; the copy is
+kept here), and Windows' read-only check finds nothing in our results beyond
+what a source already had. Windows
+writes a rebuilt index, a rewritten attribute list and the $DATA it re-adds
+under new attribute ids; the ids are kept here. Windows hangs on a user file
+cross-linked onto $Boot. Every handler but BadRecord verifies its records as
+FrsVerify does without the fix flag: after the header, fixups and family, the
+read-only record checks whose findings count there (Sort's deletions of
+same-named attributes, the system-record and base-record rules of
+VerifyAndFix, LoneFrsAllocationCheck2, VerifyAndFixFrsSd, ValidateReparsePoint,
+ValidateEa, member MFT bits) make the record corrupt and the command fail, as
+"unexpected corruption" does in the Windows runs of AllocateRecord and
+CrossLink on a damaged record. VerifyAndFixFileNames findings and Sort's swaps
+do not count (a Windows run with FILE_NAMEs out of value order found no
+corruption). Salvage liveness probes and parent lookups that Windows makes
+without FrsVerify keep the structural check only (frs_structure).
+Still forcing a full check: header damage, unreadable records and name damage
+in system records 0-15 (Windows' spot action there frees or empties the system
+file), a resident $MFT $DATA that would have to grow (no formatter in use
+creates one), a flush of $MFT whose mapping finds no record even after
+Windows' fallbacks (list and bitmap made nonresident, bitmap moved out), a $SDS stop where Windows
+itself revalidates the whole stream and fails, and a $SDS shrink that would
+discard readable descriptors after a damaged entry. Deliberate deviations from Windows, each documented at its
+handler: an unreadable record logged with its sequence number is hotfixed
+(Windows' HotFixFrsEntry fails there); record 15 another file uses is left to
+that file (Windows overwrites it); where Windows discards readable data (CrossLink deletes the second
+stream; IndexOffset truncates and IndexAttribute purges an index) the second
+stream receives a copy of the shared clusters and damaged indexes are rebuilt
+from every entry that still parses and matches a live FILE_NAME; leaked
+clusters are never left behind; and cases Windows would leave inconsistent
+(for example a name-less directory after BreakCycle) force a full check instead.
+Windows also replaces a file's unnamed $DATA with an empty stream after any
+record fix (AssureHasDataAttribute) and empties resident $DATA when it rewrites
+$STANDARD_INFORMATION; both lose readable data and are not reproduced. One
+command publishes part of its work before failing: an unreadable in-use MFT
+record is hotfixed (its $MFT cluster remapped, readable
+neighbours copied, the old clusters added to $BadClus) and then forces a full
+check, because finding the lost file's clusters and names needs a volume
+scan. Every other failed
+command publishes nothing.
+Like Windows /F (NTFS_SA::VerifyAndFix -> ClearVerifyCorruptStreams), a
+completed full repair resets the log by writing "Jack" over the start of
+$Repair:$Verify and $Repair:$Corrupt. A clean volume whose log holds no requests
+is left unwritten. Reset markers from a completed full check invalidate stale
+commands. A dedicated journal identity selects native validation again through
+--resume-repair. Persistent surface failures can also use the existing archive
+recovery and loss-map path, which acknowledges only after relocation and
+complete validation under the same durable journal.
+Test fixtures must be dirty volumes: GPT-built controls are clean, so the suites
+use copies whose $Volume flags word (in $MFT and $MFTMirr) has the dirty bit
+set. checker:spotfix-plan runs the three handler suites; checker:spotfix-native
+covers log framing, unusable logs, acknowledgement at every publication boundary
+and the Windows corpus (SLATE_SPOTFIX_CORPUS: case directories holding
+logged/windows.img written by Windows itself; ours/spot.img is produced for
+side-by-side checks with Windows' own /spotfix result).
+The checker:spotfix-commands selector checks exported-stream framing and, with
+--ignored, takes SLATE_SPOTFIX_COMMANDS, SLATE_SPOTFIX_FIXTURES,
+SLATE_SPOTFIX_CLEAN, SLATE_SPOTFIX_EXPECTED and SLATE_SPOTFIX_OUTPUT. It verifies
+all command routes, unchanged refusals, clean no-ops and every full-repair resume
+boundary. The private online-scan guest also accepts --command-fixtures with an
+ea.img, hexadecimal serial file and commands directory for public API checks.
+The checker:spotfix-native selector checks log framing and, with --ignored,
+takes SLATE_NATIVE_CORRUPT_LOG, SLATE_NATIVE_CORRUPT_ACK,
+SLATE_NATIVE_SPOTFIX_SOURCE, SLATE_NATIVE_SPOTFIX_CONTROLS and
+SLATE_SPOTFIX_OUTPUT. It compares a native acknowledgement, resets unusable
+logs and checks every publication boundary, including a torn checkpoint.
+The private guest accepts --native-fixture and --native-payload-sha256 for
+mounted refusal, interrupted repair, resume and subsequent writes.
+Confirmed damage also journals dirty/full-check flags in both volume copies.
+Those requests survive idle parking, resumed writes and clean unmount. Queue
+publication failure still attempts to retain the request. Only a successful
+complete offline repair clears it; a clean scan does not mark a healthy volume.
+`kernel:online-scan-vm` takes explicit kernel, module, checker, fixtures and output
+paths. Its fixture directory contains base, online, deferred and blocked images;
+the private guest tests freeze lifetime, concurrent writers, three typed repairs,
+queue failure, stale findings and clean offline completion. It compares every
+snapshot byte after buffered, direct, mapped and discard writes, checks resource
+exhaustion and killed-holder cleanup, and observes writers progressing during
+snapshot reads and production scans.
+
+`checker.rs` resolves balanced or high resource budgets per online
 snapshot from available memory and ancestor cgroup limits. Unreadable cgroup
 pressure data disables optional caches; missing host memory information uses
 conservative fallback limits. Read-ahead grows only for consecutive reads and
 is subtracted from the working budget; zero cache budgets use streaming.
-Read-ahead belongs to a single frozen snapshot and is discarded before any
-mounted repair or thaw. The selected budget reaches full-index cache partitioning
+Read-ahead belongs to a single snapshot and is discarded before any
+mounted repair. The selected budget reaches full-index cache partitioning
 separately from AuditOptions; it changes execution resources, not checking
 coverage or the policy stored in a repair queue. Text and JSON report the budgets.
 Balanced scans may override the working percentage with 1–100 or select a
@@ -537,7 +850,7 @@ class and level; a real-time setting must be restorable before it is replaced.
 Successful scans confirm restoration before queue publication. These resource
 options stay separate from repair authorization and the stored index policy.
 
-Frozen repair preflight receives the same component budget. Its primary
+Stable snapshot repair preflight receives the same component budget. Its primary
 RepairPlan uses bounded 128KiB pending-payload views backed by the existing
 scratch file; nested plans keep uncached payloads. Updates replace cached bytes
 coherently, and eviction writes the complete valid view before removal. A failed
@@ -595,6 +908,7 @@ src/
 │   ├── bitlocker.rs            FVE headers, protectors, unlock and logical sector view
 │   ├── boot.rs                 Parse boot sector and validate volume geometry
 │   ├── bytes.rs                Checked endian readers/writers and byte-range helpers
+│   ├── corruption.rs           Validate typed corruption commands and trailing contexts
 │   ├── hibernation.rs          Classify hiberfil.sys header state
 │   ├── index.rs                Parse NTFS index roots, blocks, and entries
 │   ├── logfile.rs              Parse and encode $LogFile restart/record pages and fixups
@@ -663,11 +977,12 @@ src/
 │       └── ntfs-write-lab.rs   Disposable-image data and metadata write CLI
 └── tests/                      Core and tools integration-test sources
     ├── bitlocker/test_image.py Independent disposable clear-key unlock fixture
-    ├── core/                   Core unit tests (replay, runlist, attrlist, allocation, ...)
+    ├── core/                   Core unit tests (log framing, replay, runlist, allocation, ...)
     ├── checker/
     │   ├── consistency_tests.rs  Consistency audit and inventory unit tests
     │   ├── scan_resources.rs     Online scan budget selection
     │   ├── log_size_arguments.rs ntfs-chkdsk log-size argument parsing
+    │   ├── test_checked_markers.py Checked-state authority and dirty/partial controls
     │   ├── critical_file_recovery.rs Redundant fixed metadata and incomplete authority
     │   ├── encoded_file_recovery.rs Compression, opaque ciphertext and allocation exhaustion
     │   ├── in_place_recovery.rs    Exclusive claims and durable repair/recovery publication checks
@@ -683,6 +998,7 @@ src/
     │   └── verify_repair_interop.sh  Read-only ntfs-3g staged-image checks
     └── writer/
         ├── lifecycle.rs        Real writer lifecycle and I/O-failure checks
+        ├── checked_markers.rs  Checked-log handoff and initialization interruptions
         ├── compressed_completion.rs Native-limit families and scattered list/DATA retirement
         ├── compressed_crash.rs Split-unit retirement, list ownership and interrupted replay
         └── crash.rs            Loss, reordering, tearing, wrap, and protected-span checks
@@ -692,6 +1008,7 @@ kernel/
 ├── ntfs_parser.rs              Read-side Rust/C ABI and shared core inclusion
 ├── writer.rs                   Write-side Rust/C ABI and persistent Writer session
 ├── vfs_bridge.c                Linux VFS callbacks and block-layer I/O
+├── scan_snapshot.c / .h        Bounded read-only device snapshots and their ioctl contract
 ├── Makefile                    Kbuild module assembly and kernel API probes
 ├── patches/
 │   └── wsl-6.18-cross-view-fanotify.patch  Mount snapshots and projected fanotify paths

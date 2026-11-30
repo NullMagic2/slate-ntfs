@@ -94,6 +94,13 @@ SLATE_DIRECTORY_REPAIR_SOURCE=/path/to/disposable-split-directory.img bash test.
 
 ## Implemented diagnostic boundary
 
+Checked-state parsing distinguishes a protected signature-only primary from
+sequence-bearing paired prefixes. Both restart copies must validate, and a dirty
+signature-only volume cannot suppress recovery. Half-published or conflicting
+paired markers remain under review. Writer initialization preserves the original
+authority until obsolete history is flushed, then publishes a higher-generation
+checkpoint; failed initialization cannot become a writable session.
+
 `ntfs-chkdsk --recovery-status IMAGE` opens the image read-only and reports
 `log_state`, `hibernation_file_present`, `hibernation_state`, and `dirty`. `--status` retains its
 single `dirty=0` or `dirty=1` output for callers that only need the flag.
@@ -152,8 +159,13 @@ operations. Each target MFT record may appear once. Committed transactions
 receive redo bytes; unfinished transactions receive undo bytes. Security
 attributes, security IDs, timestamps, names and unrelated bytes remain
 unchanged. This restricted independent-target model makes interrupted undo
-repeatable without publishing compensation records; arbitrary histories
-require CLRs and remain unsupported.
+repeatable without publishing compensation records; the general planner also emits compensation records for interrupted undo.
+Prepared NTFS log transactions retain redo; active transactions roll back.
+A validated empty LFS 1.1 or 2.0 checkpoint can hand off to the writer even
+when its restart still lacks the clean-shutdown bit. Conversion retains the
+old checkpoint until the higher-generation checkpoint and restart pair are
+durable; ambiguous restart copies and nonempty histories still require recovery.
+Checkpoint-seeded and reused transaction slots retain their separate epochs.
 
 Publication order is executable:
 
@@ -177,22 +189,23 @@ outstanding operations.
 The volume dirty flag is preserved. A replay checkpoint does not establish
 that allocation, directory, security or other metadata is globally sound.
 No clean-unmount claim or writable kernel mount is enabled by this command.
-The captured Windows 11 log's grouped transfers/nonempty checkpoint tables
-are still outside this executable subset.
+Grouped transfers, nonempty checkpoint tables and circular native histories
+now use the general planner rather than this initial independent-target subset.
 
 `src/tests/recovery/test_native_replay.py` independently encodes native LFS records into
 fresh mkfs.ntfs images. It tests redo, undo, circular wrap, all six flush
 boundaries, torn checkpoint/restart pages, idempotence, source immutability,
 permission-metadata preservation, and refusal of bad target mappings,
 chains, clients, generations and fixups. NTFS-3G independently reads the
-resulting file contents. Windows recovery compatibility for transactions
-created by the new writer failed validation; see the outcome below.
+resulting file contents. The absent-buffer issue described below is fixed.
+Current Windows controls cover namespace, ADS, sparse/compressed streams,
+truncation, circular histories and prepared-versus-active decisions.
 
 The restart area's current LSN is not assumed to be the discovered log end.
 Complete single-page appends immediately beyond that LSN can be discovered
 and validated, including a durable commit before restart publication. Unknown
-or ambiguous pages still cause refusal. General tail/group discovery remains
-necessary for Windows histories. Output creation also
+or ambiguous pages still cause refusal. The general discovery path also resolves tail copies and grouped transfers
+in Windows histories. Output creation also
 flushes its parent directory before any metadata patches are applied.
 
 ## Required recovery sequence
@@ -275,7 +288,10 @@ Contents, chkdsk results and current-boot NTFS events were checked against
 unique run IDs and disk signatures. Read-only NTFS-3G readback after shutdown
 also passed. Reproduction and captured results are in
 `tests/windows/NATIVE_RECOVERY.md` and `NATIVE_RECOVERY_RESULTS.md`.
-General log recovery and allocation-changing writes remain unfinished.
+General replay and allocation-changing writes use guarded native histories;
+unknown layouts and unrecoverable gaps still refuse publication. Equal-length
+attribute updates include bounded header changes; complete record validation
+precedes publication and failure leaves the target unchanged.
 The kernel's bounded resident writer now uses native write authorization and
 VFS write_iter/fsync, with explicit experimental loop-device opt-in.
 
@@ -442,6 +458,32 @@ unreadable range is reported as fixed.
 
 ## Validation boundary
 
+Exported corruption-command streams must be completely validated before any
+metadata publication. Test malformed later records, unknown verbs, bad-sector
+escalation, mismatched volume serials, mounted/device claims and clean no-ops.
+Metadata/full-check requests reuse full repair and its external journal; verify
+interruption/resume, preserved DATA and permissions, and subsequent writes.
+Retain exported input; its decoder alone does not acknowledge on-volume entries.
+Native-log spot repair follows Windows /spotfix record by record: each handler
+verifies and fixes only its logged targets, completed records are acknowledged in
+ring order under the external journal, and the first record that cannot be
+completed keeps the rest pending and publishes dirty plus full-check flags.
+Validate on dirty volumes only (Windows discards the log on clean ones), compare
+each command's outcome with a Windows-written log and Windows' own /spotfix
+result, have Windows check our repaired image, and cover resume at every
+publication boundary, unusable logs and scoped-check failures. A full repair, or
+a log with unknown commands, malformed records or damaged checkpoints under plain
+repair, resets $Repair:$Verify and $Repair:$Corrupt as Windows /F does.
+Native surface requests recheck queued mapped/free ranges with sector retries.
+Readable ranges permit acknowledgement after complete metadata validation;
+persistent failures retain the request until archive recovery authenticates
+readable preimages, records loss, relocates owners and appends the checkpoint.
+The loss-map digest and external journal bind that acknowledgement to recovery.
+Exercise allocated/free failures and resume before and after acknowledgement.
+For batches, preserve each remaining-first position and native checkpoint slot
+advance, including slot reuse and generation wrap. Each retired record increments
+the per-run ordinal; only the final retirement starts the next empty generation.
+
 The initial missing-cluster-allocation-bit implementation passed 58 disposable-image cases in an isolated Ubuntu 22.04 VM: two formatter baselines, persisted subsets, partial-bit/sector persistence, flush interruption/resume, refusal cases and source preservation. The persistent-subset fixtures model repair outcomes independently; they are not physical power-loss tests.
 
 After that run, the user requested implementation only. Boot/MFT redundancy repair, MFT allocation-bit restoration, FILE_NAME marker repair, free-cluster reclamation and dry-run planning were added with compile checks only. Their combined matrix and Windows differential checks remain pending. The updated source is not covered by the earlier 58-case result.
@@ -456,10 +498,10 @@ After that run, the user requested implementation only. Boot/MFT redundancy repa
 - Supported dirty histories, multi-transaction redo/undo, deferred checkpoints and log wrap; unrecognized operations remain refused. Dirty flags must not be silently cleared.
 - BadClus overlap with fully readable data and injected unreadable sectors. Unreadable bytes must never become successful zero-filled data.
 - In-place crash points: partial external journal/header/checksum; journal fsync before parent-directory fsync; each primary/mirror dirty guard; every patch before/during/after write and flush; post-audit before each final flag word; completion hard-link creation and directory fsync; unlink of the working journal and final directory fsync. Resume with dropped, reordered and first-sector-only persistence; reject changed identity, truncation, checksum damage and foreign preimages.
-- Mounted-device and competing-claim refusal; already-completed-journal recovery; raw-device geometry; preserved journal permissions and exact preimages.
+- Mounted-device and competing-claim refusal; already-completed-journal recovery; raw-device geometry; preserved journal permissions and exact preimages. Queued repair also tests read-only and regular-image refusal without creating a journal, private queue capture despite later edits, rejected FIFO/symlink or malformed commands, and SLTSPT05 completion after loop-device renumbering. Legacy queues keep their original device-number binding; general journal resume still retains its existing identity contract. Queued repair uses the general planner with complete assessment and general pre-finalization validation.
 - In-place preflight must detect a foreign byte in the last planned range before any device write; repeat with clean/dirty guard words and every partial-resume state.
 - Mounted EA repair: valid/no-op, damaged counters, missing summary with/without base-record room, malformed/duplicate EAs, ATTRIBUTE_LIST refusal, stale sequence, read-only mounts/views, user-namespace privilege refusal and wrong-filesystem refusal. Race with EA/security-label changes, rename/unlink, ordinary writes, freeze and remount. Fail each journal write/flush; verify EA bytes, stream hashes, permissions and cached peer state remain unchanged. Check durability after remount and with native Windows CHKDSK.
-- Online audit: normal success, audit error, freeze failure, checker SIGINT/SIGKILL, startup pipe failure and helper thaw failure; confirm writers resume. The separate helper must remain alive when the checking process exits. No online repair claim.
+- Online audit and scan: normal success, audit/report error, competing freeze, SIGINT/SIGTERM/SIGKILL during helper startup and malformed/helper-error replies; confirm writers resume. The disposable online-scan VM also exercises mounted allocation/EA/DATA repair, delegated and read-only refusal, queue ENOSPC, forced deferral, stale findings and offline completion. Confirmed remaining damage also journals dirty/full-check requests, including on queue ENOSPC; verify both volume copies through idle park/resume and unmount. A validated offline completion clears them. Online scans thaw before auditing a bounded copy-on-write snapshot. Verify its complete bytes after buffered, direct, mapped and discard writes, writer progress, privilege/identity gates, resource exhaustion without failed application writes, and descriptor cleanup after caller death. Mounted checks retain their full-audit freeze; native snapshot controls remain separate.
 - Bitmap boundary bytes, trailing padding, huge allocated/free ranges, fragmented ownership and inventory/edit-limit refusal. No silent truncation at a limit.
 
 
@@ -471,7 +513,7 @@ After that run, the user requested implementation only. Boot/MFT redundancy repa
   value updates preserve their remaining value bytes and child pointers.
   Discovery replaces the 65536-record and 256-page-group cutoffs with checked
   physical-log bounds. Missing records, surviving commits beyond gaps, unknown
-  operations and in-doubt prepared transactions still refuse recovery.
+  operations and invalid transaction chains still refuse recovery.
 - Offline MFT access assembles DATA/bitmap mappings through sequence-checked
   extension records. An extension is read only through an already verified
   prefix; circular/unreachable bootstrap dependencies are refused. The assembled
@@ -501,7 +543,7 @@ After that run, the user requested implementation only. Boot/MFT redundancy repa
 
 This is an expanded implementation, not complete native CHKDSK parity. Supported
 relative index operations use the shared native replay planner; unknown layouts,
-in-doubt prepared transactions and unrecoverable log gaps still stop replay.
+invalid transaction chains and unrecoverable log gaps still stop replay.
 The former 64 MiB LogFile snapshot bound is removed. Log publication still uses
 supported 4 KiB/64-byte geometry. Targets, transaction state, descriptors and
 page inventories use scratch files; individual records and decoded runlists
@@ -511,6 +553,17 @@ Structural repair handles supported naming conflicts, cycles, nameless intact
 objects and exhausted MFT allocation. Lost MFT attribute bodies, unreachable
 bootstrap prefixes and shared primary/mirror sector loss remain unresolved.
 Reserved system-file cross-links need independent reconstruction evidence.
+
+`--skip-cycles` omits directory-cycle detection and cycle removal in checks and
+repairs, including surface recovery, online scans and scheduled work. Index,
+filename, reachability and allocation checks still run under the selected index
+policy. Reports set `directory_cycles_checked=0`; success covers the selected
+checks and does not establish that the directory graph is acyclic. The option
+corresponds to CHKDSK `/C`. A normal check or repair includes cycle detection.
+Online repair queues retain this policy for `--spotfix`; an explicit policy
+override is refused. Repair journals and scheduled jobs bind the same policy,
+so interrupted work cannot resume with a different coverage selection. Legacy
+queue, job and surface-journal records retain their original default meaning.
 
 Complete-family metadata checks include EA summaries, link counts, filename
 sizes/timestamps/flags, reparse indexes, object IDs, quota controls/lookups and
@@ -612,7 +665,7 @@ Run the existing native-replay and repair crash matrices, plus:
 1. Native replay: both LFS versions; 512/4096-byte volume sectors; a log page
    crossing physical runs; more than 65536 records; circular wrap; partial
    root/allocation value redo and undo; stale references, mixed winners/losers,
-   unsupported relative operations and in-doubt prepared transactions.
+   unsupported operation layouts and prepared/active/committed transaction decisions.
 2. Fail before/during/after every compensation page fragment write and its
    flush; every target and mirror write/flush; checkpoint record write/flush;
    secondary restart write/flush; primary restart write/flush. Drop all pending
@@ -665,9 +718,11 @@ Run the existing native-replay and repair crash matrices, plus:
 5. Otherwise run `--repair-in-place` (or `--resume-repair`). The structural plan
    replays pending journal transactions before any repair phase, so later
    phases see the volume as a Windows mount would leave it.
-6. Answer volume flag 0x0002 with an in-place journal resize, or resume an
-   interrupted one. A contiguous journal between 2 MiB and 4 GiB keeps its
-   size; anything else is rebuilt at the default size.
+6. Answer volume flag 0x0002 with an automatic in-place journal resize, or
+   resume the exact size or policy retained in its journal. A log from 2 MiB
+   to below 4 GiB keeps its size, including fragmented layouts. Other sizes
+   use the volume-based default. Explicit resize commands accept `auto`,
+   `default`, or a size; `default` always selects the volume-based size.
 
 Exit status: 0 clean, 1 repaired after a passing check, 4 unresolved or
 declined, 8 failed. Flag 0x0010 is answered inside structural repair: the

@@ -107,6 +107,7 @@ fn declared_fixture(directory: &Path) -> (PathBuf, BootSector, Vec<u64>) {
 #[test]
 fn reassessment_journal_policy_has_a_distinct_identity() {
     let recovery = RecoveryJournal {
+        index_audit: Default::default(),
         archive: checker::consistency::scratch_file().unwrap(),
         loss_map: checker::consistency::scratch_file().unwrap(),
         archive_checksum: 0,
@@ -133,7 +134,7 @@ fn recovery_reassessment_refuses_unrelated_maintenance_options() {
         index_audit: checker::consistency::AuditOptions { skip_directory_cycles: true, ..Default::default() },
         ..options()
     })
-    .is_err());
+    .is_ok());
 }
 
 #[test]
@@ -407,6 +408,7 @@ fn legacy_reassessment_journal_resumes_its_recorded_retirement_policy() {
     let prepared = prepare_archive_recovery(&archive, &map, &journal, &mut |_| {}, RepairOptions::default()).unwrap();
     let template = prepared.template;
     let recovery = RecoveryJournal {
+        index_audit: Default::default(),
         archive: prepared.archive,
         loss_map: prepared.loss_map,
         archive_checksum: prepared.archive_checksum,

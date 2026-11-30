@@ -45,9 +45,9 @@ const SLOT_VALUE_OFFSET: usize = 8;
 const SLOT_PRESENT: u8 = 1;
 /// Finding spool rows: code length, severity, record, detail length, code, detail.
 const FINDING_HEADER_BYTES: usize = 14;
-const FINDING_RECORD_OFFSET: usize = 2;
+pub(super) const FINDING_RECORD_OFFSET: usize = 2;
 const FINDING_DETAIL_LENGTH_OFFSET: usize = 10;
-const NO_RECORD: u64 = u64::MAX;
+pub(super) const NO_RECORD: u64 = u64::MAX;
 const BITS_PER_BYTE: u64 = u8::BITS as u64;
 const BITMAP_READ_BYTES: usize = 8192;
 /// MFT bitmap streams consist of quadwords, each covering 64 records.
@@ -419,6 +419,7 @@ pub struct OnlineRepairStatus {
     pub scan_memory_percent: Option<u8>,
     pub scan_io_priority: Option<super::ScanIoPriority>,
     pub scan_write_cache_bytes: Option<u64>,
+    pub scan_snapshot_bytes: u64,
     pub(crate) scan_budget: super::ScanBudget,
     pub(crate) write_views: Option<crate::recovery_io::WriteViewStats>,
     pub online_repairs_bypassed: bool,
@@ -439,10 +440,11 @@ pub struct AuditOptions {
 }
 
 /// Queue policy word: cache passes in the low 16 bits (all ones means auto),
-/// and the quick-check flag in bit 16.
+/// followed by the quick-check and cycle-skipping flags.
 const POLICY_AUTO_PASSES: u16 = u16::MAX;
 const POLICY_QUICK_SHIFT: u32 = u16::BITS;
-const POLICY_KNOWN_BITS: u64 = (1 << (POLICY_QUICK_SHIFT + 1)) - 1;
+const POLICY_SKIP_CYCLES_SHIFT: u32 = POLICY_QUICK_SHIFT + 1;
+const POLICY_KNOWN_BITS: u64 = (1 << (POLICY_SKIP_CYCLES_SHIFT + 1)) - 1;
 
 impl AuditOptions {
     pub(crate) fn index_policy_word(self) -> u64 {
@@ -451,7 +453,9 @@ impl AuditOptions {
             IndexCachePasses::Streaming => 0,
             IndexCachePasses::Count(n) => n.get(),
         };
-        u64::from(passes) | (u64::from(self.index_check == IndexCheck::Quick) << POLICY_QUICK_SHIFT)
+        u64::from(passes)
+            | (u64::from(self.index_check == IndexCheck::Quick) << POLICY_QUICK_SHIFT)
+            | (u64::from(self.skip_directory_cycles) << POLICY_SKIP_CYCLES_SHIFT)
     }
 
     pub(crate) fn from_index_policy_word(word: u64) -> Option<Self> {
@@ -463,8 +467,9 @@ impl AuditOptions {
             0 => IndexCachePasses::Streaming,
             count => IndexCachePasses::Count(std::num::NonZeroU16::new(count)?),
         };
-        let index_check = if word >> POLICY_QUICK_SHIFT == 0 { IndexCheck::Full } else { IndexCheck::Quick };
-        Some(Self { skip_directory_cycles: false, index_check, index_cache_passes })
+        let index_check = if word & (1 << POLICY_QUICK_SHIFT) == 0 { IndexCheck::Full } else { IndexCheck::Quick };
+        let skip_directory_cycles = word & (1 << POLICY_SKIP_CYCLES_SHIFT) != 0;
+        Some(Self { skip_directory_cycles, index_check, index_cache_passes })
     }
 }
 
@@ -619,6 +624,7 @@ impl Audit {
                 output,
                 concat!(
                     ",\"scan_resources\":\"{}\",\"scan_read_buffer_bytes\":{},\"scan_index_cache_bytes\":{}",
+                    ",\"scan_snapshot_limit_bytes\":{}",
                     ",\"scan_write_view_cache_bytes\":{},\"scan_write_cache_requested_bytes\":{}",
                     ",\"scan_write_view_peak_bytes\":{},\"scan_write_view_hits\":{},\"scan_write_view_spills\":{}",
                     ",\"scan_memory_percent\":{},\"scan_io_priority\":"
@@ -626,6 +632,7 @@ impl Audit {
                 status.scan_resources.name(),
                 status.scan_budget.read_buffer_bytes,
                 status.scan_budget.index_cache_bytes,
+                status.scan_snapshot_bytes,
                 status.scan_budget.write_view_cache_bytes,
                 optional(status.scan_write_cache_bytes, "null"),
                 optional(views.map(|stats| stats.peak_bytes), "null"),
@@ -700,10 +707,11 @@ impl Audit {
             let views = status.write_views;
             writeln!(
                 output,
-                "scan_resources={} scan_read_buffer_bytes={} scan_index_cache_bytes={}",
+                "scan_resources={} scan_read_buffer_bytes={} scan_index_cache_bytes={} scan_snapshot_limit_bytes={}",
                 status.scan_resources.name(),
                 status.scan_budget.read_buffer_bytes,
-                status.scan_budget.index_cache_bytes
+                status.scan_budget.index_cache_bytes,
+                status.scan_snapshot_bytes
             )?;
             writeln!(
                 output,
@@ -2189,10 +2197,12 @@ fn audit_security_inventory<R: ReadAt>(
         Ok(()) => {
             references.seek(SeekFrom::Start(0))?;
             let mut previous = None;
+            let mut missing = false;
             while let Some([security_id, record, _, _]) = inventory_next(references)? {
-                if previous.replace(security_id) != Some(security_id)
-                    && inventory_find(&mut indexed, security_id)?.is_none()
-                {
+                if previous.replace(security_id) != Some(security_id) {
+                    missing = inventory_find(&mut indexed, security_id)?.is_none();
+                }
+                if missing {
                     out.finding(
                         "security-invalid",
                         Some(record),

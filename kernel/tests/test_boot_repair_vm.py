@@ -145,7 +145,7 @@ case "$mode" in
         umount "$root"
         ;;
     index-schedule)
-        "$checker" --index-check=quick --index-cache-passes=0 --repair-log-size=8M --repair-storage "$storage" --schedule-repair "$device"
+        "$checker" --quick --index-cache-passes=0 --repair-log-size=8M --repair-storage "$storage" --schedule-repair "$device"
         "$checker" --schedule-status "$uuid" | grep 'state=pending'
         ;;
     intent-tamper)
@@ -154,7 +154,7 @@ case "$mode" in
         sed -i 's/^8388608$/12582912/' "$config"
         if "$checker" --run-scheduled-repair "$uuid"; then exit 1; else test "$?" -eq 8; fi
         cp /tmp/original-job "$config"
-        if "$checker" --index-check=full --repair "$device"; then exit 1; else test "$?" -eq 8; fi
+        if "$checker" --repair "$device"; then exit 1; else test "$?" -eq 8; fi
         "$checker" --schedule-status "$uuid" | grep 'state=pending'
         ;;
     index-interrupt|resize-interrupt|surface-interrupt|reassess-interrupt|surface-completed-interrupt|resize-completed-interrupt)
@@ -207,7 +207,7 @@ case "$mode" in
         ;;
     unsupported)
         if "$checker" --skip-cycles --repair-storage "$storage" --schedule-repair "$device"; then exit 1; else test "$?" -eq 16; fi
-        if "$checker" --recover-data --index-check=quick --repair-storage "$storage" --schedule-repair "$device"; then exit 1; fi
+        if "$checker" --recover-data --quick --repair-storage "$storage" --schedule-repair "$device"; then exit 1; fi
         if "$checker" --repair-log-size=1 --schedule-repair "$device"; then exit 1; else test "$?" -eq 16; fi
         if "$checker" --log /tmp/report --schedule-repair "$device"; then exit 1; else test "$?" -eq 16; fi
         test -z "$(find /etc/slate-ntfs/boot-repair -name '*.job' -print)"

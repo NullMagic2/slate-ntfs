@@ -86,7 +86,7 @@ fn versioned_intent_preserves_index_cache_and_log_size() {
     ));
     assert!(operation_matches(job.intent, "resize", Operation::Resize(REQUESTED_LOG_BYTES)));
     assert!(!operation_matches(job.intent, "resize", Operation::Resize(REQUESTED_LOG_BYTES * 2)));
-    assert!(!operation_matches(job.intent, "surface", Operation::Surface(false)));
+    assert!(!operation_matches(job.intent, "surface", Operation::Surface(false, Default::default())));
     assert!(!operation_matches(
         job.intent,
         "verify",
@@ -108,9 +108,46 @@ fn surface_commands_retain_recovery_mode_and_private_artifact_names() {
         assert!(arguments.contains(&"/uncreated-scheduled-test-store/surface.archive"));
         assert!(arguments.contains(&"/uncreated-scheduled-test-store/surface.loss-map"));
         assert!(arguments.contains(&"/uncreated-scheduled-test-store/surface.journal"));
-        assert!(operation_matches(job.intent, "surface", Operation::Surface(surface == SurfaceIntent::Reassess)));
-        assert!(!operation_matches(job.intent, "surface", Operation::Surface(surface != SurfaceIntent::Reassess)));
+        assert!(operation_matches(
+            job.intent,
+            "surface",
+            Operation::Surface(surface == SurfaceIntent::Reassess, job.intent.audit)
+        ));
+        assert!(!operation_matches(
+            job.intent,
+            "surface",
+            Operation::Surface(surface != SurfaceIntent::Reassess, job.intent.audit)
+        ));
         assert!(!operation_matches(job.intent, "surface", Operation::Resize(REQUESTED_LOG_BYTES)));
+    }
+}
+
+#[test]
+fn scheduled_cycle_policy_reaches_each_check_and_repair_stage() {
+    let directory = Path::new("/uncreated-cycle-test-store");
+    for surface in [SurfaceIntent::None, SurfaceIntent::Recover, SurfaceIntent::Reassess] {
+        let mut job = job();
+        job.intent.surface = surface;
+        job.intent.audit.skip_directory_cycles = true;
+        assert_eq!(Job::decode(&job.encode().unwrap()).unwrap(), job);
+        for step in ["repair", "verify"] {
+            let command = step_command(&job, directory, step).unwrap();
+            assert!(command.get_args().any(|arg| arg == "--skip-cycles"));
+        }
+        if surface != SurfaceIntent::None {
+            let command = step_command(&job, directory, "surface").unwrap();
+            assert!(command.get_args().any(|arg| arg == "--skip-cycles"));
+            assert!(operation_matches(
+                job.intent,
+                "surface",
+                Operation::Surface(surface == SurfaceIntent::Reassess, job.intent.audit)
+            ));
+            assert!(!operation_matches(
+                job.intent,
+                "surface",
+                Operation::Surface(surface == SurfaceIntent::Reassess, AuditOptions::default())
+            ));
+        }
     }
 }
 
@@ -130,7 +167,7 @@ fn legacy_jobs_mean_only_ordinary_repair() {
 fn unsupported_maintenance_combinations_are_refused_before_scheduling() {
     let skipped =
         Intent { audit: AuditOptions { skip_directory_cycles: true, ..Default::default() }, ..Default::default() };
-    assert!(skipped.validate().unwrap_err().to_string().contains("read-only"));
+    assert!(skipped.validate().is_ok());
     let reduced_surface = Intent {
         surface: SurfaceIntent::Recover,
         audit: AuditOptions { index_check: IndexCheck::Quick, ..Default::default() },
@@ -181,5 +218,44 @@ fn cleanup_intent_preserves_older_jobs_and_binds_the_repair_stage() {
         let operation = Operation::Repair { audit: requested.intent.audit, cleanup_security };
         assert_eq!(operation_matches(requested.intent, "repair", operation), cleanup_security);
         assert_eq!(operation_matches(plain.intent, "repair", operation), !cleanup_security);
+    }
+}
+
+#[test]
+fn generated_index_arguments_select_direct_commands_and_preserve_repair_modes() {
+    for mode in [IndexCheck::Full, IndexCheck::Quick] {
+        for operation in ["--check", "--repair", "--repair-in-place", "--resume-repair"] {
+            let mut command = Command::new("ntfs-chkdsk");
+            let selected =
+                index_arguments(&mut command, AuditOptions { index_check: mode, ..Default::default() }, operation);
+            let arguments: Vec<_> = command.get_args().map(|argument| argument.to_str().unwrap()).collect();
+            let quick = mode == IndexCheck::Quick;
+            let expected = match (quick, operation) {
+                (true, "--check") => "--quick-check",
+                (true, "--repair") => "--quick-repair",
+                _ => operation,
+            };
+            assert_eq!(selected, expected);
+            let expected_arguments = if quick && selected == operation {
+                vec!["--quick", "--index-cache-passes=auto"]
+            } else {
+                vec!["--index-cache-passes=auto"]
+            };
+            assert_eq!(arguments, expected_arguments);
+        }
+    }
+}
+
+#[test]
+fn scheduled_log_size_policies_survive_encoding_and_generate_readable_commands() {
+    use crate::recovery_io::LogResizeRequest;
+    for request in [LogResizeRequest::Automatic, LogResizeRequest::Default] {
+        let mut job = job();
+        job.intent.log_bytes = Some(request.word());
+        assert_eq!(Job::decode(&job.encode().unwrap()).unwrap(), job);
+        let directory = std::path::Path::new("/private-test-store");
+        let command = step_command(&job, directory, "resize").unwrap();
+        let args: Vec<_> = command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|pair| pair == ["--resize-log-in-place", &request.to_string()]));
     }
 }

@@ -981,7 +981,7 @@ fn window_zeroing_truncate_trim_and_remount() {
 }
 
 #[test]
-#[ignore = "requires SLATE_NAMESPACE_SOURCE with at least forty namespace fixture objects"]
+#[ignore = "requires SLATE_NAMESPACE_SOURCE with more empty z-prefixed files than MAX_PATCHES"]
 fn committed_hold_capacity_checkpoints_before_reuse() {
     let source =
         std::env::var_os("SLATE_NAMESPACE_SOURCE").expect("set SLATE_NAMESPACE_SOURCE to run this fixture-backed test");
@@ -1008,32 +1008,40 @@ fn committed_hold_capacity_checkpoints_before_reuse() {
             })
             .unwrap();
     }
-    assert!(refs.len() >= 40);
-    let refs: Vec<_> = refs.into_iter().take(40).collect();
+    let required = ntfs_rs::metadata_tx::MAX_PATCHES + 1;
+    assert!(refs.len() >= required, "hold-capacity fixture needs {required} empty files");
+    let refs: Vec<_> = refs.into_iter().take(required).collect();
+    for &reference in &refs {
+        assert!(content(Path::new(&source), boot, reference).is_empty(), "hold-capacity fixture files must be empty");
+    }
     let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
     let mut writer = Writer::prepare(&mut image, boot, &mut scratch).unwrap();
     writer.attach_batch(Box::leak(vec![0; BATCH_BYTES].into_boxed_slice())).unwrap();
     writer.initialize(&mut image, &mut scratch).unwrap();
     let mut cases = 0;
+    let mut checked_spill = false;
     for (n, &reference) in refs.iter().enumerate() {
-        let baseline = if n == 32 { image.bytes.clone() } else { Vec::new() };
+        let baseline = if !checked_spill { image.bytes.clone() } else { Vec::new() };
+        let held_before = image.held.len();
         image.trace.clear();
         writer.write(&mut image, reference, 0, &[b'B'; 16], &mut scratch).unwrap();
         writer.drain(&mut image, &mut scratch).unwrap();
-        assert!(image.held.len() <= 36, "unbounded held images");
+        assert!(image.held.len() <= ntfs_rs::metadata_tx::MAX_PATCHES, "unbounded held images at {n}");
         let flushes = image.trace.iter().filter(|e| e.is_none()).count();
         // The file and its nonresident parent index exceed a single packed
         // page. Two WAL barriers are required without a capacity checkpoint.
         assert_eq!(flushes, 2, "hold capacity spill at {n}");
-        if n == 32 {
+        if !checked_spill && image.held.len() < held_before {
             cases = window_crashes(&image, &baseline, boot, reference, 0, 16, "hold-capacity", &dir);
+            checked_spill = true;
         }
     }
+    assert!(checked_spill, "fixture did not exhaust the committed image capacity");
     writer.finish(&mut image, &mut scratch).unwrap();
     assert!(image.held.is_empty());
     let path = dir.join("audit.img");
     fs::write(&path, &image.bytes).unwrap();
-    for reference in refs {
+    for &reference in &refs {
         assert_eq!(content(&path, boot, reference), vec![b'B'; 16]);
     }
     let audit = crate::checker::consistency::audit(&path, boot, Default::default()).unwrap();
@@ -1045,7 +1053,8 @@ fn committed_hold_capacity_checkpoints_before_reuse() {
     assert_eq!(findings(&audit), findings(&baseline_audit));
     assert_eq!(audit.referenced_clusters, audit.allocated_clusters);
     eprintln!(
-        "PASS held capacity: {cases} crash cases; 40 contents intact; allocation balanced, audit findings unchanged"
+        "PASS held capacity: {cases} crash cases; {} contents intact; allocation balanced, audit findings unchanged",
+        refs.len()
     );
     fs::remove_dir_all(dir).unwrap();
 }

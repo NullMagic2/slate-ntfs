@@ -22,6 +22,8 @@ pub mod boot;
 pub mod bytes;
 #[path = "crypto/ccm.rs"]
 pub mod ccm;
+#[path = "ondisk/corruption.rs"]
+pub mod corruption;
 #[path = "ops/ea.rs"]
 pub mod ea;
 #[path = "ops/file_lifecycle.rs"]

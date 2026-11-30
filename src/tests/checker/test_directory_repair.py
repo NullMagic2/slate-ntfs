@@ -1097,7 +1097,7 @@ def main():
         assessment = subprocess.run([str(CHECKER), '--json', '--audit', str(path)], capture_output=True, text=True)
         destination = WORK / (case + '-host.img')
         destination.unlink(missing_ok=True)
-        repair_options = ['--index-check=quick'] if case.endswith('-quick') else []
+        repair_options = ['--quick'] if case.endswith('-quick') else []
         repair = subprocess.run(
             [str(CHECKER), *repair_options, '--repair-to', str(path), str(destination)],
             capture_output=True, text=True,

@@ -272,7 +272,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_drain(
     }
     let writer = unsafe { &mut *state };
     let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, METADATA_SCRATCH_BYTES) };
-    // An idle session is already clean and has nothing to write.
+    // An idle session already has a durable checkpoint and nothing to write.
     if writer.parked() {
         return 0;
     }
@@ -385,7 +385,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_trim(
     }
     let writer = unsafe { &mut *state };
     let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, METADATA_SCRATCH_BYTES) };
-    // An idle session is already clean and has nothing to write.
+    // An idle session already has a durable checkpoint and nothing to write.
     if writer.parked() {
         return 0;
     }
@@ -410,7 +410,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_finish(
     // SAFETY: C quiesces writes and holds the volume lock for the whole call.
     let writer = unsafe { &mut *state };
     let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, METADATA_SCRATCH_BYTES) };
-    // An idle session is already clean and has nothing to write.
+    // An idle session already has a durable checkpoint and nothing to write.
     if writer.parked() {
         return 0;
     }
@@ -761,7 +761,8 @@ pub unsafe extern "C" fn ntfs_rs_writer_create(
     }
 }
 
-/// Publish the clean state of an idle session. C holds the volume lock and
+/// Publish the idle checkpoint, preserving any confirmed check request.
+/// C holds the volume lock and
 /// guarantees that no file is open for writing. Returns 0 or a negative errno.
 #[no_mangle]
 pub unsafe extern "C" fn ntfs_rs_writer_park(
@@ -779,6 +780,29 @@ pub unsafe extern "C" fn ntfs_rs_writer_park(
     let writer = unsafe { &mut *state };
     let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, METADATA_SCRATCH_BYTES) };
     writer.park(&mut device(context, read, write, flush), scratch).map_or_else(ffi_error, |()| 0)
+}
+
+/// Retain confirmed scan damage through the shared journaled flag publisher.
+/// C holds a mounted-write reference and the volume transaction lock.
+#[no_mangle]
+pub unsafe extern "C" fn ntfs_rs_writer_require_check(
+    state: *mut Writer,
+    context: *mut c_void,
+    read: ReadCallback,
+    write: WriteCallback,
+    flush: FlushCallback,
+    scratch: *mut u8,
+    expected_serial: u64,
+) -> c_int {
+    if state.is_null() || scratch.is_null() {
+        return ffi_error(Error::InvalidRecord);
+    }
+    // SAFETY: the bridge owns the writer and its full transaction scratch.
+    let writer = unsafe { &mut *state };
+    let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, METADATA_SCRATCH_BYTES) };
+    writer
+        .require_offline_check(&mut device(context, read, write, flush), expected_serial, scratch)
+        .map_or_else(ffi_error, c_int::from)
 }
 
 /// A value that advances with every journaled change, and whether the

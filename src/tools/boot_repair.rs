@@ -67,11 +67,12 @@ pub struct Intent {
 
 impl Intent {
     pub fn validate(self) -> io::Result<()> {
-        if self.audit.skip_directory_cycles {
-            return Err(reject("offline repair requires cycle checking; --skip-cycles is read-only"));
-        }
-        if self.surface != SurfaceIntent::None && self.audit != AuditOptions::default() {
-            return Err(reject("surface recovery requires full default index checking; omit index/cache overrides"));
+        if self.surface != SurfaceIntent::None
+            && (AuditOptions { skip_directory_cycles: false, ..self.audit }) != AuditOptions::default()
+        {
+            return Err(reject(
+                "surface recovery requires full index checking and default cache policy; cycle skipping is supported",
+            ));
         }
         if AuditOptions::from_index_policy_word(self.audit.index_policy_word()) != Some(self.audit) {
             return Err(reject("unsupported scheduled index policy"));
@@ -96,17 +97,26 @@ impl Intent {
     }
 }
 
-pub(crate) fn index_arguments(command: &mut Command, options: AuditOptions) {
-    let mode = match options.index_check {
-        IndexCheck::Full => "full",
-        IndexCheck::Quick => "quick",
+pub(crate) fn index_arguments(command: &mut Command, options: AuditOptions, operation: &'static str) -> &'static str {
+    if options.skip_directory_cycles {
+        command.arg("--skip-cycles");
+    }
+    let operation = match (options.index_check, operation) {
+        (IndexCheck::Quick, "--check") => "--quick-check",
+        (IndexCheck::Quick, "--repair") => "--quick-repair",
+        (IndexCheck::Quick, _) => {
+            command.arg("--quick");
+            operation
+        }
+        _ => operation,
     };
     let passes = match options.index_cache_passes {
         IndexCachePasses::Auto => "auto".to_owned(),
         IndexCachePasses::Streaming => "0".to_owned(),
         IndexCachePasses::Count(count) => count.to_string(),
     };
-    command.arg(format!("--index-check={mode}")).arg(format!("--index-cache-passes={passes}"));
+    command.arg(format!("--index-cache-passes={passes}"));
+    operation
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -621,7 +631,13 @@ pub fn status(device: &Path) -> io::Result<()> {
             job.storage_directory.display(),
             job.intent.surface.name(),
             job.intent.audit.index_policy_word(),
-            job.intent.log_bytes.map(|bytes| bytes.to_string()).unwrap_or_else(|| "unchanged".to_owned()),
+            job.intent
+                .log_bytes
+                .map(crate::recovery_io::LogResizeRequest::from_word)
+                .transpose()
+                .map_err(reject)?
+                .map(|request| request.to_string())
+                .unwrap_or_else(|| "unchanged".to_owned()),
             u8::from(job.intent.cleanup_security),
         ),
         None => println!("volume={uuid} state=not-scheduled"),
@@ -746,6 +762,9 @@ fn step_command(job: &Job, directory: &Path, step: &str) -> io::Result<Command> 
     match step {
         "surface" => {
             let journal = directory.join("surface.journal");
+            if job.intent.audit.skip_directory_cycles {
+                command.arg("--skip-cycles");
+            }
             let resume = journal.exists() || directory.join("surface.journal.completed").exists();
             if job.intent.surface == SurfaceIntent::Reassess {
                 command.arg("--rescan-bad");
@@ -764,21 +783,27 @@ fn step_command(job: &Job, directory: &Path, step: &str) -> io::Result<Command> 
             if job.intent.cleanup_security {
                 command.arg("--security-cleanup");
             }
-            index_arguments(&mut command, job.intent.audit);
-            command.args(["--force", "--repair"]).arg(job.device());
+            let operation = index_arguments(&mut command, job.intent.audit, "--repair");
+            command.args(["--force", operation]).arg(job.device());
         }
         "resize" => {
             let journal = directory.join("log-size.journal");
             let resume = journal.exists() || directory.join("log-size.journal.completed").exists();
             command
                 .arg(if resume { "--resume-log-resize" } else { "--resize-log-in-place" })
-                .arg(job.intent.log_bytes.ok_or_else(|| reject("missing scheduled log size"))?.to_string())
+                .arg(
+                    crate::recovery_io::LogResizeRequest::from_word(
+                        job.intent.log_bytes.ok_or_else(|| reject("missing scheduled log size"))?,
+                    )
+                    .map_err(reject)?
+                    .to_string(),
+                )
                 .arg(job.device())
                 .arg(journal);
         }
         "verify" => {
-            index_arguments(&mut command, job.intent.audit);
-            command.arg("--check").arg(job.device());
+            let operation = index_arguments(&mut command, job.intent.audit, "--check");
+            command.arg(operation).arg(job.device());
         }
         _ => return Err(reject("invalid scheduled repair stage")),
     }
@@ -866,7 +891,7 @@ pub fn run(device: &Path, mounted_storage: Option<&Path>) -> io::Result<i32> {
 pub(crate) enum Operation {
     Repair { audit: AuditOptions, cleanup_security: bool },
     Replay,
-    Surface(bool),
+    Surface(bool, AuditOptions),
     Resize(u64),
     Other,
 }
@@ -879,8 +904,10 @@ fn operation_matches(intent: Intent, step: &str, operation: Operation) -> bool {
         // Ordinary repair also answers an on-disk log resize request through
         // the existing checker sequence and its retained repair journal.
         ("repair", Operation::Replay | Operation::Resize(_)) => true,
-        ("surface", Operation::Surface(reassess)) => {
-            reassess == (intent.surface == SurfaceIntent::Reassess) && intent.surface != SurfaceIntent::None
+        ("surface", Operation::Surface(reassess, audit)) => {
+            audit == intent.audit
+                && reassess == (intent.surface == SurfaceIntent::Reassess)
+                && intent.surface != SurfaceIntent::None
         }
         ("resize", Operation::Resize(bytes)) => intent.log_bytes == Some(bytes),
         _ => false,

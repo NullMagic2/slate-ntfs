@@ -21,6 +21,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 #[path = "recovery.rs"]
 mod models;
+
+#[path = "spot_repair.rs"]
+mod spot_repair;
 use family::{RepairFamily, RepairSpace, StreamChange};
 pub use models::journal as recovery_journal;
 pub(crate) use models::plan::WriteViewStats;
@@ -41,6 +44,11 @@ pub(crate) fn checked_family_image<R: ReadAt>(
 
 /// The flags word a completed operation publishes over a journal guard's
 /// original word; `settle` is the operation's rule from `volume_info`.
+// NTFS_SPOTFIX_COMMANDS::ForceFullChkdsk: SetVolumeFlag(0x0101).
+fn force_full_check_flags(flags: u16) -> u16 {
+    flags | ntfs_rs::volume_info::VOLUME_IS_DIRTY | ntfs_rs::volume_info::VOLUME_FULL_CHECK_REQUIRED
+}
+
 fn settled_word(guard: &Patch, settle: fn(u16) -> u16) -> [u8; 2] {
     settle(u16::from_le_bytes([guard.before[0], guard.before[1]])).to_le_bytes()
 }
@@ -248,7 +256,7 @@ pub fn capture_refused_log(source: &Path, directory: &Path, reason: &str) -> io:
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(directory)?;
     let mut boot_bytes = [0; NTFS_SECTOR_BYTES];
-    let mut image = Image(File::open(source)?);
+    let mut image = Image(crate::linux::open_image(source)?);
     image.read_exact_at(0, &mut boot_bytes)?;
     let boot = ntfs_rs::boot::BootSector::parse(&boot_bytes)?;
     std::fs::write(directory.join("boot.bin"), boot_bytes)?;
@@ -446,7 +454,7 @@ fn bootstrap_metadata_matches(primary: &[u8], mirror: &[u8]) -> io::Result<bool>
 pub(crate) fn bootstrap_boot(source: &Path) -> io::Result<(ntfs_rs::boot::BootSector, Vec<Patch>)> {
     use ntfs_rs::boot::{BootSector, BOOT_SECTOR_BYTES};
 
-    let file = File::open(source)?;
+    let file = crate::linux::open_image(source)?;
     let length = image_length(&file)?;
     let mut image = Image(file);
     let mut primary = vec![0; BOOT_SECTOR_BYTES];
@@ -993,7 +1001,7 @@ fn record_repairs(
     patches: &mut RepairPlan,
     progress: &mut dyn FnMut(RepairProgress),
 ) -> io::Result<()> {
-    let reader = PlannedImage { image: Image(File::open(source)?), patches };
+    let reader = PlannedImage { image: Image(crate::linux::open_image(source)?), patches };
     let mut volume = Volume::new(reader, boot)?;
     let zero = checker::consistency::mft_image(&mut volume)?;
     let mft = MftRecord::from_decoded(&zero)?;
@@ -1036,7 +1044,7 @@ fn record_repairs(
                 // byte, and compose its true preimage only after the view drops.
                 let mut current = Volume::new(
                     PlannedImage {
-                        image: PlannedImage { image: Image(File::open(source)?), patches },
+                        image: PlannedImage { image: Image(crate::linux::open_image(source)?), patches },
                         patches: &extra,
                     },
                     boot,
@@ -1170,7 +1178,8 @@ fn record_repairs(
         if number < mirror_count {
             let physical = boot.mft_mirror_lcn * u64::from(boot.cluster_bytes) + number * u64::from(boot.record_bytes);
             let mut before = vec![0; after.len()];
-            PlannedImage { image: Image(File::open(source)?), patches }.read_exact_at(physical, &mut before)?;
+            PlannedImage { image: Image(crate::linux::open_image(source)?), patches }
+                .read_exact_at(physical, &mut before)?;
             extra.push(Patch::new(physical, before, after))?;
         }
     }
@@ -1604,6 +1613,9 @@ fn repair_record_bit<R: ReadAt>(
     extra: &mut RepairPlan,
 ) -> io::Result<()> {
     let bitmap = mft.stream(ATTR_BITMAP, &[])?;
+    if !bitmap.nonresident {
+        return repair_resident_record_bit(volume, mft, number, allocated, extra);
+    }
     let mut error = None;
     plan_nonresident_overwrite(bitmap, volume.boot, number / 8, 1, |span| {
         let result = (|| -> io::Result<()> {
@@ -1624,6 +1636,59 @@ fn repair_record_bit<R: ReadAt>(
         Ok(())
     })
     .map_err(|e| error.unwrap_or_else(|| invalid(e)))?;
+    Ok(())
+}
+
+/// A volume's own bytes as a reader, to view them through staged edits.
+struct VolumeReader<'a, R>(&'a mut Volume<R>);
+
+impl<R: ReadAt> ReadAt for VolumeReader<'_, R> {
+    fn read_exact_at(&mut self, offset: u64, output: &mut [u8]) -> ntfs_rs::Result<()> {
+        self.0.read_physical(offset, output)
+    }
+}
+
+/// A resident MFT bitmap's bit, changed in the record that holds it as the
+/// edits staged so far left that record.
+fn repair_resident_record_bit<R: ReadAt>(
+    volume: &mut Volume<R>,
+    _mft: &MftRecord<'_>,
+    number: u64,
+    allocated: bool,
+    extra: &mut RepairPlan,
+) -> io::Result<()> {
+    let boot = volume.boot;
+    let mut stage = RepairPlan::new(extra.length)?;
+    {
+        let mut current = Volume::new(PlannedImage { image: VolumeReader(volume), patches: &*extra }, boot)?;
+        let zero = checker::consistency::mft_image(&mut current)?;
+        let current_mft = MftRecord::from_decoded(&zero)?;
+        let family = family::RepairFamily::load(&mut current, &current_mft, 0)?;
+        let changed = family.patch_resident_values(
+            &mut current,
+            &current_mft,
+            ATTR_BITMAP,
+            &[],
+            &mut |value| {
+                let byte = value
+                    .get_mut((number / 8) as usize)
+                    .ok_or_else(|| reject("record lies past the resident MFT bitmap"))?;
+                let mask = 1 << (number % 8);
+                if (*byte & mask != 0) == allocated {
+                    return Err(reject("MFT reservation collision"));
+                }
+                *byte ^= mask;
+                Ok(())
+            },
+            &mut stage,
+        )?;
+        if !changed {
+            return Err(reject("$MFT has no resident bitmap value"));
+        }
+    }
+    for patch in stage.iter() {
+        extra.compose(patch?)?;
+    }
     Ok(())
 }
 
@@ -1716,7 +1781,7 @@ fn repair_mft_growth_in_place(
     patches: &mut RepairPlan,
 ) -> io::Result<()> {
     use ntfs_rs::record_edit as edit;
-    let reader = PlannedImage { image: Image(File::open(source)?), patches };
+    let reader = PlannedImage { image: Image(crate::linux::open_image(source)?), patches };
     let mut volume = Volume::new(reader, boot)?;
     let mut original = vec![0; boot.record_bytes as usize];
     volume.read_mft_zero(&mut original)?;
@@ -2592,12 +2657,12 @@ fn directory_repairs_with_options(
     // Rebuild inventories after each structural edit without retaining one
     // stack frame per damaged directory or exhausted allocation attempt.
     'retry: loop {
-        let reader = PlannedImage { image: Image(File::open(source)?), patches };
+        let reader = PlannedImage { image: Image(crate::linux::open_image(source)?), patches };
         // Keep balanced indexes in reduced mode. Structural failures and depleted
         // references are marked by the shared checker and rebuilt from their owners.
         let mut reduced = if options.index_check == checker::consistency::IndexCheck::Quick {
             Some(checker::consistency::audit_reader(
-                PlannedImage { image: Image(File::open(source)?), patches },
+                PlannedImage { image: Image(crate::linux::open_image(source)?), patches },
                 boot,
                 |_, _, _| Ok(()),
                 |_| Ok(()),
@@ -2937,7 +3002,11 @@ fn directory_repairs_with_options(
             reconnect_directory(source, boot, patches, reference)?;
             continue 'retry;
         }
-        let cycle = directory_parent_cycle(&mut directories, &mut parents, slots, &mut changed)?;
+        let cycle = if options.skip_directory_cycles {
+            None
+        } else {
+            directory_parent_cycle(&mut directories, &mut parents, slots, &mut changed)?
+        };
         if let Some((reference, parent)) = cycle {
             drop(volume);
             checker::consistency::audit_slot(&mut changed, reference_number(reference), Some(Some(reference)))?;
@@ -3701,7 +3770,9 @@ fn crosslink_repair_one(
             } else {
                 reference_number(record.base_file_reference()?)
             };
-            let eligible = !matches!(owner, 0 | 1 | 2 | 6 | 7 | 8) && attr.flags()? & !0xc001 == 0;
+            let eligible = !matches!(owner, 0 | 1 | 2 | 6 | 7 | 8)
+                && attr.kind != ATTR_ATTRIBUTE_LIST
+                && attr.flags()? & !0xc001 == 0;
             for run in DataRuns::new(attr.data_runs()?, attr.first_vcn()?) {
                 let run = run?;
                 if let Some(lcn) = run.lcn {
@@ -4875,6 +4946,50 @@ fn retire_empty_extension<R: ReadAt>(
     retire_record(volume, mft, ntfs_rs::mft::reference_number(reference), before, after, extra, preserve_identity)
 }
 
+// An empty extension whose base is absent or reused belongs to no family, so no
+// family phase reaches it. It holds no payload; free it while keeping its identity.
+fn dead_base_extension_repairs(source: &Path, boot: BootSector, patches: &mut RepairPlan) -> io::Result<()> {
+    use ntfs_rs::mft::record_layout;
+    let mut volume = PlannedImage::volume(source, patches, boot)?;
+    let zero = checker::consistency::mft_image(&mut volume)?;
+    let mft = MftRecord::from_decoded(&zero)?;
+    let data = mft.stream(ATTR_DATA, &[])?;
+    let bitmap = mft.stream(ATTR_BITMAP, &[])?;
+    let slots = data.initialized_size()? / u64::from(boot.record_bytes);
+    let mut bits = (u64::MAX, [0; BITMAP_CACHE_BYTES]);
+    let mut raw = vec![0; boot.record_bytes as usize];
+    let mut extra = RepairPlan::new(patches.length)?;
+    for number in ntfs_rs::mft_growth::FIRST_USER_RECORD..slots {
+        crate::cancellation::checkpoint()?;
+        if !bitmap_bit(&mut volume, bitmap, number, slots, &mut bits)? {
+            continue;
+        }
+        volume.read_mft_record(&mft, number, &mut raw)?;
+        let before = raw.clone();
+        let record = MftRecord::parse(&mut raw, boot.bytes_per_sector)?;
+        let base = record.base_file_reference()?;
+        if base == record_layout::NO_BASE_REFERENCE
+            || record.flags()? & record_layout::IN_USE == 0
+            || record.attributes().next().is_some()
+        {
+            continue;
+        }
+        let reference = number | (u64::from(record.sequence_number()?) << 48);
+        if family_reference_live(&mut volume, &mft, base, slots, bitmap, &mut bits)? {
+            continue;
+        }
+        retire_empty_extension(&mut volume, &mft, reference, &before, &mut raw, &mut extra, true)?;
+        ntfs_rs::record_edit::validate(&raw)?;
+        protect_mft_record(&mut raw, boot.bytes_per_sector)?;
+        repair_record_patch(&mut volume, data, number, &before, &raw, &mut extra)?;
+    }
+    drop(volume);
+    for patch in extra.iter() {
+        patches.compose(patch?)?;
+    }
+    Ok(())
+}
+
 /// Free one MFT record: clear its bitmap bit and its in-use flag. Unless its
 /// identity is preserved, the sequence number advances so stale references
 /// cannot match and the record no longer names a base.
@@ -5965,7 +6080,7 @@ pub struct RepairOptions {
     pub index_audit: checker::consistency::AuditOptions,
 }
 
-/// Validate a frozen mounted scan without granting write authority.
+/// Validate a stable mounted snapshot without granting write authority.
 pub(crate) fn preflight_frozen_repairs(
     source: &Path,
     index_audit: checker::consistency::AuditOptions,
@@ -5993,6 +6108,9 @@ pub(crate) struct PlanInputs<'a> {
     pub(crate) recovery_created: Option<u64>,
     pub(crate) budget: Option<checker::ScanBudget>,
     pub(crate) unresolved: Option<&'a File>,
+    /// Only native spot repair may publish over pending native-log requests;
+    /// it acknowledges them after this plan.
+    pub(crate) native_log_authorized: bool,
 }
 
 fn structural_repair_plan(
@@ -6000,15 +6118,13 @@ fn structural_repair_plan(
     progress: &mut dyn FnMut(RepairProgress),
     inputs: PlanInputs<'_>,
 ) -> io::Result<RepairPlan> {
-    let PlanInputs { bad, frozen_preflight, options, recovery_created, budget, unresolved } = inputs;
-    if options.index_audit.skip_directory_cycles {
-        return Err(reject("offline repair requires directory cycle checking"));
-    }
+    let PlanInputs { bad, frozen_preflight, options, recovery_created, budget, unresolved, native_log_authorized } =
+        inputs;
     progress(RepairProgress::new(Phase::Planning, 0, 0));
     let (boot, initial) = bootstrap_repairs(source).map_err(stage("bootstrapping structural repair"))?;
     // Only this primary plan receives the auxiliary allowance. Nested staging
     // plans remain file backed, so concurrent plans cannot multiply the budget.
-    let mut patches = RepairPlan::with_scan_budget(image_length(&File::open(source)?)?, budget)?;
+    let mut patches = RepairPlan::with_scan_budget(image_length(&crate::linux::open_image(source)?)?, budget)?;
     if let Some(created) = recovery_created {
         patches.recovery_created = created;
     }
@@ -6044,6 +6160,8 @@ fn structural_repair_plan(
         patches.compose(patch?)?;
     }
     record_repairs(source, boot, &mut patches, progress).map_err(stage("repairing MFT records"))?;
+    dead_base_extension_repairs(source, boot, &mut patches)
+        .map_err(stage("freeing empty extensions of absent bases"))?;
     reserved::ensure_bitmap(source, boot, &mut patches).map_err(stage("repairing the volume bitmap stream"))?;
     family_repairs(source, boot, &mut patches, progress, false)
         .map_err(stage("repairing attribute families before directory repair"))?;
@@ -6213,6 +6331,336 @@ fn structural_repair_plan(
     {
         return Err(reject("proposed structural repair does not pass the selected checking mode"));
     }
+    // Preflight only assesses feasibility; the offline repair settles the log.
+    if native_log_authorized || frozen_preflight {
+        return Ok(patches);
+    }
+    settle_native_log(source, boot, patches, false, progress)
+}
+
+// Spot repair acknowledges each request of a verifiable log. A full repair, or
+// spot repair of an unusable log, resets the log as Windows does after /F
+// (NTFS_SA::VerifyAndFix -> ClearVerifyCorruptStreams). One deviation: a clean
+// volume whose log holds no requests is left unwritten.
+fn settle_native_log(
+    source: &Path,
+    boot: BootSector,
+    patches: RepairPlan,
+    acknowledge: bool,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> io::Result<RepairPlan> {
+    let status = native_log_in_plan(source, boot, &patches)?;
+    if status.reset || (status.state.is_none() && !status.unusable) {
+        return Ok(patches);
+    }
+    let unusable = native_log_unusable(&status);
+    let pending = status.state.is_some_and(|state| state.checkpoint.pending != 0);
+    if acknowledge && !unusable {
+        if !pending {
+            return Ok(patches);
+        }
+        if status.commands.surface_requests != 0 {
+            verify_native_surface(source, boot, progress)?;
+        }
+        let count = status.state.map_or(0, |state| state.checkpoint.pending);
+        return acknowledge_native_plan(source, boot, patches, &status, count);
+    }
+    if !unusable && !pending && patches.is_empty() {
+        return Ok(patches);
+    }
+    reset_native_log(source, boot, patches)
+}
+
+fn native_log_unusable(status: &checker::NativeSpotfixStatus) -> bool {
+    status.unusable || status.state.is_some_and(|state| !state.checksummed || state.invalid_checkpoints != 0)
+}
+
+// Windows NTFS_SA::ClearVerifyCorruptStreams writes this signature over the
+// start of $Repair:$Verify and $Repair:$Corrupt after a full check.
+fn reset_native_log(source: &Path, boot: BootSector, mut patches: RepairPlan) -> io::Result<RepairPlan> {
+    use ntfs_rs::corruption::{LOG_RESET_SIGNATURE, STREAM_NAME, VERIFY_STREAM_NAME};
+    let mut volume = PlannedImage::volume(source, &patches, boot)?;
+    let zero = checker::consistency::mft_image(&mut volume)?;
+    let mft = MftRecord::from_decoded(&zero)?;
+    let family = checker::native_spotfix_family(&mut volume, &mft)?
+        .ok_or_else(|| reject("native repair-log family disappeared"))?;
+    let record = MftRecord::from_decoded(&family)?;
+    let mut reset = RepairPlan::new(patches.length)?;
+    for name in [VERIFY_STREAM_NAME, STREAM_NAME] {
+        let Some(stream) = record.local_attribute(ATTR_DATA, name)? else { continue };
+        if stream.flags()? != 0 || stream.data_size()? < LOG_RESET_SIGNATURE.len() as u64 {
+            return Err(reject("unsupported repair-log storage; no writes made"));
+        }
+        if stream.nonresident {
+            stage_overwrite(&mut volume, stream, 0, LOG_RESET_SIGNATURE, &mut reset)?;
+        } else {
+            let number = record
+                .physical_record_number()?
+                .ok_or_else(|| reject("repair-log record has no stored number; no writes made"))?;
+            RepairFamily::load(&mut volume, &mft, number)?.patch_resident_values(
+                &mut volume,
+                &mft,
+                ATTR_DATA,
+                name,
+                &mut |value| {
+                    value[..LOG_RESET_SIGNATURE.len()].copy_from_slice(LOG_RESET_SIGNATURE);
+                    Ok(())
+                },
+                &mut reset,
+            )?;
+        }
+    }
+    drop(volume);
+    for patch in reset.iter() {
+        patches.compose(patch?)?;
+    }
+    if !native_log_in_plan(source, boot, &patches)?.reset {
+        return Err(reject("native log reset candidate failed validation"));
+    }
+    Ok(patches)
+}
+
+fn native_log_in_plan(
+    source: &Path,
+    boot: BootSector,
+    patches: &RepairPlan,
+) -> io::Result<checker::NativeSpotfixStatus> {
+    let mut volume = PlannedImage::volume(source, patches, boot)?;
+    let image = checker::consistency::mft_image(&mut volume)?;
+    checker::inspect_native_spotfix_reader(&mut volume, &MftRecord::from_decoded(&image)?)
+}
+
+// Recheck only queued physical ranges with uncached device reads. A persistent
+// failure requires retained recovery evidence before any acknowledgement.
+fn verify_native_surface(source: &Path, boot: BootSector, progress: &mut dyn FnMut(RepairProgress)) -> io::Result<()> {
+    use ntfs_rs::mft::{record_layout, system_record};
+    let mut volume = Volume::new(Image(crate::linux::open_image(source)?), boot)?;
+    let zero = checker::consistency::mft_image(&mut volume)?;
+    let mft = MftRecord::from_decoded(&zero)?;
+    let clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
+    let mut ranges = checker::consistency::DiskInventory::new();
+    let mut log_volume = Volume::new(Image(crate::linux::open_image(source)?), boot)?;
+    checker::visit_native_spotfix_reader(&mut log_volume, &mft, |record| {
+        let Some(request) = record.surface()? else {
+            return Ok(());
+        };
+        let end = request
+            .start
+            .checked_add(u64::from(request.clusters))
+            .ok_or_else(|| reject("native surface range overflow"))?;
+        if let Some((reference, kind, name)) = request.attribute {
+            let number = reference_number(reference);
+            let image = checked_family_image(&mut volume, &mft, number)?;
+            let base = MftRecord::from_decoded(&image)?;
+            if base.sequence_number()? != reference_sequence(reference) || base.flags()? & record_layout::IN_USE == 0 {
+                return Ok(());
+            }
+            let Some(stream) = base.local_attribute(kind, name)? else {
+                return Ok(());
+            };
+            if !stream.nonresident || request.start == u64::MAX {
+                return Ok(());
+            }
+            let mut covered = 0;
+            for run in ntfs_rs::runlist::DataRuns::new(stream.data_runs()?, stream.first_vcn()?) {
+                let run = run?;
+                let run_end = run.vcn.checked_add(run.len).ok_or_else(|| reject("native surface run overflow"))?;
+                let first = request.start.max(run.vcn);
+                let last = end.min(run_end);
+                if first < last {
+                    covered += last - first;
+                    if let Some(lcn) = run.lcn {
+                        let length = last - first;
+                        let first =
+                            lcn.checked_add(first - run.vcn).ok_or_else(|| reject("native surface LCN overflow"))?;
+                        let last = first.checked_add(length).ok_or_else(|| reject("native surface LCN overflow"))?;
+                        if last > clusters {
+                            return Err(reject("native surface mapping exceeds the volume"));
+                        }
+                        ranges.push([first, last, 0, 0])?;
+                    }
+                }
+            }
+            if covered != u64::from(request.clusters) {
+                return Err(reject("native surface request exceeds the current stream mapping"));
+            }
+        } else {
+            if end > clusters {
+                return Err(reject("native free-cluster request exceeds the volume"));
+            }
+            let image = checked_family_image(&mut volume, &mft, system_record::BITMAP)?;
+            let bitmap = MftRecord::from_decoded(&image)?;
+            let bitmap = bitmap.stream(ATTR_DATA, &[])?;
+            let mut cache = (u64::MAX, [0; BITMAP_CACHE_BYTES]);
+            for lcn in request.start..end {
+                crate::cancellation::checkpoint()?;
+                if !bitmap_bit(&mut volume, bitmap, lcn, clusters, &mut cache)? {
+                    ranges.push([lcn, lcn + 1, 0, 0])?;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    let mut input = crate::linux::open_image(source)?;
+    let mut direct = open_block_direct(&input, false)?;
+    let sector = direct.as_ref().map_or(u32::from(boot.bytes_per_sector), |(_, sector)| *sector);
+    let reader = direct.as_mut().map_or(&mut input, |(file, _)| file);
+    let mut ranges = ranges.finish()?;
+    let mut pending: Option<(u64, u64)> = None;
+    let mut scan = |first: u64, last: u64| -> io::Result<()> {
+        let report = scan_surface_reader(
+            reader,
+            first * u64::from(boot.cluster_bytes)..last * u64::from(boot.cluster_bytes),
+            sector,
+            &mut |_, _| Ok(()),
+            &mut |_, _| Ok(()),
+            progress,
+        )?;
+        if report.unreadable_bytes != 0 {
+            return Err(reject(
+                "native surface damage requires --recover-in-place with --archive and --loss-map; log retained",
+            ));
+        }
+        Ok(())
+    };
+    while let Some([first, last, ..]) = checker::consistency::inventory_next(&mut ranges)? {
+        if let Some((start, end)) = pending {
+            if first <= end {
+                pending = Some((start, end.max(last)));
+                continue;
+            }
+            scan(start, end)?;
+        }
+        pending = Some((first, last));
+    }
+    if let Some((first, last)) = pending {
+        scan(first, last)?;
+    }
+    Ok(())
+}
+
+fn native_spotfix_plan(source: &Path, progress: &mut dyn FnMut(RepairProgress)) -> io::Result<RepairPlan> {
+    Ok(native_spotfix_outcome(source, progress)?.plan)
+}
+
+// Windows /spotfix: an unusable log forces a full check and stays retained; a
+// verifiable log runs record by record (spot_repair). A reset or empty log needs
+// nothing. Plain repair resets the log instead (settle_native_log).
+fn native_spotfix_outcome(
+    source: &Path,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> io::Result<spot_repair::SpotOutcome> {
+    let boot = checker::probe(source)?.boot;
+    let empty = RepairPlan::new(image_length(&crate::linux::open_image(source)?)?)?;
+    let original = native_log_in_plan(source, boot, &empty)?;
+    if original.state.is_none() && !original.reset && !original.unusable && !original.discarded {
+        return Err(reject("no retained native corruption log; use an external scan queue"));
+    }
+    if native_log_unusable(&original) {
+        return Ok(spot_repair::SpotOutcome { plan: empty, force_full_check: true });
+    }
+    if original.state.is_none_or(|state| state.checkpoint.pending == 0) {
+        return Ok(spot_repair::SpotOutcome { plan: empty, force_full_check: false });
+    }
+    spot_repair::run(source, boot, &original, progress)
+}
+
+// Recovery and spot repair share checkpoint identity and publication ordering.
+// Acknowledgement must follow every repair and precede clean-flag finalizers.
+fn acknowledge_native_plan(
+    source: &Path,
+    boot: BootSector,
+    mut patches: RepairPlan,
+    original: &checker::NativeSpotfixStatus,
+    count: u32,
+) -> io::Result<RepairPlan> {
+    let state = original.state.ok_or_else(|| reject("native acknowledgement requires a retained checkpoint"))?;
+    if !state.checksummed || state.invalid_checkpoints != 0 {
+        return Err(reject("native corruption log has unverifiable checkpoints; no writes made"));
+    }
+    let candidate = native_log_in_plan(source, boot, &patches)?;
+    if candidate.fingerprint != original.fingerprint
+        || candidate.commands != original.commands
+        || candidate.state.is_none_or(|candidate| {
+            candidate.geometry != state.geometry
+                || candidate.checkpoint != state.checkpoint
+                || !candidate.checksummed
+                || candidate.invalid_checkpoints != 0
+        })
+    {
+        return Err(reject("native corruption log changed during reconstruction; no writes made"));
+    }
+    if count > state.checkpoint.pending {
+        return Err(reject("native acknowledgement exceeds the pending requests"));
+    }
+    if count != 0 {
+        let mut volume = PlannedImage::volume(source, &patches, boot)?;
+        let mft_image = checker::consistency::mft_image(&mut volume)?;
+        let mft = MftRecord::from_decoded(&mft_image)?;
+        let family = checker::native_spotfix_family(&mut volume, &mft)?
+            .ok_or_else(|| reject("native repair-log family disappeared"))?;
+        let record = MftRecord::from_decoded(&family)?;
+        let data = record.stream(ATTR_DATA, ntfs_rs::corruption::STREAM_NAME)?;
+        for slot in 0..state.geometry.checkpoint_slots {
+            let offset = state.geometry.checkpoint_offset(slot)?;
+            for span in overwrite_spans(data, boot, offset, u64::from(state.geometry.block_bytes))? {
+                let end = span.physical_offset + span.length;
+                for previous in patches.iter() {
+                    let previous = previous?;
+                    if span.physical_offset < previous.physical + previous.after.len() as u64 && previous.physical < end
+                    {
+                        return Err(reject("native acknowledgement overlaps reconstruction; no writes made"));
+                    }
+                }
+            }
+        }
+        let mut positions = checker::consistency::scratch_file()?;
+        let mut failure = None;
+        let mut block = vec![0; state.geometry.block_bytes as usize];
+        ntfs_rs::corruption::visit_log_positions(
+            |offset, output| volume.read_attribute(data, offset, output),
+            state.geometry,
+            &mut block,
+            &mut vec![0; ntfs_rs::corruption::MAX_LOG_RECORD_BYTES],
+            |_, sequence| {
+                positions.write_all(&sequence.to_le_bytes()).map_err(|error| {
+                    failure = Some(error);
+                    ntfs_rs::Error::Io
+                })
+            },
+        )
+        .map_err(|error| failure.unwrap_or_else(|| error.into()))?;
+        drop(volume);
+        positions.rewind()?;
+        let mut current = state;
+        let mut position = [0; std::mem::size_of::<u64>()];
+        positions.read_exact(&mut position)?;
+        for ordinal in 1..=count {
+            let next = if current.checkpoint.pending > 1 {
+                positions.read_exact(&mut position)?;
+                Some(u64::from_le_bytes(position))
+            } else {
+                None
+            };
+            let (advanced, offset) = current.acknowledge_next(next, ordinal, &mut block)?;
+            let mut volume = PlannedImage::volume(source, &patches, boot)?;
+            let mut acknowledgement = RepairPlan::new(patches.length)?;
+            stage_overwrite(&mut volume, data, offset, &block, &mut acknowledgement)?;
+            drop(volume);
+            for patch in acknowledgement.iter() {
+                patches.compose(patch?)?;
+            }
+            current = advanced;
+        }
+        let settled = native_log_in_plan(source, boot, &patches)?;
+        if settled.state.is_none_or(|settled| {
+            settled.checkpoint.pending != state.checkpoint.pending - count
+                || settled.invalid_checkpoints != 0
+                || !settled.checksummed
+        }) {
+            return Err(reject("native acknowledgement candidate failed validation"));
+        }
+    }
     Ok(patches)
 }
 
@@ -6288,7 +6736,7 @@ fn unrecoverable_evidence(source: &Path) -> io::Result<UnrecoverableEvidence> {
     use ntfs_rs::runlist::DataRuns;
     let mut volume = checker::open_volume(source)?;
     let boot = volume.boot;
-    let source_bytes = File::open(source)?.metadata()?.len();
+    let source_bytes = crate::linux::open_image(source)?.metadata()?.len();
     let logical = match checker::consistency::mft_image(&mut volume) {
         Ok(image) => image,
         Err(error) => {
@@ -6419,7 +6867,7 @@ pub fn export_repair_evidence(source: &Path, destination: &Path) -> io::Result<(
         return Err(reject("evidence export requires an offline regular image"));
     }
     let issue = unrecoverable_evidence(source)?;
-    let mut input = File::open(source)?;
+    let mut input = crate::linux::open_image(source)?;
     let identity = input.metadata()?;
     if identity.len() != initial.len() || identity.modified()? != initial.modified()? {
         return Err(reject("source changed during evidence scan"));
@@ -6555,7 +7003,7 @@ fn repair_to_with_maintenance(
     bad: Option<&File>,
     options: RepairOptions,
 ) -> io::Result<()> {
-    let mut input = File::open(source)?;
+    let mut input = crate::linux::open_image(source)?;
     let original = input.metadata()?;
     if !original.is_file() {
         return Err(reject("source must be an offline regular image file"));
@@ -7372,9 +7820,12 @@ pub fn recover_rescue_to_with_options(
 fn validate_recovery_options(options: RepairOptions) -> io::Result<()> {
     if options.cleanup_security
         || options.discard_crosslinked_data
-        || options.index_audit != checker::consistency::AuditOptions::default()
+        || (checker::consistency::AuditOptions { skip_directory_cycles: false, ..options.index_audit })
+            != checker::consistency::AuditOptions::default()
     {
-        return Err(reject("file recovery accepts only bad-cluster reassessment maintenance"));
+        return Err(reject(
+            "file recovery accepts bad-cluster reassessment and cycle skipping; other maintenance is unsupported",
+        ));
     }
     Ok(())
 }
@@ -7428,7 +7879,16 @@ fn recover_archive_to(
         patch.apply_to(&output, "recovery copy preimage changed")?;
     }
     output.sync_all()?;
-    if !structural_repair_plan(&ready, progress, PlanInputs::default())?.is_empty() {
+    if !structural_repair_plan(
+        &ready,
+        progress,
+        PlanInputs {
+            options: RepairOptions { index_audit: options.index_audit, ..Default::default() },
+            ..Default::default()
+        },
+    )?
+    .is_empty()
+    {
         return Err(reject("recovery copy final audit failed"));
     }
     if recovery_file_checksum(&mut output)? != prepared.image_checksum {
@@ -7692,9 +8152,15 @@ fn prepare_archive_recovery(
     if image.sector > cluster || cluster % image.sector != 0 {
         return Err(reject("recovery sector does not fit an NTFS cluster"));
     }
+    let empty = RepairPlan::new(image.length)?;
+    let native = native_log_in_plan(&private, boot, &empty)?;
+    let native_surface = native.commands.surface_requests != 0;
+    if native_surface && native.state.is_none_or(|state| !state.checksummed || state.invalid_checkpoints != 0) {
+        return Err(reject("surface recovery requires a verifiable native corruption log"));
+    }
     // Allocation and family ownership must already agree. Structural recovery
     // cannot invent unreadable metadata to authorize a lossy file rewrite.
-    let audit = checker::consistency::audit(&private, boot, Default::default())?;
+    let audit = checker::consistency::audit(&private, boot, options.index_audit)?;
     if !audit.complete || audit.errors != 0 {
         return Err(reject("unreadable or inconsistent metadata prevents file recovery"));
     }
@@ -7915,8 +8381,20 @@ fn prepare_archive_recovery(
     let plan = structural_repair_plan(
         &private,
         progress,
-        PlanInputs { bad: Some(&bad), unresolved: Some(&unresolved_clusters), options, ..Default::default() },
+        PlanInputs {
+            bad: Some(&bad),
+            unresolved: Some(&unresolved_clusters),
+            options,
+            native_log_authorized: native_surface,
+            ..Default::default()
+        },
     )?;
+    let plan = if native_surface {
+        let count = native.state.map_or(0, |state| state.checkpoint.pending);
+        acknowledge_native_plan(&private, boot, plan, &native, count)?
+    } else {
+        plan
+    };
     let mut proposed = PlannedImage { image: Image(File::open(&private)?), patches: &plan };
     let mut digest = 0_u64;
     let mut buffer = [0; 65536];
@@ -7981,6 +8459,9 @@ fn prepare_archive_recovery(
         ),
         u8::from(lost_file_bytes != 0 || encoded_storage_loss_bytes != 0 || affected_compressed_bytes != 0)
     )?;
+    if options.index_audit.skip_directory_cycles {
+        writeln!(map, "directory_cycles_checked=0")?;
+    }
     writeln!(
         map,
         concat!(
@@ -8117,12 +8598,14 @@ pub fn spotfix_in_place(
     journal: &Path,
     progress: &mut dyn FnMut(RepairProgress),
 ) -> io::Result<()> {
-    let ticket = checker::read_spotfix_ticket(queue)?;
-    repair_in_place_queued(
-        source,
+    let device = claim_in_place_source(source)?;
+    let queue = checker::SpotfixQueue::open(queue)?;
+    let ticket = queue.ticket;
+    repair_claimed_in_place(
+        device,
         journal,
         false,
-        Some((queue, ticket)),
+        Some(&queue),
         if ticket.index_audit == checker::consistency::AuditOptions::default() {
             InPlaceOperation::Repair
         } else {
@@ -8132,7 +8615,64 @@ pub fn spotfix_in_place(
     )
 }
 
+/// Consume a verified native log under the same exclusive claim and durable
+/// preimage journal used by ordinary repairs. Clean publication follows the
+/// acknowledgement and another complete validation of the repaired volume.
+pub fn native_spotfix_in_place(
+    source: &Path,
+    journal: &Path,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> io::Result<()> {
+    repair_in_place_queued(source, journal, false, None, InPlaceOperation::NativeSpotfix, progress)
+}
+
+/// Exported commands have no volume serial, so the caller must supply it.
+/// Metadata requests use complete structural repair; surface requests require
+/// the recovery API. Input is retained, including on refused or interrupted work.
+pub fn spotfix_commands_in_place(
+    source: &Path,
+    commands: &Path,
+    journal: &Path,
+    expected_serial: u64,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> io::Result<checker::SpotfixCommandSummary> {
+    let device = claim_in_place_source(source)?;
+    let summary = checker::inspect_spotfix_commands(commands)?;
+    spotfix_commands_claimed(device, journal, expected_serial, summary, repair_stop_after()?, progress)
+}
+
+fn spotfix_commands_claimed(
+    device: File,
+    journal: &Path,
+    expected_serial: u64,
+    summary: checker::SpotfixCommandSummary,
+    stop_after: Option<u64>,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> io::Result<checker::SpotfixCommandSummary> {
+    let stable = crate::linux::fd_path(&device);
+    if checker::probe(&stable)?.boot.serial_number != expected_serial {
+        return Err(reject("corruption commands target another volume; no writes made"));
+    }
+    if summary.surface_requests != 0 {
+        return Err(reject(
+            "corruption commands require surface recovery with an archive and loss map; no writes made",
+        ));
+    }
+    if summary.metadata_requests == 0 && summary.full_check_requests == 0 {
+        let plan = structural_repair_plan(&stable, progress, PlanInputs::default())?;
+        if !plan.is_empty() {
+            return Err(reject("no-op or scan commands cannot authorize metadata changes; run a full repair"));
+        }
+        return Ok(summary);
+    }
+    apply_in_place_journal(device, journal, false, None, InPlaceOperation::Repair, stop_after, progress)?;
+    Ok(summary)
+}
+
+const RECOVERY_POLICY_OFFSET: usize = 56;
+
 struct RecoveryJournal {
+    index_audit: checker::consistency::AuditOptions,
     archive: File,
     loss_map: File,
     archive_checksum: u64,
@@ -8276,6 +8816,7 @@ fn validate_retired_range(patch: &Patch, bad: &mut File, cluster: u32) -> io::Re
 #[derive(Clone, Copy)]
 enum InPlaceOperation<'a> {
     Repair,
+    NativeSpotfix,
     Replay(completion::CompletionMode),
     ResizeLog(u64),
     RepairWithOptions(RepairOptions),
@@ -8287,9 +8828,12 @@ use completion::CompletionMode as Mode;
 impl InPlaceOperation<'_> {
     fn header_bytes(self) -> usize {
         match self {
-            Self::Repair | Self::Replay(Mode::Replay(_) | Mode::Summaries(_)) => 40,
+            Self::Repair | Self::NativeSpotfix | Self::Replay(Mode::Replay(_) | Mode::Summaries(_)) => 40,
             Self::ResizeLog(_) | Self::RepairWithOptions(_) => 48,
-            Self::Recover(_) => 56,
+            Self::Recover(recovery) if recovery.index_audit.skip_directory_cycles => {
+                RECOVERY_POLICY_OFFSET + std::mem::size_of::<u64>()
+            }
+            Self::Recover(_) => RECOVERY_POLICY_OFFSET,
             Self::Replay(Mode::Widths(_) | Mode::WidthsAndAliases(_)) => 80,
         }
     }
@@ -8297,17 +8841,22 @@ impl InPlaceOperation<'_> {
     fn magic(self) -> &'static [u8; 8] {
         match self {
             Self::Repair => b"SLTRPR01",
+            Self::NativeSpotfix => NATIVE_SPOTFIX_JOURNAL_MAGIC,
             Self::Replay(Mode::Replay(_)) => b"SLTRPL01",
             Self::Replay(Mode::Summaries(_)) => b"SLTRDS01",
             Self::Replay(Mode::Widths(_)) => b"SLTRW001",
             Self::Replay(Mode::WidthsAndAliases(_)) => b"SLTRWA01",
-            Self::ResizeLog(_) => b"SLTLRS01",
+            Self::ResizeLog(_) => LOG_RESIZE_JOURNAL_MAGIC,
             Self::RepairWithOptions(options) if options.cleanup_security && options.discard_crosslinked_data => {
                 b"SLTSCL01"
             }
             Self::RepairWithOptions(options) if options.cleanup_security => b"SLTSDC01",
             Self::RepairWithOptions(options) if options.discard_crosslinked_data => b"SLTCLX01",
             Self::RepairWithOptions(_) => b"SLTRPI01",
+            Self::Recover(recovery) if recovery.index_audit.skip_directory_cycles && recovery.rescan_bad_clusters => {
+                b"SLTRCP02"
+            }
+            Self::Recover(recovery) if recovery.index_audit.skip_directory_cycles => b"SLTRCP01",
             Self::Recover(recovery) if recovery.rescan_bad_clusters && recovery.latest_classification => b"SLTRCB02",
             Self::Recover(recovery) if recovery.rescan_bad_clusters => b"SLTRCB01",
             Self::Recover(_) => b"SLTRCV01",
@@ -8326,14 +8875,18 @@ pub fn repair_in_place(
     progress: &mut dyn FnMut(RepairProgress),
     options: RepairOptions,
 ) -> io::Result<()> {
-    if options.rescan_bad_clusters || options.index_audit.skip_directory_cycles {
-        return Err(reject("in-place repair requires cycle checks; use recovery mode to reassess bad clusters"));
+    if options.rescan_bad_clusters {
+        return Err(reject("use recovery mode to reassess bad clusters"));
     }
     let operation = if !options.cleanup_security
         && !options.discard_crosslinked_data
         && options.index_audit == checker::consistency::AuditOptions::default()
     {
-        InPlaceOperation::Repair
+        if resume && retained_native_spotfix(journal)? {
+            InPlaceOperation::NativeSpotfix
+        } else {
+            InPlaceOperation::Repair
+        }
     } else {
         InPlaceOperation::RepairWithOptions(options)
     };
@@ -8344,8 +8897,47 @@ pub(crate) fn validate_log_size(bytes: u64) -> io::Result<()> {
     log_resize::validate_size(bytes)
 }
 
+const LOG_RESIZE_JOURNAL_MAGIC: &[u8; 8] = b"SLTLRS01";
+const NATIVE_SPOTFIX_JOURNAL_MAGIC: &[u8; 8] = b"SLTSPN01";
+const LOG_RESIZE_REQUEST_OFFSET: usize = 40;
+const LOG_RESIZE_HEADER_BYTES: usize = LOG_RESIZE_REQUEST_OFFSET + std::mem::size_of::<u64>();
+
+fn retained_native_spotfix(path: &Path) -> io::Result<bool> {
+    let mut file = open_retained_journal(path)?;
+    let mut magic = [0; NATIVE_SPOTFIX_JOURNAL_MAGIC.len()];
+    file.read_exact(&mut magic)?;
+    Ok(&magic == NATIVE_SPOTFIX_JOURNAL_MAGIC)
+}
+
+fn open_retained_journal(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = OpenOptions::new().read(true).custom_flags(crate::linux::NO_FOLLOW_NONBLOCK).open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != crate::linux::effective_uid()
+        || metadata.mode() & (libc::S_IRWXG | libc::S_IRWXO) != 0
+    {
+        return Err(reject("unsafe retained repair journal ownership or permissions"));
+    }
+    Ok(file)
+}
+
+// Read policy only for routing. The exclusive backend still authenticates every
+// journal byte, device identity and preimage before writing to the target.
+pub(crate) fn retained_log_resize_request(path: &Path) -> io::Result<Option<u64>> {
+    let mut file = open_retained_journal(path)?;
+    let mut header = [0; LOG_RESIZE_HEADER_BYTES];
+    file.read_exact(&mut header)?;
+    if &header[..LOG_RESIZE_JOURNAL_MAGIC.len()] != LOG_RESIZE_JOURNAL_MAGIC {
+        return Ok(None);
+    }
+    let word = u64_at(&header, LOG_RESIZE_REQUEST_OFFSET)?;
+    log_resize::validate_size(word)?;
+    Ok(Some(word))
+}
+
 /// Resize an exclusively claimed offline device using a durable external journal.
-/// Resuming requires the original size argument and the retained journal.
+/// Resuming requires the original size or policy and the retained journal.
 pub fn resize_log_in_place(
     source: &Path,
     journal: &Path,
@@ -8361,16 +8953,32 @@ fn repair_in_place_queued(
     source: &Path,
     journal: &Path,
     resume: bool,
-    queued: Option<(&Path, checker::SpotfixTicket)>,
+    queued: Option<&checker::SpotfixQueue>,
     operation: InPlaceOperation<'_>,
     progress: &mut dyn FnMut(RepairProgress),
 ) -> io::Result<()> {
     let device = claim_in_place_source(source)?;
-    let stop_after = std::env::var("SLATE_NTFS_TEST_REPAIR_STOP_AFTER_SYNC")
+    repair_claimed_in_place(device, journal, resume, queued, operation, progress)
+}
+
+// Keep the exclusive claim before queue capture or scratch-file creation.
+// A mounted or read-only device must fail without starting repair work.
+fn repair_claimed_in_place(
+    device: File,
+    journal: &Path,
+    resume: bool,
+    queued: Option<&checker::SpotfixQueue>,
+    operation: InPlaceOperation<'_>,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> io::Result<()> {
+    apply_in_place_journal(device, journal, resume, queued, operation, repair_stop_after()?, progress)
+}
+
+fn repair_stop_after() -> io::Result<Option<u64>> {
+    std::env::var("SLATE_NTFS_TEST_REPAIR_STOP_AFTER_SYNC")
         .ok()
         .map(|value| value.parse::<u64>().map_err(|_| reject("invalid repair stop point")))
-        .transpose()?;
-    apply_in_place_journal(device, journal, resume, queued, operation, stop_after, progress)
+        .transpose()
 }
 
 /// Retire captured unreadable clusters on an exclusively claimed offline device.
@@ -8492,6 +9100,7 @@ fn recover_archive_on_claimed_source(
             latest_classification,
         )?;
         recovery = RecoveryJournal {
+            index_audit: options.index_audit,
             archive_checksum: recovery_file_checksum(&archive_claim)?,
             loss_map_checksum: recovery_file_checksum(&map)?,
             archive: archive_claim,
@@ -8568,6 +9177,7 @@ fn recover_archive_on_claimed_source(
         report = prepared.report;
         template = Some(prepared.template);
         recovery = RecoveryJournal {
+            index_audit: options.index_audit,
             archive: prepared.archive,
             loss_map: map,
             archive_checksum: prepared.archive_checksum,
@@ -8754,7 +9364,7 @@ fn apply_in_place_journal(
     mut device: File,
     journal: &Path,
     resume: bool,
-    queued: Option<(&Path, checker::SpotfixTicket)>,
+    queued: Option<&checker::SpotfixQueue>,
     operation: InPlaceOperation<'_>,
     stop_after: Option<u64>,
     progress: &mut dyn FnMut(RepairProgress),
@@ -8762,6 +9372,7 @@ fn apply_in_place_journal(
     use crate::boot_repair::{authorize_operation, Operation};
     let scheduled_operation = match operation {
         InPlaceOperation::Repair => Operation::Repair { audit: Default::default(), cleanup_security: false },
+        InPlaceOperation::NativeSpotfix => Operation::Other,
         InPlaceOperation::RepairWithOptions(options) if options.discard_crosslinked_data => Operation::Other,
         InPlaceOperation::RepairWithOptions(options) => {
             Operation::Repair { audit: options.index_audit, cleanup_security: options.cleanup_security }
@@ -8769,7 +9380,7 @@ fn apply_in_place_journal(
         InPlaceOperation::Replay(CompletionMode::Replay(_)) => Operation::Replay,
         InPlaceOperation::Replay(_) => Operation::Other,
         InPlaceOperation::ResizeLog(bytes) => Operation::Resize(bytes),
-        InPlaceOperation::Recover(recovery) => Operation::Surface(recovery.rescan_bad_clusters),
+        InPlaceOperation::Recover(recovery) => Operation::Surface(recovery.rescan_bad_clusters, recovery.index_audit),
     };
     authorize_operation(scheduled_operation, journal)?;
 
@@ -8807,7 +9418,8 @@ fn apply_in_place_journal(
     }
     // All planning reads refer to the claimed descriptor, not a replaceable path.
     let stable = std::path::PathBuf::from(format!("/proc/self/fd/{}", device.as_raw_fd()));
-    if let Some((queue, ticket)) = queued {
+    if let Some(queue) = queued {
+        let ticket = queue.ticket;
         let index_audit = match operation {
             InPlaceOperation::Repair => checker::consistency::AuditOptions::default(),
             InPlaceOperation::RepairWithOptions(options)
@@ -8816,7 +9428,10 @@ fn apply_in_place_journal(
                 return Err(reject("spotfix cannot authorize optional data or security maintenance"));
             }
             InPlaceOperation::RepairWithOptions(options) => options.index_audit,
-            InPlaceOperation::ResizeLog(_) | InPlaceOperation::Recover(_) | InPlaceOperation::Replay(_) => {
+            InPlaceOperation::NativeSpotfix
+            | InPlaceOperation::ResizeLog(_)
+            | InPlaceOperation::Recover(_)
+            | InPlaceOperation::Replay(_) => {
                 return Err(reject("spotfix queue cannot authorize this operation"));
             }
         };
@@ -8824,17 +9439,12 @@ fn apply_in_place_journal(
             return Err(reject("spotfix repair policy disagrees with queued scan"));
         }
         let probe = checker::probe(&stable)?;
-        if ticket.device != identity.rdev()
-            || ticket.serial != probe.boot.serial_number
-            || ticket.sectors != probe.boot.total_sectors
-        {
-            return Err(reject("spotfix queue belongs to another volume"));
-        }
+        ticket.verify_volume(identity.rdev(), probe.boot)?;
         let mut audit = checker::consistency::audit(&stable, probe.boot, ticket.index_audit)?;
         if audit.errors != ticket.errors || audit.fingerprint != ticket.fingerprint {
             return Err(reject("spotfix findings changed since online scan; run a new scan"));
         }
-        checker::verify_spotfix_worklist(queue, &mut audit, ticket)?;
+        queue.verify(&mut audit)?;
     }
     let parent = journal.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let parent = File::open(parent)?;
@@ -8872,12 +9482,19 @@ fn apply_in_place_journal(
         }
     } else {
         let planned;
+        // A spot repair that stops early publishes ForceFullChkdsk's flags.
+        let mut force_full_check = false;
         let changes = if let InPlaceOperation::Recover(recovery) = operation {
             recovery.changes.as_ref().ok_or_else(|| reject("fresh recovery requires a verified repair plan"))?
         } else {
             planned = match operation {
                 InPlaceOperation::Replay(mode) => completion::completion_plan(&stable, mode)?,
                 InPlaceOperation::Repair => structural_repair_plan(&stable, progress, PlanInputs::default())?,
+                InPlaceOperation::NativeSpotfix => {
+                    let outcome = native_spotfix_outcome(&stable, progress)?;
+                    force_full_check = outcome.force_full_check;
+                    outcome.plan
+                }
                 InPlaceOperation::RepairWithOptions(options) => {
                     structural_repair_plan(&stable, progress, PlanInputs { options, ..Default::default() })?
                 }
@@ -8914,9 +9531,12 @@ fn apply_in_place_journal(
             && info.flags & ntfs_rs::volume_info::VOLUME_RESIZE_LOG_FILE != 0;
         // A change-journal deletion with nothing left to delete still has its
         // flag to clear.
-        let deletion_requested = matches!(operation, InPlaceOperation::Repair | InPlaceOperation::RepairWithOptions(_))
-            && info.flags & ntfs_rs::volume_info::VOLUME_DELETE_USN_UNDERWAY != 0;
+        let deletion_requested = matches!(
+            operation,
+            InPlaceOperation::Repair | InPlaceOperation::NativeSpotfix | InPlaceOperation::RepairWithOptions(_)
+        ) && info.flags & ntfs_rs::volume_info::VOLUME_DELETE_USN_UNDERWAY != 0;
         if changes.is_empty()
+            && !force_full_check
             && !info.needs_check()
             && !resize_requested
             && !deletion_requested
@@ -8968,7 +9588,12 @@ fn apply_in_place_journal(
                     p.physical,
                     p.after.clone(),
                     match operation {
-                        InPlaceOperation::Repair | InPlaceOperation::RepairWithOptions(_) => {
+                        InPlaceOperation::NativeSpotfix if force_full_check => {
+                            force_full_check_flags(info.flags).to_le_bytes().to_vec()
+                        }
+                        InPlaceOperation::Repair
+                        | InPlaceOperation::NativeSpotfix
+                        | InPlaceOperation::RepairWithOptions(_) => {
                             ntfs_rs::volume_info::flags_after_repair(info.flags).to_le_bytes().to_vec()
                         }
                         InPlaceOperation::Recover(_) | InPlaceOperation::Replay(_) => {
@@ -9017,8 +9642,13 @@ fn apply_in_place_journal(
             InPlaceOperation::Recover(recovery) => {
                 emit(&recovery.archive_checksum.to_le_bytes())?;
                 emit(&recovery.loss_map_checksum.to_le_bytes())?;
+                if recovery.index_audit.skip_directory_cycles {
+                    emit(&index_policy_word(recovery.index_audit).to_le_bytes())?;
+                }
             }
-            InPlaceOperation::Repair | InPlaceOperation::Replay(Mode::Replay(_) | Mode::Summaries(_)) => {}
+            InPlaceOperation::Repair
+            | InPlaceOperation::NativeSpotfix
+            | InPlaceOperation::Replay(Mode::Replay(_) | Mode::Summaries(_)) => {}
         }
         let ordered = guards.iter().cloned().map(Ok).chain(changes.iter()).chain(finalizers.into_iter().map(Ok));
         for (number, patch) in ordered.enumerate() {
@@ -9088,7 +9718,7 @@ fn apply_in_place_journal(
         }
     }
     if let InPlaceOperation::ResizeLog(bytes) = operation {
-        if u64_at(&header, 40)? != bytes {
+        if u64_at(&header, LOG_RESIZE_REQUEST_OFFSET)? != bytes {
             return Err(reject("log resize journal size mismatch"));
         }
     }
@@ -9100,6 +9730,11 @@ fn apply_in_place_journal(
     if let InPlaceOperation::Recover(recovery) = operation {
         if u64_at(&header, 40)? != recovery.archive_checksum || u64_at(&header, 48)? != recovery.loss_map_checksum {
             return Err(reject("recovery journal archive or loss map mismatch"));
+        }
+        if recovery.index_audit.skip_directory_cycles
+            && u64_at(&header, RECOVERY_POLICY_OFFSET)? != index_policy_word(recovery.index_audit)
+        {
+            return Err(reject("recovery journal checking policy mismatch"));
         }
     }
     // A damaged primary boot may still await its recorded redo. Reuse the
@@ -9169,7 +9804,15 @@ fn apply_in_place_journal(
                 InPlaceOperation::Replay(_) => {
                     settled_word(guard, ntfs_rs::volume_info::flags_after_check).as_slice() != finalizer.after
                 }
-                InPlaceOperation::Repair | InPlaceOperation::RepairWithOptions(_) | InPlaceOperation::Recover(_) => {
+                InPlaceOperation::NativeSpotfix
+                    if settled_word(guard, force_full_check_flags).as_slice() == finalizer.after =>
+                {
+                    false
+                }
+                InPlaceOperation::Repair
+                | InPlaceOperation::NativeSpotfix
+                | InPlaceOperation::RepairWithOptions(_)
+                | InPlaceOperation::Recover(_) => {
                     // Retained older journals restore the original dirty word.
                     // New journals clear only the dirty bit after validation.
                     // Journals written before check requests were supported
@@ -9254,9 +9897,22 @@ fn apply_in_place_journal(
                 InPlaceOperation::Replay(_) => {
                     completion::validate_completed_targets(&stable, length, &matching_finalizers)?;
                 }
-                InPlaceOperation::Repair | InPlaceOperation::Recover(_) => {
+                InPlaceOperation::Repair => {
                     if !structural_repair_plan(&stable, progress, PlanInputs::default())?.is_empty() {
                         return Err(reject("post-repair validation failed; dirty flags and journal retained"));
+                    }
+                }
+                InPlaceOperation::Recover(recovery) => {
+                    let options = RepairOptions { index_audit: recovery.index_audit, ..Default::default() };
+                    if !structural_repair_plan(&stable, progress, PlanInputs { options, ..Default::default() })?
+                        .is_empty()
+                    {
+                        return Err(reject("post-recovery validation failed; dirty flags and journal retained"));
+                    }
+                }
+                InPlaceOperation::NativeSpotfix => {
+                    if !native_spotfix_plan(&stable, progress)?.is_empty() {
+                        return Err(reject("post-spotfix validation failed; dirty flags and journal retained"));
                     }
                 }
                 InPlaceOperation::RepairWithOptions(options) => {
@@ -9322,7 +9978,7 @@ pub use widths::WidthRepairTarget;
 /// Never opens source for writing and never overwrites an existing output.
 /// stop_after is a test-only fault-injection hook after each durable boundary.
 pub fn replay_to(source: &Path, destination: &Path, stop_after: Option<usize>) -> io::Result<()> {
-    let mut input = File::open(source)?;
+    let mut input = crate::linux::open_image(source)?;
     if !input.metadata()?.is_file() {
         return Err(reject("source must be an offline regular image file"));
     }
@@ -9644,7 +10300,7 @@ pub fn surface_check(
 #[path = "../tests/checker/surface_scan.rs"]
 mod surface_scan_tests;
 
-pub use log_resize::resize_to as resize_log_to;
+pub use log_resize::{resize_to as resize_log_to, LogResizeRequest};
 
 #[cfg(test)]
 #[path = "../tests/checker/log_resize_journal.rs"]
@@ -9661,6 +10317,10 @@ mod file_recovery_tests;
 #[cfg(test)]
 #[path = "../tests/checker/index_repair_journal.rs"]
 mod index_repair_journal_tests;
+
+#[cfg(test)]
+#[path = "../tests/checker/cycle_skip.rs"]
+mod cycle_skip_tests;
 
 #[cfg(test)]
 include!("../tests/recovery/coordinator_support.rs");

@@ -5,7 +5,41 @@
 //!     the public API independently requires an exclusive Linux block-device claim.
 
 use super::*;
+use crate::checker::MIB;
 use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn log_size_policies_follow_geometry_thresholds_and_ignore_fragmentation() {
+    let mut boot = BootSector {
+        bytes_per_sector: ntfs_rs::boot::MIN_SECTOR_BYTES,
+        sectors_per_cluster: 8,
+        cluster_bytes: 4096,
+        total_sectors: 0,
+        mft_lcn: 4,
+        mft_mirror_lcn: 2,
+        record_bytes: 1024,
+        index_block_bytes: 4096,
+        serial_number: 1,
+    };
+    for (volume_bytes, expected) in [
+        (128 * MIB, 2 * MIB),
+        (400 * MIB, 4 * MIB),
+        (401 * MIB, 4_210_688),
+        (4096 * MIB, 9_043_968),
+        (49_152 * MIB, 64 * MIB),
+        (2_097_152 * MIB, 64 * MIB),
+    ] {
+        boot.total_sectors = volume_bytes / u64::from(boot.bytes_per_sector);
+        assert_eq!(checker::default_logfile_size(boot), expected);
+        assert_eq!(LogResizeRequest::Default.target(boot, 4 * MIB), expected);
+        for current in [0, MIB, u64::from(u32::MAX) + 1] {
+            assert_eq!(LogResizeRequest::Automatic.target(boot, current), expected);
+        }
+        for current in [2 * MIB, 2 * MIB + u64::from(boot.bytes_per_sector), 4 * MIB, u64::from(u32::MAX)] {
+            assert_eq!(LogResizeRequest::Automatic.target(boot, current), current);
+        }
+    }
+}
 
 struct Fixtures {
     directory: std::path::PathBuf,
@@ -314,4 +348,127 @@ fn failed_final_audit_retains_dirty_state() {
     fixtures.apply(&image, &journal, target, true, None).unwrap();
     checked_resize(&image, target);
     eprintln!("Failed final audit retained dirty flags and the journal; corrected fixture resumed successfully.");
+}
+
+#[test]
+fn retained_resize_routing_preserves_exact_request_and_refuses_unsafe_files() {
+    use std::os::unix::fs::symlink;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("slate-resize-routing-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(crate::linux::PRIVATE_DIRECTORY_MODE))
+        .unwrap();
+    let path = directory.join("retained.journal");
+    let mut header = [0; LOG_RESIZE_HEADER_BYTES];
+    header[..LOG_RESIZE_JOURNAL_MAGIC.len()].copy_from_slice(LOG_RESIZE_JOURNAL_MAGIC);
+    for request in [LogResizeRequest::Bytes(4 * 1024 * 1024), LogResizeRequest::Automatic, LogResizeRequest::Default] {
+        header[LOG_RESIZE_REQUEST_OFFSET..].copy_from_slice(&request.word().to_le_bytes());
+        std::fs::write(&path, header).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(PRIVATE_FILE_MODE)).unwrap();
+        assert_eq!(retained_log_resize_request(&path).unwrap(), Some(request.word()));
+    }
+    let link = directory.join("alias.journal");
+    symlink(&path, &link).unwrap();
+    assert!(retained_log_resize_request(&link).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(PRIVATE_FILE_MODE | libc::S_IRGRP)).unwrap();
+    assert!(retained_log_resize_request(&path).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(PRIVATE_FILE_MODE)).unwrap();
+    header[0] ^= 1;
+    std::fs::write(&path, header).unwrap();
+    assert_eq!(retained_log_resize_request(&path).unwrap(), None);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[ignore = "requires SLATE_NTFS_TEST_BASE_IMAGE with an inactive disposable NTFS log"]
+fn automatic_default_and_retained_resize_policies_preserve_their_targets() {
+    const EXPLICIT_BYTES: u64 = 4 * 1024 * 1024;
+    let fixtures = Fixtures::new();
+    let original = digest(&fixtures.base);
+    let boot = checker::probe(&fixtures.base).unwrap().boot;
+    let default_bytes = checker::default_logfile_size(boot);
+    let current = checker::inspect_logfile_size(Image::open(&fixtures.base).unwrap(), boot).unwrap().data_bytes;
+    let grown = fixtures.directory.join("grown.img");
+    resize_log_to(&fixtures.base, &grown, EXPLICIT_BYTES, None, &mut |_| {}).unwrap();
+    let automatic = fixtures.directory.join("automatic.img");
+    resize_log_to(&grown, &automatic, LogResizeRequest::Automatic.word(), None, &mut |_| {}).unwrap();
+    assert_eq!(digest(&grown), digest(&automatic));
+    let reset = fixtures.directory.join("default.img");
+    resize_log_to(&grown, &reset, LogResizeRequest::Default.word(), None, &mut |_| {}).unwrap();
+    checked_resize(&reset, default_bytes);
+    for size in [current, EXPLICIT_BYTES, 1024 * 1024, u64::from(u32::MAX) + 1] {
+        let target = LogResizeRequest::Automatic.target(boot, size);
+        assert_eq!(LogResizeRequest::Automatic.target(boot, target), target);
+    }
+    for request in [LogResizeRequest::Automatic, LogResizeRequest::Default] {
+        let seed = fixtures.copy(&grown, &format!("{request}-seed.img"));
+        set_maintenance_flag(&seed);
+        let plan = log_resize::plan_resize(&seed, request.word(), &mut |_| {}).unwrap();
+        let last = plan.len() as u64 + 8;
+        let expected = request.target(boot, EXPLICIT_BYTES);
+        for boundary in [1, 2, last / 2, last - 2, last] {
+            let image = fixtures.copy(&seed, &format!("{request}-{boundary}.img"));
+            let journal = fixtures.directory.join(format!("{request}-{boundary}.journal"));
+            fixtures.apply(&image, &journal, request.word(), false, Some(boundary)).unwrap_err();
+            if journal.exists() {
+                assert_eq!(retained_log_resize_request(&journal).unwrap(), Some(request.word()));
+                let before = digest(&image);
+                assert!(fixtures
+                    .apply(&image, &journal, EXPLICIT_BYTES, true, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("size mismatch"));
+                assert_eq!(digest(&image), before);
+                fixtures.apply(&image, &journal, request.word(), true, None).unwrap();
+            }
+            checked_resize(&image, expected);
+            assert_eq!(checker::probe(&image).unwrap().info.flags, 0);
+        }
+    }
+    assert_eq!(digest(&fixtures.base), original);
+}
+
+#[test]
+#[ignore = "requires SLATE_NTFS_TEST_BASE_IMAGE with a validated extended log family"]
+fn extended_log_families_publish_only_the_base_and_resume_retirement() {
+    let fixtures = Fixtures::new();
+    let original = digest(&fixtures.base);
+    let mut volume = checker::open_volume(&fixtures.base).unwrap();
+    let zero = checker::consistency::mft_image(&mut volume).unwrap();
+    let mft = MftRecord::from_decoded(&zero).unwrap();
+    let before = RepairFamily::load(&mut volume, &mft, ntfs_rs::mft::system_record::LOG).unwrap();
+    assert!(before.members.len() > 1);
+    drop(volume);
+    for request in [LogResizeRequest::Bytes(4 * 1024 * 1024), LogResizeRequest::Automatic, LogResizeRequest::Default] {
+        let expected = fixtures.directory.join(format!("{request}-expected.img"));
+        resize_log_to(&fixtures.base, &expected, request.word(), None, &mut |_| {}).unwrap();
+        let mut volume = checker::open_volume(&expected).unwrap();
+        let zero = checker::consistency::mft_image(&mut volume).unwrap();
+        let mft = MftRecord::from_decoded(&zero).unwrap();
+        let after = RepairFamily::load(&mut volume, &mft, ntfs_rs::mft::system_record::LOG).unwrap();
+        assert_eq!(after.members.len(), 1);
+        assert!(MftRecord::from_decoded(&after.logical)
+            .unwrap()
+            .attributes()
+            .all(|attribute| attribute.unwrap().kind != ATTR_ATTRIBUTE_LIST));
+        for &reference in before.members.keys().filter(|&&reference| reference != before.reference) {
+            let mut raw = vec![0; volume.boot.record_bytes as usize];
+            volume.read_mft_record(&mft, ntfs_rs::mft::reference_number(reference), &mut raw).unwrap();
+            let retired = MftRecord::parse(&mut raw, volume.boot.bytes_per_sector).unwrap();
+            assert_eq!(retired.flags().unwrap() & ntfs_rs::mft::record_layout::IN_USE, 0);
+            assert_ne!(u64::from(retired.sequence_number().unwrap()), reference >> 48);
+        }
+        let plan = log_resize::plan_resize(&fixtures.base, request.word(), &mut |_| {}).unwrap();
+        let last = plan.len() as u64 + 8;
+        for boundary in [1, 2, last / 2, last - 2, last] {
+            let image = fixtures.copy(&fixtures.base, &format!("{request}-{boundary}.img"));
+            let journal = fixtures.directory.join(format!("{request}-{boundary}.journal"));
+            fixtures.apply(&image, &journal, request.word(), false, Some(boundary)).unwrap_err();
+            if journal.exists() {
+                fixtures.apply(&image, &journal, request.word(), true, None).unwrap();
+            }
+            assert_eq!(digest(&image), digest(&expected));
+        }
+    }
+    assert_eq!(digest(&fixtures.base), original);
 }

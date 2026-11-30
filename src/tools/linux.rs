@@ -6,7 +6,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 
 /// Linux fs.h and Slate driver request numbers absent from libc. The request
@@ -21,6 +21,18 @@ pub const SLATE_REPAIR_INODE: libc::Ioctl = 0x4ee0;
 /// _IOW('N', 0xe2/0xe3, u64): EA summary of a record, or one bitmap sector.
 pub const SLATE_REPAIR_EA_RECORD: libc::Ioctl = 0x4008_4ee2;
 pub const SLATE_REPAIR_ALLOCATION: libc::Ioctl = 0x4008_4ee3;
+/// _IOW('N', 0xe6, u64): bind an offline-check request to the assessed serial.
+pub const SLATE_REQUIRE_OFFLINE_CHECK: libc::Ioctl = 0x4008_4ee6;
+/// _IOW('N', 0xe7, {u64 serial, u64 limit_bytes}): return a read-only scan fd.
+pub const SLATE_SCAN_SNAPSHOT: libc::Ioctl = 0x4010_4ee7;
+/// _IOR('N', 0xe8, u64): snapshot byte length, or its latched failure.
+pub const SLATE_SCAN_STATUS: libc::Ioctl = 0x8008_4ee8_u32 as libc::Ioctl;
+
+#[repr(C)]
+pub(crate) struct ScanSnapshotRequest {
+    pub serial: u64,
+    pub limit_bytes: u64,
+}
 /// User-supplied paths are opened without following links or blocking.
 pub const NO_FOLLOW_NONBLOCK: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 /// Owner-only permissions for reports, journals, queues and staged images.
@@ -44,6 +56,41 @@ pub fn fd_path(file: &impl AsRawFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
+/// Anonymous snapshot descriptors cannot be reopened through procfs. Duplicate
+/// only a verified snapshot; ordinary files and devices keep normal open rules.
+pub(crate) fn open_image(path: &Path) -> io::Result<File> {
+    use std::io::{Seek, SeekFrom};
+
+    match File::open(path) {
+        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+            let fd = path
+                .to_str()
+                .and_then(|path| path.strip_prefix("/proc/self/fd/"))
+                .and_then(|number| number.parse::<libc::c_int>().ok())
+                .filter(|fd| *fd >= 0)
+                .ok_or(error)?;
+            // SAFETY: fcntl validates the source fd and returns a new owned fd.
+            let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if duplicate < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: this successful duplication transfers ownership to File.
+            let mut file = unsafe { File::from_raw_fd(duplicate) };
+            scan_snapshot_length(&file)?;
+            file.seek(SeekFrom::Start(0))?;
+            Ok(file)
+        }
+        result => result,
+    }
+}
+
+/// Final validation also detects failure after a scanner filled its read cache.
+pub(crate) fn scan_snapshot_length(file: &impl AsRawFd) -> io::Result<u64> {
+    let mut length = 0_u64;
+    ioctl(file, SLATE_SCAN_STATUS, (&mut length as *mut u64).cast())?;
+    Ok(length)
+}
+
 /// Byte length of a regular image or a block device.
 pub fn image_length(file: &File) -> io::Result<u64> {
     use std::os::unix::fs::FileTypeExt;
@@ -53,7 +100,9 @@ pub fn image_length(file: &File) -> io::Result<u64> {
         return Ok(metadata.len());
     }
     if !metadata.file_type().is_block_device() {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "requires an image or block device"));
+        return scan_snapshot_length(file).map_err(|_| {
+            io::Error::new(io::ErrorKind::Unsupported, "requires an image, block device or scan snapshot")
+        });
     }
     let mut length = 0_u64;
     ioctl(file, BLKGETSIZE64, (&mut length as *mut u64).cast())?;

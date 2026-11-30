@@ -7,7 +7,7 @@
 //! Checked metadata redo/undo primitives. Caller supplies decoded target and
 //! scratch, resolves identity and serializes by LSN. No allocation or I/O.
 use ntfs_rs::bytes::{p16, p32, p64, u16_at, u32_at, u64_at};
-use ntfs_rs::logfile::NtfsLogOperation;
+use ntfs_rs::logfile::{log_operation as operation, NtfsLogOperation};
 use ntfs_rs::mft::MftRecord;
 use ntfs_rs::runlist::DataRuns;
 use ntfs_rs::{Error, Result};
@@ -299,33 +299,39 @@ pub fn apply(target: &mut [u8], scratch: &mut [u8], op: NtfsLogOperation<'_>, un
                     p16(work, 18, links)?;
                 }
             }
-            7 => {
+            operation::UPDATE_RESIDENT_VALUE => {
                 let (_, len, nonresident) = attr(work, ro)?;
-                if nonresident {
-                    return Err(Error::InvalidAttribute);
-                }
-                let vo = usize::from(u16_at(work, ro + 20)?);
-                let value = u32_at(work, ro + 16)? as usize;
-                if ao < vo || ao > vo + value {
-                    return Err(Error::InvalidAttribute);
-                }
-                // Native UpdateResidentValue: equal lengths overwrite; unequal
-                // lengths replace the suffix, setting its new end to ao+dlen.
-                // Undo contains the old suffix, not an arbitrary splice range.
                 let resizing = op.redo.len() != op.undo.len();
-                if !resizing && ao + data.len() > vo + value {
-                    return Err(Error::InvalidAttribute);
+                if !resizing {
+                    // Equal-length updates can include the attribute header,
+                    // including flags on resident or nonresident streams.
+                    let end = ao.checked_add(data.len()).ok_or(Error::Overflow)?;
+                    if end > len {
+                        return Err(Error::InvalidAttribute);
+                    }
+                    work[ro + ao..ro + end].copy_from_slice(data);
+                } else {
+                    if nonresident {
+                        return Err(Error::InvalidAttribute);
+                    }
+                    let vo = usize::from(u16_at(work, ro + 20)?);
+                    let value = u32_at(work, ro + 16)? as usize;
+                    if ao < vo || ao > vo + value {
+                        return Err(Error::InvalidAttribute);
+                    }
+                    // Unequal lengths replace the resident suffix. The old
+                    // suffix is the inverse payload, not a splice-length hint.
+                    let new_value = ao + data.len() - vo;
+                    let new_len = (vo + new_value + 7) & !7;
+                    if new_len > len {
+                        resize_attr(work, ro, new_len)?;
+                    }
+                    work[ro + ao..ro + ao + data.len()].copy_from_slice(data);
+                    if new_len < len {
+                        resize_attr(work, ro, new_len)?;
+                    }
+                    p32(work, ro + 16, new_value as u32)?;
                 }
-                let new_value = if resizing { ao + data.len() - vo } else { value };
-                let new_len = (vo + new_value + 7) & !7;
-                if new_len > len {
-                    resize_attr(work, ro, new_len)?;
-                }
-                work[ro + ao..ro + ao + data.len()].copy_from_slice(data);
-                if new_len < len {
-                    resize_attr(work, ro, new_len)?;
-                }
-                p32(work, ro + 16, new_value as u32)?;
             }
             9 => {
                 let (_, _, nr) = attr(work, ro)?;

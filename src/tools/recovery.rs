@@ -1992,6 +1992,12 @@ pub(super) mod transactions {
         closed: bool,
     }
     impl Tx {
+        // Prepared NTFS log transactions retain redo during recovery. Only an
+        // active transaction contributes an undo chain.
+        fn retains_redo(&self) -> bool {
+            matches!(self.state, TRANSACTION_PREPARED | TRANSACTION_COMMITTED)
+        }
+
         fn encode(&self) -> [u8; TX_ROW_BYTES] {
             let mut row = [0; TX_ROW_BYTES];
             row[TX_FIRST_OFFSET..TX_PREVIOUS_OFFSET].copy_from_slice(&self.first.to_le_bytes());
@@ -2188,7 +2194,7 @@ pub(super) mod transactions {
                 }
                 operation::COMMIT_TRANSACTION => tx.state = TRANSACTION_COMMITTED,
                 operation::FORGET_TRANSACTION => {
-                    if tx.state != TRANSACTION_COMMITTED && r.undo_next_lsn != lfs::NO_LSN {
+                    if !tx.retains_redo() && r.undo_next_lsn != lfs::NO_LSN {
                         return Err(Error::InvalidLog);
                     }
                     tx.closed = true;
@@ -2208,10 +2214,6 @@ pub(super) mod transactions {
         let mut heap = UndoHeap::new()?;
         for epoch in 0..txs.len() {
             let tx = Tx::decode(&txs.get(epoch).io()?)?;
-            // An unresolved prepared transaction cannot be replayed safely.
-            if tx.state == TRANSACTION_PREPARED && !tx.closed {
-                return Err(Error::Unsupported);
-            }
             if tx.state == TRANSACTION_ACTIVE && !tx.closed && tx.undo != lfs::NO_LSN {
                 heap.push((tx.undo, epoch))?;
             }
@@ -2243,7 +2245,7 @@ pub(super) mod transactions {
             let bytes = raw.view(i).io()?;
             let record = LfsRecord::parse(&bytes)?;
             let winner = match inventory_find(&mut owner, record.this_lsn).io()? {
-                Some(row) => Tx::decode(&txs.get(row[OWNER_EPOCH_WORD] as usize).io()?)?.state == TRANSACTION_COMMITTED,
+                Some(row) => Tx::decode(&txs.get(row[OWNER_EPOCH_WORD] as usize).io()?)?.retains_redo(),
                 None => record.this_lsn < checkpoint,
             };
             committed.push(&[u8::from(winner)]).io()?;
@@ -3195,7 +3197,21 @@ pub(super) mod replay {
                 false,
                 record.this_lsn,
                 Some(&mut evidence),
-            )?;
+            )
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "redo LSN {:#x}, operation {}: {error} (record {}, attribute {:#x}, offsets {}:{})",
+                        record.this_lsn,
+                        op.redo_code,
+                        ntfs_rs::mft::reference_number(open.reference),
+                        open.kind,
+                        op.record_offset,
+                        op.attribute_offset,
+                    ),
+                )
+            })?;
         }
         let mut preparation = super::PatchSet::new()?;
         // Remove only the proven uncommitted suffix before filling its gap with
@@ -5246,7 +5262,8 @@ pub(super) mod family {
                 }
                 for (&identity, (_, decoded)) in &family.members {
                     let member = MftRecord::from_decoded(decoded)?;
-                    let expected_owner = if identity == family.reference { rf::NO_BASE_REFERENCE } else { family.reference };
+                    let expected_owner =
+                        if identity == family.reference { rf::NO_BASE_REFERENCE } else { family.reference };
                     let mapped_legacy_member = member.physical_record_number()?.is_none()
                         && ntfs_rs::mft::reference_number(identity) >= system_record::RESERVED
                         && member.base_file_reference()? == expected_owner;
@@ -5771,7 +5788,7 @@ pub(super) mod family {
         }
         .map_err(|error| io::Error::other(format!("MFT family ownership: {error}")))?;
         space.protect_extents(&runs)?;
-        let mut plan = RepairPlan::new(image_length(&File::open(source)?)?)?;
+        let mut plan = RepairPlan::new(image_length(&crate::linux::open_image(source)?)?)?;
         for (physical, length) in padding {
             let mut before = vec![0; length];
             volume.read_physical(physical, &mut before)?;
@@ -6375,7 +6392,14 @@ pub(super) mod family {
                 ownership_only: false,
             })
         }
+        fn refuses(&self) -> io::Result<()> {
+            if !self.ownership_only && self.bitmap.is_empty() {
+                return Err(reject("scoped repair cannot allocate clusters"));
+            }
+            Ok(())
+        }
         pub fn allocate<R: ReadAt>(&mut self, volume: &mut Volume<R>, count: u64) -> io::Result<u64> {
+            self.refuses()?;
             if self.ownership_only {
                 return Ok(reserved::unowned_extents(
                     &mut self.owned,
@@ -6399,6 +6423,7 @@ pub(super) mod family {
             )
         }
         pub fn fragments<R: ReadAt>(&mut self, volume: &mut Volume<R>, count: u64) -> io::Result<Vec<Extent>> {
+            self.refuses()?;
             if self.ownership_only {
                 return reserved::unowned_extents(
                     &mut self.owned,
@@ -6679,33 +6704,170 @@ pub(super) mod growth {
 }
 
 pub(super) mod log_resize {
-    use super::family::{MAX_MAPPING_PAIR_BYTES, MFT_ATTRIBUTE_RESERVE_BYTES, NONRESIDENT_BUILD_OVERHEAD_BYTES};
+    use super::family::{MAX_MAPPING_PAIR_BYTES, NONRESIDENT_BUILD_OVERHEAD_BYTES};
     use super::*;
+    use crate::checker::{KIB, MIB};
     use ntfs_rs::mft::record_layout as rf;
     use ntfs_rs::mft::system_record;
     use ntfs_rs::{
         boot::BootSector,
-        logfile::{classify_restart_pair, encode_checked_marker, LogState},
+        logfile::{
+            checked_marker_layout::PREFIX_BYTES as CHECKED_MARKER_BYTES, classify_restart_pair, encode_checked_marker,
+            LogState,
+        },
         record_edit as e,
         runlist::{DataRuns, Extent},
     };
 
-    const MIN_LOG_BYTES: u64 = 2 * 1024 * 1024;
-    const LOG_SIZE_ALIGNMENT_BYTES: u64 = 1024;
-    const CHECKED_MARKER_BYTES: usize = 16;
+    const GIB: u64 = MIB * KIB;
+    const AUTOMATIC_REQUEST: u64 = u64::MAX;
+    const DEFAULT_REQUEST: u64 = AUTOMATIC_REQUEST - 1;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum LogResizeRequest {
+        Bytes(u64),
+        Automatic,
+        Default,
+    }
+
+    impl LogResizeRequest {
+        pub fn parse(text: &str) -> Result<Self, &'static str> {
+            match text {
+                "auto" => return Ok(Self::Automatic),
+                "default" => return Ok(Self::Default),
+                _ => {}
+            }
+            let split = text.find(|character: char| !character.is_ascii_digit()).unwrap_or(text.len());
+            let (number, unit) = text.split_at(split);
+            let scale = match unit.to_ascii_lowercase().as_str() {
+                "" | "b" => 1,
+                "k" | "kib" => KIB,
+                "m" | "mib" => MIB,
+                "g" | "gib" => GIB,
+                _ => return Err("use auto, default, bytes or a K, M, G, KiB, MiB, GiB suffix"),
+            };
+            let bytes = number
+                .parse::<u64>()
+                .ok()
+                .and_then(|number| number.checked_mul(scale))
+                .ok_or("invalid or overflowing log size")?;
+            validate_bytes(bytes)?;
+            Ok(Self::Bytes(bytes))
+        }
+
+        // Reserved out-of-range words keep policy identity in existing protected
+        // jobs and journals. Older readers reject them rather than resizing blindly.
+        pub fn word(self) -> u64 {
+            match self {
+                Self::Bytes(bytes) => bytes,
+                Self::Automatic => AUTOMATIC_REQUEST,
+                Self::Default => DEFAULT_REQUEST,
+            }
+        }
+
+        pub fn from_word(word: u64) -> Result<Self, &'static str> {
+            match word {
+                AUTOMATIC_REQUEST => Ok(Self::Automatic),
+                DEFAULT_REQUEST => Ok(Self::Default),
+                bytes => {
+                    validate_bytes(bytes)?;
+                    Ok(Self::Bytes(bytes))
+                }
+            }
+        }
+
+        pub fn target(self, boot: BootSector, current: u64) -> u64 {
+            match self {
+                Self::Bytes(bytes) => bytes,
+                Self::Automatic if (MIN_LOG_BYTES..=u64::from(u32::MAX)).contains(&current) => current,
+                Self::Automatic | Self::Default => checker::default_logfile_size(boot),
+            }
+        }
+    }
+
+    impl std::fmt::Display for LogResizeRequest {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Bytes(bytes) => write!(formatter, "{bytes}"),
+                Self::Automatic => formatter.write_str("auto"),
+                Self::Default => formatter.write_str("default"),
+            }
+        }
+    }
+
+    fn validate_bytes(bytes: u64) -> Result<(), &'static str> {
+        if !(MIN_LOG_BYTES..=u64::from(u32::MAX)).contains(&bytes) || bytes % LOG_SIZE_ALIGNMENT_BYTES != 0 {
+            return Err("log size must be a multiple of 1 KiB, at least 2 MiB, and below 4 GiB");
+        }
+        Ok(())
+    }
+
+    const MIN_LOG_BYTES: u64 = 2 * MIB;
+    const LOG_SIZE_ALIGNMENT_BYTES: u64 = KIB;
     const SUPPORTED_NTFS_VERSION: (u8, u8) = (3, 1);
     use ntfs_rs::volume_info::VOLUME_RESIZE_LOG_FILE;
     const VOLUME_FLAGS_OFFSET: usize = 10;
     const VOLUME_FLAGS_END: usize = VOLUME_FLAGS_OFFSET + std::mem::size_of::<u16>();
 
-    pub(crate) fn validate_size(bytes: u64) -> io::Result<()> {
-        if !(MIN_LOG_BYTES..=u64::from(u32::MAX)).contains(&bytes) || bytes % LOG_SIZE_ALIGNMENT_BYTES != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "log size must be a multiple of 1 KiB, at least 2 MiB, and below 4 GiB",
-            ));
+    pub(crate) fn validate_size(word: u64) -> io::Result<()> {
+        LogResizeRequest::from_word(word)
+            .map(|_| ())
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
+    }
+
+    fn needs_consolidation(family: &RepairFamily) -> io::Result<bool> {
+        let base = MftRecord::from_decoded(&family.members[&family.reference].1)?;
+        Ok(family.members.len() != 1
+            || base
+                .attributes()
+                .any(|attribute| attribute.is_ok_and(|attribute| attribute.kind == ATTR_ATTRIBUTE_LIST)))
+    }
+
+    fn validate_base_record<R: ReadAt>(reader: R, boot: BootSector) -> io::Result<()> {
+        let mut volume = Volume::new(reader, boot)?;
+        let zero = checker::consistency::mft_image(&mut volume)?;
+        let mft = MftRecord::from_decoded(&zero)?;
+        let family = RepairFamily::load(&mut volume, &mft, system_record::LOG)?;
+        if needs_consolidation(&family)? {
+            return Err(reject("log attributes must fit the base record without an attribute list"));
         }
         Ok(())
+    }
+
+    // The log must fit its base record. Reuse family publication to retire the
+    // validated old extensions; allocation reconciliation releases old list storage.
+    fn publish_log<R: ReadAt>(
+        mut family: RepairFamily,
+        volume: &mut Volume<R>,
+        mft: &MftRecord<'_>,
+        attribute: &[u8],
+        space: &mut RepairSpace,
+        extra: &mut RepairPlan,
+    ) -> io::Result<()> {
+        let logical = MftRecord::from_decoded(&family.logical)?;
+        for (_, image) in family.members.values_mut() {
+            let offsets = MftRecord::from_decoded(image)?
+                .attributes()
+                .map(|attribute| attribute.map(|attribute| attribute.record_offset()))
+                .collect::<ntfs_rs::Result<Vec<_>>>()?;
+            for offset in offsets.into_iter().rev() {
+                e::remove(image, offset)?;
+            }
+        }
+        let base = &mut family.members.get_mut(&family.reference).unwrap().1;
+        for original in logical.attributes() {
+            let original = original?;
+            if original.kind == ATTR_ATTRIBUTE_LIST || original.kind == ATTR_DATA && original.name_utf16le()?.is_empty()
+            {
+                continue;
+            }
+            let at = original.record_offset();
+            e::insert(base, &family.logical[at..at + e::attr_len(&family.logical, at)?])?;
+        }
+        e::insert(base, attribute).map_err(|error| {
+            io::Error::new(io::ErrorKind::Unsupported, format!("log mapping must fit its base record: {error:?}"))
+        })?;
+        family.publish(volume, mft, space, extra)
     }
 
     // Preserve every surviving physical extent. Only the missing tail needs free
@@ -6809,7 +6971,7 @@ pub(super) mod log_resize {
     ) -> io::Result<()> {
         let mut candidates = checker::consistency::DiskInventory::new();
         let audit = checker::consistency::audit_reader(
-            PlannedImage { image: Image(File::open(source)?), patches },
+            PlannedImage { image: Image(crate::linux::open_image(source)?), patches },
             boot,
             |at, before, after| {
                 candidates.push([at, u64::from(before), u64::from(after), 0])?;
@@ -6891,6 +7053,9 @@ pub(super) mod log_resize {
         validate_size(bytes)?;
         let probe = checker::probe(source)?;
         let boot = probe.boot;
+        let request = LogResizeRequest::from_word(bytes).map_err(reject)?;
+        let current = checker::inspect_logfile_size(Image::open(source)?, boot)?;
+        let bytes = request.target(boot, current.data_bytes);
         if (probe.info.major_version, probe.info.minor_version) != SUPPORTED_NTFS_VERSION
             || probe.info.flags
                 & !(VOLUME_RESIZE_LOG_FILE
@@ -6913,11 +7078,12 @@ pub(super) mod log_resize {
         if !checker::consistency::audit(source, boot, Default::default())?.passed() {
             return Err(reject("run a complete repair before resizing the log"));
         }
-        let mut patches = RepairPlan::new(image_length(&File::open(source)?)?)?;
+        let mut patches = RepairPlan::new(image_length(&crate::linux::open_image(source)?)?)?;
         let mut volume = checker::open_volume(source)?;
         let zero = checker::consistency::mft_image(&mut volume)?;
         let mft = MftRecord::from_decoded(&zero)?;
         let family = RepairFamily::load(&mut volume, &mft, system_record::LOG)?;
+        let consolidate = needs_consolidation(&family)?;
         let record = MftRecord::from_decoded(&family.logical)?;
         let data = record.stream(ATTR_DATA, &[])?;
         let old_bytes = data.data_size()?;
@@ -6937,7 +7103,7 @@ pub(super) mod log_resize {
         // A log that already has the wanted size needs no new mapping. A resize
         // request from Windows is then answered by the checked markers alone.
         let same_size = old_bytes == bytes;
-        if same_size && probe.info.flags & VOLUME_RESIZE_LOG_FILE == 0 {
+        if same_size && !consolidate && probe.info.flags & VOLUME_RESIZE_LOG_FILE == 0 {
             return Ok(patches);
         }
         let mut marker = [0; CHECKED_MARKER_BYTES];
@@ -6947,7 +7113,7 @@ pub(super) mod log_resize {
                 out.copy_from_slice(&marker[at as usize..at as usize + out.len()]);
             })?;
         }
-        if same_size {
+        if same_size && !consolidate {
             drop(volume);
         } else {
             let mut space = RepairSpace::new(&mut volume, &mft)?;
@@ -6978,16 +7144,9 @@ pub(super) mod log_resize {
                     out.fill(u8::MAX)
                 })?;
             }
-            let changes = relocation::mapping_descriptors(
-                &attribute,
-                runs.len(),
-                |n| Ok(runs[n]),
-                (boot.record_bytes as usize).saturating_sub(MFT_ATTRIBUTE_RESERVE_BYTES),
-                relocation::DESCRIPTOR_CAPACITY,
-            )?;
             // Keep metadata edits separate until every member and list can be stored.
             let mut extra = RepairPlan::new(patches.length)?;
-            family.store(&mut volume, &mft, changes, &mut space, &mut extra)?;
+            publish_log(family, &mut volume, &mft, &attribute, &mut space, &mut extra)?;
             drop(volume);
             for patch in extra.iter() {
                 patches.compose(patch?)?;
@@ -7031,6 +7190,7 @@ pub(super) mod log_resize {
                 patches.compose(patch?)?;
             }
         }
+        validate_base_record(PlannedImage::open(source, &patches)?, boot)?;
         if !checker::consistency::audit_reader(
             PlannedImage::open(source, &patches)?,
             boot,
@@ -7056,6 +7216,8 @@ pub(super) mod log_resize {
         let view = || -> io::Result<_> { Ok(PlannedImage::open(source, finalizers)?) };
         let size = checker::inspect_logfile_size(view()?, boot)?;
         let recovery = checker::inspect_recovery(view()?, boot)?;
+        let bytes = LogResizeRequest::from_word(bytes).map_err(reject)?.target(boot, size.data_bytes);
+        validate_base_record(view()?, boot)?;
         if size.data_bytes != bytes
             || size.initialized_bytes != bytes
             || recovery.log != LogState::CheckedVolume
@@ -7085,10 +7247,14 @@ pub(super) mod log_resize {
         progress: &mut dyn FnMut(RepairProgress),
     ) -> io::Result<()> {
         let planned = plan_resize(source, bytes, progress)?;
+        let request = bytes;
+        let boot = checker::probe(source)?.boot;
+        let current = checker::inspect_logfile_size(Image::open(source)?, boot)?;
+        let bytes = LogResizeRequest::from_word(bytes).map_err(reject)?.target(boot, current.data_bytes);
         if stop_after.is_some_and(|n| n == 0 || n > planned.len() + 1) {
             return Err(reject("test flush boundary is outside this resize plan"));
         }
-        let mut input = File::open(source)?;
+        let mut input = crate::linux::open_image(source)?;
         let original = input.metadata()?;
         if !original.is_file() {
             return Err(reject("copy log resizing requires an offline regular image"));
@@ -7098,7 +7264,7 @@ pub(super) mod log_resize {
         let temporary = temporary.as_path();
         let mut flushes = 0;
         flush(&mut output, &mut flushes, stop_after)?;
-        let actual = plan_resize(temporary, bytes, progress)?;
+        let actual = plan_resize(temporary, request, progress)?;
         if !planned.matches(&actual)? {
             return Err(reject("copied image does not match log resize plan"));
         }
@@ -7369,7 +7535,7 @@ pub(super) mod relocation {
         };
         let mut space = RepairSpace::new(&mut volume, &mft)?;
         let mut extra = RepairPlan::new(patches.length)?;
-        let mut source_image = Image(File::open(source)?);
+        let mut source_image = Image(crate::linux::open_image(source)?);
         let cluster = u64::from(boot.cluster_bytes);
         let mut replacement = Vec::new();
         // Retire only the reported physical interval. Later ownership passes
@@ -7383,7 +7549,9 @@ pub(super) mod relocation {
                 replacement.push(run);
                 continue;
             };
-            let end = old.checked_add(run.len).filter(|end| *end <= boot.total_sectors / u64::from(boot.sectors_per_cluster))
+            let end = old
+                .checked_add(run.len)
+                .filter(|end| *end <= boot.total_sectors / u64::from(boot.sectors_per_cluster))
                 .ok_or_else(|| reject("relocation extent exceeds the volume"))?;
             let (start, stop) = if let Some((first, last)) = conflict {
                 if moved || old >= last || end <= first {
@@ -8752,9 +8920,9 @@ pub(super) mod semantic {
 }
 
 pub(super) mod metadata {
-    use ntfs_rs::index::COLLATION_FILENAME;
     use super::CoreIo;
     use super::*;
+    use ntfs_rs::index::COLLATION_FILENAME;
     use ntfs_rs::mft::attribute_definition as attrdef;
     use ntfs_rs::mft::system_record;
     use ntfs_rs::{
@@ -10132,10 +10300,7 @@ pub(super) mod metadata {
         let mut start = 0;
         while start < resident.len() {
             let mut end = start + 1;
-            while end < resident.len()
-                && resident[end].2 == resident[start].2
-                && resident[end].0 == resident[start].0
-            {
+            while end < resident.len() && resident[end].2 == resident[start].2 && resident[end].0 == resident[start].0 {
                 end += 1;
             }
             changed |= end - start > 1;
@@ -10543,7 +10708,7 @@ pub(super) mod metadata {
         volume.read_attribute(table.stream(ATTR_DATA, &[])?, 0, &mut upcase)?;
         let mut occupied = [false; RECOVERY_FOLDER_COUNT];
         let mut numbers = base_numbers(&mut volume, &mft)?;
-        let mut original = Volume::new(Image(File::open(source)?), boot)?;
+        let mut original = Volume::new(Image(crate::linux::open_image(source)?), boot)?;
         while let Some([number, _, _, _]) = checker::consistency::inventory_next(&mut numbers)? {
             let family = RepairFamily::load(&mut volume, &mft, number)?;
             let record = MftRecord::from_decoded(&family.logical)?;
@@ -11495,7 +11660,7 @@ pub(super) mod completion {
         {
             return Err(reject("journal completion requires NTFS 3.1 and supported persistent flags"));
         }
-        let length = image_length(&File::open(source)?)?;
+        let length = image_length(&crate::linux::open_image(source)?)?;
         let mut changes = RepairPlan::new(length)?;
         let recovery = checker::inspect_recovery(PlannedImage::open(source, &changes)?, probe.boot)
             .map_err(crate::recovery_io::stage("reading the restart area"))?;
@@ -11558,7 +11723,7 @@ pub(super) mod completion {
             fd::AsRawFd,
             unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
         };
-        let file = File::open(source)?;
+        let file = crate::linux::open_image(source)?;
         let original = file.metadata()?;
         let file = if original.file_type().is_block_device() {
             // Device aliases are resolved before the no-follow exclusive claim.
@@ -12220,7 +12385,7 @@ pub(super) mod widths {
         if target.expected_serial.is_some_and(|serial| serial != boot.serial_number) {
             return Err(reject("mapping target volume serial mismatch"));
         }
-        let mut original = Volume::new(Image(File::open(source)?), boot)?;
+        let mut original = Volume::new(Image(crate::linux::open_image(source)?), boot)?;
         let zero = checker::consistency::mft_image(&mut original)?;
         let mft = MftRecord::from_decoded(&zero)?;
         let table = mft.stream(ATTR_DATA, &[])?;

@@ -142,7 +142,7 @@ def alter_caches(path, change_names, change_indexes):
 def empty_plan(path, quick=False):
     args = [CHECKER]
     if quick:
-        args.append("--index-check=quick")
+        args.append("--quick")
     result = run(*args, "--repair-plan", path)
     assert result.stdout.strip() == b"repair_supported=1 ranges=0 bytes=0", result.stdout
 

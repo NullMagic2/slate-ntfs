@@ -5,7 +5,7 @@
 # and combines both language adapters into the installable slate-ntfs module (slate_ntfs once loaded).
 
 obj-m := slate-ntfs.o
-slate-ntfs-y := vfs_bridge.o rust_core.o
+slate-ntfs-y := vfs_bridge.o scan_snapshot.o rust_core.o
 
 # modpost normally sees only C dependencies. A generated, tracked header also
 # makes Rust-only fixes change srcversion, allowing safe stale-driver reloads.
@@ -63,7 +63,7 @@ quiet_cmd_ntfs_rs_rust = RUSTLINK $@
 	-u ntfs_rs_compile_sidmap -u ntfs_rs_writer_hold_capacity -u ntfs_rs_writer_size -u ntfs_rs_journal_map_bytes -u ntfs_rs_writer_init \
 	-u ntfs_rs_writer_write -u ntfs_rs_writer_resize -u ntfs_rs_writer_rename \
 	-u ntfs_rs_writer_pending -u ntfs_rs_writer_drain -u ntfs_rs_writer_make_room -u ntfs_rs_writer_allocated_delta -u ntfs_rs_writer_trim \
-	-u ntfs_rs_writer_finish -u ntfs_rs_writer_create -u ntfs_rs_writer_unlink \
+	-u ntfs_rs_writer_finish -u ntfs_rs_writer_require_check -u ntfs_rs_writer_create -u ntfs_rs_writer_unlink \
 	-u ntfs_rs_writer_reclaim -u ntfs_rs_writer_reclaim_step -u ntfs_rs_writer_reclaim_orphans -u ntfs_rs_writer_park -u ntfs_rs_writer_activity -u ntfs_rs_writer_failed -u ntfs_rs_writer_last_refusal -u ntfs_rs_writer_crowded -u ntfs_rs_writer_reserve \
 	-u ntfs_rs_writer_set_ea -u ntfs_rs_writer_repair_ea -u ntfs_rs_writer_repair_ea_number \
 	-u ntfs_rs_writer_repair_allocation_sector -u ntfs_rs_writer_repair_data -u ntfs_rs_writer_set_times \

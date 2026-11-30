@@ -63,3 +63,20 @@ fn fragmented_transactions_are_not_limited_by_a_slot_buffer() {
         head.current_lsn = next.lsn;
     }
 }
+
+#[test]
+fn initial_checkpoint_may_preserve_a_previous_first_page() {
+    use super::super::logfile::{lfs_layout, log_page_layout, LOG_PAGE_BYTES, MIN_LOG_BYTES};
+    let mut raw = [0; LOG_PAGE_BYTES as usize];
+    let sequence_bits = super::super::logfile::sequence_bits_for_log(MIN_LOG_BYTES);
+    let first_page = log_page_layout::LEGACY_FIRST_RECORD_PAGE as u64 * LOG_PAGE_BYTES;
+    let record = log_page_layout::RECORD_DATA_OFFSET as u64;
+    let offset = first_page + LOG_PAGE_BYTES + record;
+    let lsn = (1_u64 << (u64::BITS - sequence_bits)) | (offset / lfs_layout::LSN_OFFSET_UNIT_BYTES);
+    encode_initial_restart(&mut raw, MIN_LOG_BYTES, lsn).unwrap();
+    assert_eq!(RestartPage::parse(&mut raw, super::super::mft::FIXUP_STRIDE as u16).unwrap().current_lsn, lsn);
+    for offset in [first_page - LOG_PAGE_BYTES + record, first_page, offset + lfs_layout::LSN_OFFSET_UNIT_BYTES] {
+        let invalid = (1_u64 << (u64::BITS - sequence_bits)) | (offset / lfs_layout::LSN_OFFSET_UNIT_BYTES);
+        assert!(encode_initial_restart(&mut raw, MIN_LOG_BYTES, invalid).is_err());
+    }
+}

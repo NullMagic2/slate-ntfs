@@ -34,7 +34,7 @@ entry=$(awk -F '|' -v p="$profile" '$2 == p { print; count++ } END { if (count !
     echo "Unknown package profile: $profile" >&2; exit 1;
 }
 IFS='|' read -r _ _ label os_id os_version headers min_libc <<< "$entry"
-version=${SLATE_PACKAGE_VERSION:-"0.7.7~$profile"}
+version=${SLATE_PACKAGE_VERSION:-"0.7.8~$profile"}
 dpkg --validate-version "$version"
 prebuilt_library=0
 [[ "$profile" != ubuntu26.04 ]] || prebuilt_library=1
@@ -53,6 +53,7 @@ mkdir -p "$source_tree/src/tools"
 tar -C "$repo/src/tools" --exclude=target --exclude=__pycache__ -cf - . | \
     tar -C "$source_tree/src/tools" -xf -
 cp "$repo/kernel/Makefile" "$repo/kernel/vfs_bridge.c" \
+    "$repo/kernel/scan_snapshot.c" "$repo/kernel/scan_snapshot.h" \
     "$repo/kernel/core_fingerprint.sh" \
     "$repo/kernel/freestanding.rs" "$repo/kernel/ntfs_parser.rs" \
     "$repo/kernel/writer.rs" "$source_tree/kernel/"
@@ -118,7 +119,7 @@ if (( prebuilt_library )); then
 fi
 
 package="$stage/package"
-module_source="$package/usr/src/slate-ntfs-0.7.7"
+module_source="$package/usr/src/slate-ntfs-0.7.8"
 mkdir -p "$package/DEBIAN" "$(dirname "$module_source")" \
     "$package/usr/bin" "$package/usr/sbin" \
     "$package/usr/lib/slate-ntfs" \
@@ -166,7 +167,7 @@ libdir=/usr/lib/$triplet
 includedir=/usr/include
 Name: ntfs_utils
 Description: Slate NTFS device and administration API
-Version: 0.7.7
+Version: 0.7.8
 Libs: -L\${libdir} -lntfs_utils
 Cflags: -I\${includedir}
 EOF

@@ -94,6 +94,7 @@ mod split_mft_checks {
 mod forced_offline_queue_tests {
     use super::super::super::{queue_scan_findings, read_spotfix_ticket, verify_spotfix_worklist, OnlineScanOptions};
     use super::*;
+    use crate::checker as mounted;
 
     struct Directory(std::path::PathBuf);
     impl Drop for Directory {
@@ -102,61 +103,165 @@ mod forced_offline_queue_tests {
         }
     }
 
-    #[test]
-    fn forced_queue_retains_all_defects_and_planner_blocker() {
+    fn queue_fixture() -> (Directory, std::path::PathBuf, Audit, BootSector) {
         let directory = Directory(std::env::temp_dir().join(format!(
-            "slate-forceoffline-{}-{}",
+            "slate-retained-queue-{}-{}",
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         )));
         std::fs::create_dir(&directory.0).unwrap();
-        let parent = File::open(&directory.0).unwrap();
         let queue = directory.0.join("scan.queue");
-        let mut audit = Audit::default();
-        audit.worklist = Some(scratch_file().unwrap());
-        audit.complete = true;
-        audit.directory_cycles_checked = true;
-        audit.finding("unsupported-layout", Some(25), "requires full offline repair");
-        audit.finding("security-invalid", Some(26), "invalid descriptor");
-        audit.finding("cross-linked-clusters", Some(27), "shared cluster");
+        let mut audit = Audit {
+            complete: true,
+            directory_cycles_checked: true,
+            worklist: Some(scratch_file().unwrap()),
+            ..Default::default()
+        };
+        audit.finding("ea-info-orphan", Some(24), "EA_INFORMATION has no EA stream");
         let boot = BootSector {
             bytes_per_sector: 512,
             sectors_per_cluster: 8,
             cluster_bytes: 4096,
-            total_sectors: 1024,
+            total_sectors: 16383,
             mft_lcn: 4,
             mft_mirror_lcn: 2,
             record_bytes: 1024,
             index_block_bytes: 4096,
             serial_number: 123,
         };
-        let mut status = OnlineRepairStatus {
-            unresolved_findings: audit.errors,
-            blocker: Some("unsupported-layout".into()),
-            ..Default::default()
-        };
-        // Default mode still requires a successful planner preflight.
-        queue_scan_findings(&queue, &parent, 42, boot, &mut audit, &mut status, OnlineScanOptions::default()).unwrap();
-        assert!(!queue.exists());
         queue_scan_findings(
             &queue,
-            &parent,
+            &File::open(&directory.0).unwrap(),
             42,
             boot,
             &mut audit,
-            &mut status,
-            OnlineScanOptions { force_offline_fix: true, ..Default::default() },
+            &mut OnlineRepairStatus::default(),
+            OnlineScanOptions::default(),
         )
         .unwrap();
-        assert!(status.queue_written);
-        assert_eq!(status.queued_findings, 3);
-        assert_eq!(status.unresolved_findings, 3);
-        assert_eq!(status.blocker.as_deref(), Some("unsupported-layout"));
+        (directory, queue, audit, boot)
+    }
+
+    #[test]
+    fn stable_queue_identity_accepts_renumbering_and_refuses_changed_geometry() {
+        let (_directory, queue, _audit, boot) = queue_fixture();
         let ticket = read_spotfix_ticket(&queue).unwrap();
-        assert_eq!((ticket.device, ticket.serial, ticket.sectors, ticket.errors), (42, 123, 1024, 3));
-        verify_spotfix_worklist(&queue, &mut audit, ticket).unwrap();
-        let bytes = std::fs::read(&queue).unwrap();
-        assert_eq!(
+        ticket.verify_volume(ticket.device + 1, boot).unwrap();
+        for changed in [
+            BootSector { serial_number: boot.serial_number + 1, ..boot },
+            BootSector { total_sectors: boot.total_sectors + 1, ..boot },
+            BootSector { mft_lcn: boot.mft_lcn + 1, ..boot },
+            BootSector { mft_mirror_lcn: boot.mft_mirror_lcn + 1, ..boot },
+            BootSector { record_bytes: boot.record_bytes * 2, ..boot },
+            BootSector { index_block_bytes: boot.index_block_bytes * 2, ..boot },
+        ] {
+            assert!(ticket.verify_volume(ticket.device, changed).is_err());
+        }
+        let mut legacy = ticket;
+        legacy.boot_identity = None;
+        legacy.verify_volume(ticket.device, boot).unwrap();
+        assert!(legacy.verify_volume(ticket.device + 1, boot).is_err());
+    }
+
+    #[test]
+    fn retained_queue_is_unaffected_by_input_edits_replacement_or_removal() {
+        let (_directory, path, mut audit, _boot) = queue_fixture();
+        let queue = mounted::SpotfixQueue::open(&path).unwrap();
+        std::fs::write(&path, b"overwritten after capture").unwrap();
+        assert!(read_spotfix_ticket(&path).is_err());
+        queue.verify(&mut audit).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+        assert!(read_spotfix_ticket(&path).is_err());
+        queue.verify(&mut audit).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        queue.verify(&mut audit).unwrap();
+    }
+
+    #[test]
+    fn queue_refuses_fifos_and_well_checksummed_malformed_commands() {
+        use std::os::unix::ffi::OsStrExt;
+        const ERROR_WORD: usize = 4;
+        const DIGEST_WORD: usize = 6;
+        const INVALID_SEVERITY: u8 = 2;
+        const INCORRECT_ERROR_COUNT: u64 = 2;
+        #[derive(Debug)]
+        enum Malformed {
+            EmptyName,
+            Severity,
+            Record,
+            Name,
+            ErrorCount,
+        }
+
+        let (directory, path, _audit, _boot) = queue_fixture();
+        let original = std::fs::read(&path).unwrap();
+        let body = mounted::SPOTFIX_V5_BYTES;
+        let checksum_at = body - mounted::SPOTFIX_WORD_BYTES;
+        let errors_at = mounted::SPOTFIX_MAGIC_V5.len() + ERROR_WORD * mounted::SPOTFIX_WORD_BYTES;
+        let digest_at = mounted::SPOTFIX_MAGIC_V5.len() + DIGEST_WORD * mounted::SPOTFIX_WORD_BYTES;
+        for edit in
+            [Malformed::EmptyName, Malformed::Severity, Malformed::Record, Malformed::Name, Malformed::ErrorCount]
+        {
+            let mut bytes = original.clone();
+            match edit {
+                Malformed::EmptyName => bytes[body] = 0,
+                Malformed::Severity => bytes[body + 1] = INVALID_SEVERITY,
+                Malformed::Record => bytes
+                    [body + mounted::WORKLIST_RECORD_OFFSET..body + mounted::WORKLIST_HEADER_BYTES]
+                    .copy_from_slice(&(u64::MAX - 1).to_le_bytes()),
+                Malformed::Name => bytes[body + mounted::WORKLIST_HEADER_BYTES] = b'\n',
+                Malformed::ErrorCount => bytes[errors_at..errors_at + mounted::SPOTFIX_WORD_BYTES]
+                    .copy_from_slice(&INCORRECT_ERROR_COUNT.to_le_bytes()),
+            }
+            let digest = mounted::fnv1a64_update(mounted::FNV1A64_OFFSET_BASIS, &bytes[body..]);
+            bytes[digest_at..digest_at + mounted::SPOTFIX_WORD_BYTES].copy_from_slice(&digest.to_le_bytes());
+            let checksum = mounted::fnv1a64_update(mounted::FNV1A64_OFFSET_BASIS, &bytes[..checksum_at]);
+            bytes[checksum_at..body].copy_from_slice(&checksum.to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            assert!(read_spotfix_ticket(&path).is_err(), "malformed command {edit:?}");
+        }
+        let fifo = directory.0.join("queue.fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a terminated path and mkfifo creates no open handle.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), crate::linux::PRIVATE_FILE_MODE) }, 0);
+        assert!(read_spotfix_ticket(&fifo).is_err());
+    }
+
+    #[test]
+    fn default_and_forced_queues_retain_all_defects_and_planner_blocker() {
+        for force_offline_fix in [false, true] {
+            let directory = Directory(std::env::temp_dir().join(format!(
+                "slate-forceoffline-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            )));
+            std::fs::create_dir(&directory.0).unwrap();
+            let parent = File::open(&directory.0).unwrap();
+            let queue = directory.0.join("scan.queue");
+            let mut audit = Audit::default();
+            audit.worklist = Some(scratch_file().unwrap());
+            audit.complete = true;
+            audit.directory_cycles_checked = true;
+            audit.finding("unsupported-layout", Some(25), "requires full offline repair");
+            audit.finding("security-invalid", Some(26), "invalid descriptor");
+            audit.finding("cross-linked-clusters", Some(27), "shared cluster");
+            let boot = BootSector {
+                bytes_per_sector: 512,
+                sectors_per_cluster: 8,
+                cluster_bytes: 4096,
+                total_sectors: 1024,
+                mft_lcn: 4,
+                mft_mirror_lcn: 2,
+                record_bytes: 1024,
+                index_block_bytes: 4096,
+                serial_number: 123,
+            };
+            let mut status = OnlineRepairStatus {
+                unresolved_findings: audit.errors,
+                blocker: Some("unsupported-layout".into()),
+                ..Default::default()
+            };
             queue_scan_findings(
                 &queue,
                 &parent,
@@ -164,20 +269,44 @@ mod forced_offline_queue_tests {
                 boot,
                 &mut audit,
                 &mut status,
-                OnlineScanOptions { force_offline_fix: true, ..Default::default() }
+                OnlineScanOptions { force_offline_fix, ..Default::default() },
             )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        assert_eq!(std::fs::read(&queue).unwrap(), bytes);
-        // A different post-scan defect must not be accepted by spotfix.
-        audit.finding("new-defect", Some(28), "volume changed");
-        assert!(verify_spotfix_worklist(&queue, &mut audit, ticket).is_err());
+            .unwrap();
+            assert!(status.queue_written);
+            assert_eq!(status.queued_findings, 3);
+            assert_eq!(status.unresolved_findings, 3);
+            assert_eq!(status.blocker.as_deref(), Some("unsupported-layout"));
+            let ticket = read_spotfix_ticket(&queue).unwrap();
+            assert_eq!((ticket.device, ticket.serial, ticket.sectors, ticket.errors), (42, 123, 1024, 3));
+            verify_spotfix_worklist(&queue, &mut audit, ticket).unwrap();
+            let bytes = std::fs::read(&queue).unwrap();
+            assert_eq!(
+                queue_scan_findings(
+                    &queue,
+                    &parent,
+                    42,
+                    boot,
+                    &mut audit,
+                    &mut status,
+                    OnlineScanOptions { force_offline_fix, ..Default::default() }
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(std::fs::read(&queue).unwrap(), bytes);
+            // A different post-scan defect must not be accepted by spotfix.
+            audit.finding("new-defect", Some(28), "volume changed");
+            assert!(verify_spotfix_worklist(&queue, &mut audit, ticket).is_err());
+        }
     }
 
     #[test]
     fn queued_index_policy_preserves_legacy_offsets_and_rejects_changes() {
+        const MAGIC_BYTES: usize = 8;
+        const POLICY_OFFSET: usize = 64;
+        const V4_CHECKSUM_OFFSET: usize = 72;
+        const V5_CHECKSUM_OFFSET: usize = 80;
         let directory = Directory(std::env::temp_dir().join(format!(
             "slate-index-queue-{}-{}",
             std::process::id(),
@@ -245,10 +374,10 @@ mod forced_offline_queue_tests {
             audit.index_check = policy.index_check;
 
             let original = std::fs::read(&queue).unwrap();
-            assert_eq!(&original[..8], b"SLTSPT04");
+            assert_eq!(&original[..MAGIC_BYTES], b"SLTSPT05");
             let mut invalid = original.clone();
-            invalid[71] |= 0x80;
-            checksum(&mut invalid, 72);
+            invalid[V4_CHECKSUM_OFFSET - 1] |= 0x80;
+            checksum(&mut invalid, V5_CHECKSUM_OFFSET);
             std::fs::write(&queue, &invalid).unwrap();
             assert!(read_spotfix_ticket(&queue).unwrap_err().to_string().contains("invalid spotfix index policy"));
             let mut corrupt = original.clone();
@@ -256,11 +385,20 @@ mod forced_offline_queue_tests {
             std::fs::write(&queue, corrupt).unwrap();
             assert!(read_spotfix_ticket(&queue).is_err());
 
+            let mut version4 = original.clone();
+            version4[..MAGIC_BYTES].copy_from_slice(b"SLTSPT04");
+            version4.drain(V4_CHECKSUM_OFFSET..V5_CHECKSUM_OFFSET);
+            checksum(&mut version4, V4_CHECKSUM_OFFSET);
+            std::fs::write(&queue, &version4).unwrap();
+            let ticket4 = read_spotfix_ticket(&queue).unwrap();
+            assert_eq!(ticket4.index_audit, policy);
+            verify_spotfix_worklist(&queue, &mut audit, ticket4).unwrap();
+
             if policy == AuditOptions::default() {
-                let mut legacy = original.clone();
-                legacy[..8].copy_from_slice(b"SLTSPT03");
-                legacy.drain(64..72);
-                checksum(&mut legacy, 64);
+                let mut legacy = version4;
+                legacy[..MAGIC_BYTES].copy_from_slice(b"SLTSPT03");
+                legacy.drain(POLICY_OFFSET..V4_CHECKSUM_OFFSET);
+                checksum(&mut legacy, POLICY_OFFSET);
                 std::fs::write(&queue, legacy).unwrap();
                 let ticket = read_spotfix_ticket(&queue).unwrap();
                 assert_eq!(ticket.index_audit, AuditOptions::default());
@@ -341,5 +479,32 @@ mod directory_cycle_tests {
         let mut edges = vec![(5, 5), (5, 24), (5, 24), (24, 5000), (25, 5000)];
         edges.extend((24..4095).map(|n| (n, n + 1)));
         assert_eq!(check(&directories, &[5000], &edges).errors, 0);
+    }
+
+    #[test]
+    fn skipping_disconnected_self_and_deep_cycles_always_marks_reduced_coverage() {
+        let directories: Vec<_> = std::iter::once(5).chain(24..4096).collect();
+        let mut edges = vec![(5, 5), (5, 24), (24, 5000), (25, 5000)];
+        edges.extend((24..4095).map(|n| (n, n + 1)));
+        for extra in [vec![], vec![(4095, 24)], vec![(4095, 4095)], vec![(5, 5)]] {
+            let mut graph = edges.clone();
+            graph.extend(extra);
+            let audit = check_with_options(
+                &directories,
+                &[5000],
+                &graph,
+                AuditOptions { skip_directory_cycles: true, ..Default::default() },
+            );
+            assert_eq!(audit.errors, 0);
+            assert!(!audit.directory_cycles_checked);
+        }
+        let audit = check_with_options(
+            &[5, 24, 25],
+            &[],
+            &[(24, 25), (25, 24)],
+            AuditOptions { skip_directory_cycles: true, ..Default::default() },
+        );
+        assert_eq!(audit.errors, 0);
+        assert!(!audit.directory_cycles_checked);
     }
 }

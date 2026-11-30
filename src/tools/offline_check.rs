@@ -6,17 +6,13 @@
 //! check. ntfs-chkdsk --repair and fsck.ntfsrs share this sequence.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::recovery_journal::{self, JournalKind};
 use crate::{checker, progress_display, recovery_io};
 
-/// Journal sizes Windows' checker leaves alone when a resize is requested.
-const SUPPORTED_LOG_BYTES: std::ops::Range<u64> = 2 * 1024 * 1024..4 * 1024 * 1024 * 1024;
-/// First bytes of the external journal ntfs-chkdsk writes for a journal resize.
-const LOG_RESIZE_MAGIC: &[u8; 8] = b"SLTLRS01";
 /// Shared with the mount helper (mount.ntfs), which refuses while it is held.
 const LOCK_DIRECTORY: &str = "/run/slate-ntfs";
 
@@ -41,12 +37,12 @@ pub struct Request {
 fn check(request: &Request) -> io::Result<i32> {
     let Request { checker, device, program, .. } = request;
     let mut command = Command::new(checker);
-    crate::boot_repair::index_arguments(&mut command, request.audit);
+    let operation = crate::boot_repair::index_arguments(&mut command, request.audit, "--check");
     if let Some(log) = &request.log {
         command.arg("--log").arg(log);
     }
     println!("{program}: checking {}", device.display());
-    let result = progress_display::run(command.arg("--progress").arg("--check").arg(device))?.code().unwrap_or(8);
+    let result = progress_display::run(command.arg("--progress").arg(operation).arg(device))?.code().unwrap_or(8);
     if result != 0 {
         return Ok(result);
     }
@@ -98,12 +94,6 @@ fn replay_pending(device: &Path) -> io::Result<bool> {
     let recovery = checker::inspect_recovery(checker::Image::open(device)?, probe.boot)?;
     Ok(recovery.log == ntfs_rs::logfile::LogState::ReplayRequired
         && !recovery_io::replay_is_empty(device).unwrap_or(false))
-}
-
-/// A pending external journal that belongs to a journal resize, not a repair.
-fn is_log_resize_journal(journal: &Path) -> bool {
-    let mut magic = [0; 8];
-    fs::File::open(journal).and_then(|mut file| file.read_exact(&mut magic)).is_ok() && &magic == LOG_RESIZE_MAGIC
 }
 
 fn new_journal(options: &Request) -> io::Result<PathBuf> {
@@ -224,7 +214,8 @@ pub fn run_with_unmount(
         return check(&options);
     };
     // An interrupted journal resize resumes on its own path below.
-    let resize_pending = pending.as_deref().is_some_and(is_log_resize_journal);
+    let pending_resize = pending.as_deref().map(recovery_io::retained_log_resize_request).transpose()?.flatten();
+    let resize_pending = pending_resize.is_some();
     if pending.is_none() {
         let result = check(&options)?;
         if (result == 0 && !options.cleanup_security) || result == 16 || result >= 128 {
@@ -273,7 +264,7 @@ pub fn run_with_unmount(
         if options.cleanup_security {
             command.arg("--security-cleanup");
         }
-        crate::boot_repair::index_arguments(&mut command, options.audit);
+        let operation = crate::boot_repair::index_arguments(&mut command, options.audit, operation);
         let result =
             progress_display::run(command.arg("--progress").arg(operation).arg(&options.device).arg(&journal))?
                 .code()
@@ -282,25 +273,18 @@ pub fn run_with_unmount(
             return Ok(result);
         }
     }
-    // Windows asked for a journal resize (volume flag 0x0002). Its checker
-    // resizes only a journal outside the supported range, to the default
-    // size, and otherwise just clears the request; do the same. A journal
-    // stored in several pieces is also rebuilt: our driver writes only to a
-    // contiguous one.
+    // Preserve an interrupted request exactly. A new maintenance request only
+    // changes sizes outside the supported range; fragmentation is not a defect.
     let probe = checker::probe(&options.device)?;
     if resize_pending || probe.info.flags & ntfs_rs::volume_info::VOLUME_RESIZE_LOG_FILE != 0 {
-        let current = checker::inspect_logfile_size(checker::Image::open(&options.device)?, probe.boot)?;
-        let bytes = if SUPPORTED_LOG_BYTES.contains(&current.data_bytes) && current.fragments == 1 && !resize_pending {
-            current.data_bytes
-        } else {
-            checker::default_logfile_size(probe.boot)
-        };
+        let bytes = pending_resize.unwrap_or(recovery_io::LogResizeRequest::Automatic.word());
+        let request = recovery_io::LogResizeRequest::from_word(bytes).map_err(io::Error::other)?;
         let (operation, journal) = match pending.filter(|_| resize_pending) {
             Some(journal) => ("--resume-log-resize", journal),
             None => ("--resize-log-in-place", new_journal(&options)?),
         };
         println!(
-            "{program}: answering the journal resize request on {} with {bytes} bytes; journal={}",
+            "{program}: answering the journal resize request on {} with size policy {request}; journal={}",
             options.device.display(),
             journal.display()
         );
@@ -308,7 +292,7 @@ pub fn run_with_unmount(
             Command::new(&checker)
                 .arg("--progress")
                 .arg(operation)
-                .arg(bytes.to_string())
+                .arg(request.to_string())
                 .arg(&options.device)
                 .arg(&journal),
         )?

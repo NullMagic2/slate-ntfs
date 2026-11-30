@@ -110,7 +110,7 @@ def check_case(base, output, case, quick):
     finally:
         image.file.close()
     original = digest(source)
-    options = ['--index-check=quick'] if quick else []
+    options = ['--quick'] if quick else []
     assessment = subprocess.run(
         [str(CHECKER), '--json', '--check', str(source)], capture_output=True, text=True,
     )

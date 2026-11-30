@@ -155,7 +155,7 @@ def check_case(base, output, case, quick):
     mutate(source, case)
     original = digest(source)
     before = fingerprints(source)
-    options = ['--index-check=quick'] if quick else []
+    options = ['--quick'] if quick else []
     assessment = subprocess.run([str(CHECKER), '--json', '--check', str(source)], capture_output=True, text=True)
     assert assessment.returncode == 4, (label, assessment.stdout, assessment.stderr)
     repair = subprocess.run(

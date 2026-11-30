@@ -61,6 +61,8 @@
 #include <linux/fsnotify.h>
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
+#include <linux/sched/mm.h>
+#include "scan_snapshot.h"
 #ifdef NTFS_RS_FILELOCK_H
 #include <linux/filelock.h>
 #endif
@@ -116,6 +118,8 @@
 #define NTFS_RS_IOC_REPAIR_DATA _IO('N', 0xe1)
 #define NTFS_RS_IOC_REPAIR_EA_NUMBER _IOW('N', 0xe2, __u64)
 #define NTFS_RS_IOC_REPAIR_ALLOCATION_SECTOR _IOW('N', 0xe3, __u64)
+#define NTFS_RS_IOC_REQUIRE_CHECK _IOW('N', 0xe6, __u64)
+#define NTFS_RS_BOOT_SERIAL_OFFSET 72U
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0)
 static DECLARE_RWSEM(ntfs_rs_invalidate_rwsem);
 #define filemap_invalidate_lock(mapping) down_write(&ntfs_rs_invalidate_rwsem)
@@ -513,6 +517,7 @@ struct ntfs_rs_super {
 	u64 idle_activity;
 	atomic_t write_opens;
 	struct rw_semaphore io_lock;
+	struct ntfs_rs_scan_snapshot *scan_snapshot; /* Protected by io_lock. */
 	bool write_failed;
 	bool writer_ready;
 	/* The first device mount's view (1 Linux, 2 NTFS), and whether the volume
@@ -1316,6 +1321,7 @@ static int ntfs_rs_plain_write(void *context, u64 offset, const unsigned char *i
 #endif
 	if (offset > bytes || length > bytes - offset)
 		return -EIO;
+	ntfs_rs_scan_preserve(((struct ntfs_rs_super *)sb->s_fs_info)->scan_snapshot, offset, length);
 	while (length) {
 		size_t within = offset_in_page(offset);
 		size_t amount = min(length, (size_t)PAGE_SIZE - within);
@@ -1425,6 +1431,7 @@ static int ntfs_rs_plain_direct_write(void *context, u64 offset, const unsigned 
     device_bytes = i_size_read(sb->s_bdev->bd_inode);
 #endif
     if (offset > device_bytes || length > device_bytes - offset) return -EINVAL;
+    ntfs_rs_scan_preserve(((struct ntfs_rs_super *)sb->s_fs_info)->scan_snapshot, offset, length);
     mapping = NTFS_RS_BLOCK_CACHE(sb);
     error = filemap_write_and_wait_range(mapping, offset & PAGE_MASK, (offset + length - 1) | (PAGE_SIZE - 1));
     if (error) return error;
@@ -1528,10 +1535,9 @@ static int ntfs_rs_settle_device(struct super_block *sb)
     return ntfs_rs_record_io_error(sb, __func__, error);
 }
 
-/* Caller holds io_lock exclusively. Once a healthy session has seen no change
- * for a full drain interval and no file is open for writing, publish the clean
- * volume state, so unplugging an idle volume needs no recovery. The writer
- * resumes, marking the volume dirty again, before its next change. */
+/* Caller holds io_lock exclusively. With no changes or writable files, publish
+ * the idle checkpoint. Confirmed offline-check requests retain the dirty flag;
+ * otherwise an idle volume is clean. Resume precedes the next change. */
 static void ntfs_rs_park_if_idle(struct ntfs_rs_super *state)
 {
     int parked = 0;
@@ -5308,6 +5314,9 @@ extern int ntfs_rs_trim_free(const unsigned char *, void *, ntfs_rs_read_t,
 static int ntfs_rs_discard(void *context, u64 offset, u64 length)
 {
     struct super_block *sb = context;
+    struct ntfs_rs_super *state = sb->s_fs_info;
+
+    ntfs_rs_scan_preserve(state->scan_snapshot, offset, length);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
     return blkdev_issue_discard(sb->s_bdev, offset >> 9, length >> 9, GFP_NOFS);
 #else
@@ -5360,6 +5369,34 @@ extern int ntfs_rs_writer_repair_allocation_sector(void *, void *, ntfs_rs_read_
     ntfs_rs_write_t, ntfs_rs_flush_t, unsigned char *, u64);
 extern int ntfs_rs_writer_repair_data(void *, void *, ntfs_rs_read_t,
     ntfs_rs_write_t, ntfs_rs_flush_t, unsigned char *, u64);
+extern int ntfs_rs_writer_require_check(void *, void *, ntfs_rs_read_t,
+    ntfs_rs_write_t, ntfs_rs_flush_t, unsigned char *, u64);
+
+/* A scan can confirm damage without repairing it. Retain that request through
+ * idle parking and unmount, using the writer's protected volume-flag update. */
+static long ntfs_rs_require_check(struct file *file, unsigned long arg)
+{
+    struct inode *view = file_inode(file), *inode = ntfs_rs_canonical(view);
+    struct super_block *sb = inode->i_sb;
+    struct ntfs_rs_super *state = sb->s_fs_info;
+    __u64 expected_serial;
+    int error;
+    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
+    if (copy_from_user(&expected_serial, (void __user *)arg, sizeof(expected_serial))) return -EFAULT;
+    if (ntfs_rs_limits(view) || !S_ISDIR(inode->i_mode)) return -EOPNOTSUPP;
+    if (ntfs_rs_readonly(view) || (file->f_path.mnt->mnt_flags & MNT_READONLY)) return -EROFS;
+    error = mnt_want_write_file(file);
+    if (error) return error;
+    down_write(&state->io_lock);
+    ntfs_rs_make_room(state);
+    state->flushes = 0;
+    error = !state->writer_ready || !state->writer || state->write_failed ? -EIO :
+        ntfs_rs_writer_require_check(state->writer, NTFS_RS_IO(sb), state->op_scratch, expected_serial);
+    if (error == -EIO) ntfs_rs_poison(state, __func__);
+    up_write(&state->io_lock);
+    mnt_drop_write_file(file);
+    return error;
+}
 
 static long ntfs_rs_repair_data(struct file *file, unsigned long arg)
 {
@@ -5369,8 +5406,10 @@ static long ntfs_rs_repair_data(struct file *file, unsigned long arg)
     int error, thaw_error;
     if (!capable(CAP_SYS_ADMIN)) return -EPERM;
     if (arg) return -EINVAL;
-    if (ntfs_rs_readonly(view)) return -EROFS;
-    if (view != inode || !S_ISREG(inode->i_mode)) return -EOPNOTSUPP;
+    if (ntfs_rs_readonly(view) || (file->f_path.mnt->mnt_flags & MNT_READONLY)) return -EROFS;
+    /* The host NTFS presentation shares canonical locks and page mappings.
+     * Delegated views retain nonzero limits and cannot submit repairs. */
+    if (ntfs_rs_limits(view) || !S_ISREG(inode->i_mode)) return -EOPNOTSUPP;
     error = ntfs_rs_break_leases(inode, O_WRONLY);
     if (error) return error;
     /* Freeze before taking inode/io locks: freeze flushes through both.
@@ -5390,7 +5429,8 @@ static long ntfs_rs_repair_data(struct file *file, unsigned long arg)
         ntfs_rs_make_room(state);
         state->flushes = 0;
         error = !state->writer_ready || !state->writer || state->write_failed ? -EIO :
-            sb_rdonly(sb) ? -EROFS : ntfs_rs_writer_repair_data(state->writer,
+            ntfs_rs_readonly(view) || (file->f_path.mnt->mnt_flags & MNT_READONLY) ? -EROFS :
+            ntfs_rs_writer_repair_data(state->writer,
                 NTFS_RS_IO(sb), state->op_scratch, NTFS_RS_REF(inode));
         if (error == -EIO) { ntfs_rs_poison(state, __func__); mapping_set_error(inode->i_mapping, error); }
         up_write(&state->io_lock);
@@ -5412,7 +5452,8 @@ static long ntfs_rs_repair_ea(struct file *file, unsigned long arg)
      * power through a user-namespace CAP_SYS_ADMIN or a writable fd. */
     if (!capable(CAP_SYS_ADMIN)) return -EPERM;
     if (arg) return -EINVAL;
-    if (view != inode || (ntfs_rs_limits(view) & NTFS_RS_VIEW_RO)) return -EOPNOTSUPP;
+    if (ntfs_rs_readonly(view) || (file->f_path.mnt->mnt_flags & MNT_READONLY)) return -EROFS;
+    if (ntfs_rs_limits(view)) return -EOPNOTSUPP;
     if (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode)) return -EOPNOTSUPP;
     error = mnt_want_write_file(file);
     if (error) return error;
@@ -5442,15 +5483,15 @@ static long ntfs_rs_repair_number(struct file *file, unsigned long arg, bool all
     if (!capable(CAP_SYS_ADMIN)) return -EPERM;
     if (copy_from_user(&number, (void __user *)arg, sizeof(number))) return -EFAULT;
     if (allocation ? number % 512 != 0 : number >= (1ULL << 48)) return -EINVAL;
-    if (view != inode || !S_ISDIR(inode->i_mode) ||
-        (ntfs_rs_limits(view) & NTFS_RS_VIEW_RO)) return -EOPNOTSUPP;
-    if (ntfs_rs_readonly(view) || sb_rdonly(sb)) return -EROFS;
+    if (ntfs_rs_limits(view) || !S_ISDIR(inode->i_mode)) return -EOPNOTSUPP;
+    if (ntfs_rs_readonly(view) || (file->f_path.mnt->mnt_flags & MNT_READONLY)) return -EROFS;
     error = bdev_freeze(sb->s_bdev);
     if (error) return error;
     down_write(&state->io_lock);
     ntfs_rs_make_room(state);
     state->flushes = 0;
     error = !state->writer_ready || !state->writer || state->write_failed ? -EIO :
+        ntfs_rs_readonly(view) || (file->f_path.mnt->mnt_flags & MNT_READONLY) ? -EROFS :
         allocation ? ntfs_rs_writer_repair_allocation_sector(state->writer,
             NTFS_RS_IO(sb), state->op_scratch, number) :
         ntfs_rs_writer_repair_ea_number(state->writer, NTFS_RS_IO(sb), state->op_scratch, number);
@@ -5459,6 +5500,47 @@ static long ntfs_rs_repair_number(struct file *file, unsigned long arg, bool all
     thaw_error = bdev_thaw(sb->s_bdev);
     if (thaw_error) return thaw_error;
     return error;
+}
+
+/* The freeze helper establishes the checkpoint. Holding this descriptor pins
+ * the mount; all later device mutations preserve its original page bytes. */
+static long ntfs_rs_open_scan(struct file *file, unsigned long arg)
+{
+    struct inode *view = file_inode(file), *inode = ntfs_rs_canonical(view);
+    struct super_block *sb = inode->i_sb;
+    struct ntfs_rs_super *state = sb->s_fs_info;
+    struct ntfs_rs_scan_request request;
+    __le64 serial;
+    u64 length;
+    int result;
+
+    if (!capable(CAP_SYS_ADMIN))
+        return -EPERM;
+    if (ntfs_rs_limits(view) || !S_ISDIR(inode->i_mode))
+        return -EOPNOTSUPP;
+    if (copy_from_user(&request, (void __user *)arg, sizeof(request)))
+        return -EFAULT;
+    memcpy(&serial, state->boot + NTFS_RS_BOOT_SERIAL_OFFSET, sizeof(serial));
+    if (request.serial != le64_to_cpu(serial))
+        return -ESTALE;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+    length = bdev_nr_bytes(sb->s_bdev);
+#else
+    length = i_size_read(sb->s_bdev->bd_inode);
+#endif
+    down_write(&state->io_lock);
+    if (sb->s_writers.frozen != SB_FREEZE_COMPLETE || state->held_count || state->write_failed)
+        result = -EBUSY;
+    else {
+        /* File allocation must not reclaim through this frozen volume. */
+        unsigned int nofs = memalloc_nofs_save();
+
+        result = ntfs_rs_scan_begin(file, &state->io_lock, &state->scan_snapshot,
+            ntfs_rs_plain_read, length, request.limit_bytes);
+        memalloc_nofs_restore(nofs);
+    }
+    up_write(&state->io_lock);
+    return result;
 }
 
 static long ntfs_rs_ioctl(struct file *file, unsigned int command, unsigned long arg)
@@ -5497,6 +5579,8 @@ static long ntfs_rs_ioctl(struct file *file, unsigned int command, unsigned long
     if (command == NTFS_RS_IOC_REPAIR_DATA) return ntfs_rs_repair_data(file, arg);
     if (command == NTFS_RS_IOC_REPAIR_EA_NUMBER) return ntfs_rs_repair_number(file, arg, false);
     if (command == NTFS_RS_IOC_REPAIR_ALLOCATION_SECTOR) return ntfs_rs_repair_number(file, arg, true);
+    if (command == NTFS_RS_IOC_REQUIRE_CHECK) return ntfs_rs_require_check(file, arg);
+    if (command == NTFS_RS_IOC_SCAN_SNAPSHOT) return ntfs_rs_open_scan(file, arg);
     if (command == FITRIM) return ntfs_rs_fitrim(file, arg);
     if (command == FS_IOC_GETFSLABEL) {
         unsigned char label[FSLABEL_MAX], uuid[8];
@@ -6832,6 +6916,6 @@ static const struct kernel_param_ops ntfs_rs_core_hash_ops = {
 module_param_cb(core_hash, &ntfs_rs_core_hash_ops, &ntfs_rs_core_hash, 0444);
 MODULE_PARM_DESC(core_hash, "Read-only fingerprint of the compiled Rust NTFS core");
 MODULE_LICENSE("Dual MIT/GPL");
-MODULE_VERSION("0.7.7");
+MODULE_VERSION("0.7.8");
 MODULE_ALIAS_FS("ntfsrs");
 MODULE_DESCRIPTION("slate-ntfs Rust filesystem with experimental journaled writes, B-tree renames and native ACL updates");

@@ -5,6 +5,7 @@
 //!     repair planning and durable disk writes.
 
 use slate_ntfs_tools::checker::consistency::{self, Audit, AuditOptions, IndexCachePasses, IndexCheck};
+use slate_ntfs_tools::checker::KIB;
 use slate_ntfs_tools::recovery_io::CompletionMode;
 use slate_ntfs_tools::{boot_repair, cancellation, checker, offline_check, recovery_io, recovery_journal};
 
@@ -19,10 +20,6 @@ use std::path::{Path, PathBuf};
 const EXIT_FINDINGS: i32 = 4;
 const EXIT_FAILURE: i32 = 8;
 const EXIT_USAGE: i32 = 16;
-const KIB: u64 = 1024;
-const MIB: u64 = KIB * KIB;
-const GIB: u64 = MIB * KIB;
-const MIN_LOG_BYTES: u64 = 2 * MIB;
 const MAX_PERCENT: u8 = 100;
 const SHA256_BYTES: usize = 32;
 const HEX_DIGITS_PER_BYTE: usize = 2;
@@ -31,9 +28,10 @@ const HIBERNATION_SAMPLE_BYTES: usize = 4096;
 const USAGE: &str = "\
 usage: ntfs-chkdsk [--check|--audit|--status|--recovery-status|--log-inventory|--replay-plan|--validate-replay|--hibernation-page|--plan-hibernation-discard] <NTFS image or device>
        ntfs-chkdsk [--force] [--log PATH] --repair UNMOUNTED_DEVICE (complete check and repair; exit 0 clean, 1 repaired, 4 unresolved)
+       ntfs-chkdsk [--force] --quick-repair UNMOUNTED_DEVICE (repair with reduced index checking)
        ntfs-chkdsk [--repair-storage DIRECTORY] --schedule-repair DEVICE (repair before its next boot-time mount)
        ntfs-chkdsk [--recover-data|--rescan-bad] [--security-cleanup] --schedule-repair DEVICE
-       --index-check=full|quick, --index-cache-passes=auto|0|N and --repair-log-size=SIZE also apply.
+       --quick, --skip-cycles, --index-cache-passes=auto|0|N and --repair-log-size=SIZE also apply.
        ntfs-chkdsk --schedule-status|--cancel-scheduled-repair DEVICE_OR_UUID
        ntfs-chkdsk [--unmount] [--schedule-if-busy] [--repair-storage DIRECTORY] --repair DEVICE
        ntfs-chkdsk --replay-to SOURCE_IMAGE NEW_IMAGE
@@ -42,9 +40,10 @@ usage: ntfs-chkdsk [--check|--audit|--status|--recovery-status|--log-inventory|-
        --discard-crosslinked-data also applies to --repair-to, --repair-in-place and --resume-repair.
        It discards the entire conflicting ordinary data stream, even for partial overlaps. Default repairs clone data.
        ntfs-chkdsk --log-size SOURCE_IMAGE
-       ntfs-chkdsk [--progress] --resize-log SIZE SOURCE_IMAGE NEW_IMAGE (SIZE in bytes, K, M, or G)
+       ntfs-chkdsk [--progress] --resize-log SIZE SOURCE_IMAGE NEW_IMAGE (SIZE: auto, default, bytes, K, M, or G)
        ntfs-chkdsk [--progress] --resize-log-in-place|--resume-log-resize SIZE UNMOUNTED_DEVICE EXTERNAL_JOURNAL
-       ntfs-chkdsk [--json] [--skip-cycles] [--index-check=full|quick] [--index-cache-passes=auto|0|N] --check SOURCE_IMAGE
+       auto keeps an in-range log; default selects the volume-based size. Resume with the original SIZE or policy.
+       ntfs-chkdsk [--json] [--skip-cycles] [--index-cache-passes=auto|0|N] --check|--quick-check SOURCE_IMAGE
        ntfs-chkdsk [--progress] --surface-check SOURCE (allocated and free sectors)
        ntfs-chkdsk [--progress] --recover-for-mount UNMOUNTED_DEVICE (supported journal recovery only)
        ntfs-chkdsk [--progress] --replay-in-place|--resume-replay UNMOUNTED_DEVICE EXTERNAL_JOURNAL
@@ -65,12 +64,19 @@ usage: ntfs-chkdsk [--check|--audit|--status|--recovery-status|--log-inventory|-
        ntfs-chkdsk --online-check MOUNTPOINT DEVICE (pauses writes during audit)
        ntfs-chkdsk [--defer-repairs] [--scan-resources=balanced|high] [--scan-memory-percent=1..100] [--scan-io-priority=low|normal|high] [--scan-write-cache-size=SIZE] --online-scan MOUNTPOINT DEVICE EXTERNAL_QUEUE
        ntfs-chkdsk --spotfix UNMOUNTED_DEVICE EXTERNAL_QUEUE EXTERNAL_JOURNAL
+       ntfs-chkdsk --spotfix UNMOUNTED_DEVICE EXTERNAL_JOURNAL (native on-volume queue)
+       ntfs-chkdsk --inspect-spotfix-commands EXPORTED_RECORDS (read-only)
+       ntfs-chkdsk --spotfix-status SOURCE (read-only native corruption log)
+       ntfs-chkdsk --spotfix-commands UNMOUNTED_DEVICE EXPORTED_RECORDS EXTERNAL_JOURNAL --volume-serial HEX
+       Exported commands retain the input. Native surface requests recheck queued ranges;
+       persistent damage requires recovery.
        ntfs-chkdsk --online-repair-ea MOUNTED_PATH (Slate EA summary only)
        ntfs-chkdsk --online-repair-data MOUNTED_PATH (pauses writes; one DATA interval)
        ntfs-chkdsk --online-repair-allocation MOUNTPOINT BITMAP_BYTE_OFFSET (aligned to 512)
        ntfs-chkdsk --capabilities (JSON coverage and validation limits)
 Scheduled repair: --recover-data scans the full surface and may report file loss; --rescan-bad also reassesses old bad clusters.
-       Surface recovery requires full default index checking; cycle skipping remains read-only.
+       Surface recovery requires full index checking; --skip-cycles may omit the directory-cycle walk.
+       --skip-cycles applies to checks, repairs and scans; success covers only the selected checks.
 Recovery: --rescan-bad reassesses recorded bad clusters after a full surface read; retain archive, loss map and journal to resume.
 Prefixes: --json for a read-only full check; --progress for check and offline repair phase/sector progress;
        --log PATH before --check, --audit, --online-check, or --online-scan saves all findings.
@@ -78,7 +84,7 @@ Prefixes: --json for a read-only full check; --progress for check and offline re
 
 const CAPABILITIES: &str = concat!(
     "{",
-    "\"version\":\"0.7.7\"",
+    "\"version\":\"0.7.8\"",
     ",\"check_json\":true",
     ",\"full_finding_report\":true",
     ",\"full_api_findings\":true",
@@ -90,6 +96,7 @@ const CAPABILITIES: &str = concat!(
     ",\"disk_backed_audit\":true",
     ",\"index_check_modes\":[\"full\",\"quick\"]",
     ",\"index_cache_passes\":true",
+    ",\"skip_directory_cycles\":\"check-repair-surface-online-scheduled-and-resume\"",
     ",\"disk_backed_structural_plan\":true",
     ",\"unrecoverable_evidence_export\":true",
     ",\"sector_rescue_archive\":true",
@@ -110,6 +117,19 @@ const CAPABILITIES: &str = concat!(
     ",\"scan_io_priority\":[\"low\",\"normal\",\"high\"]",
     ",\"force_offline_fix\":true",
     ",\"queued_spotfix\":true",
+    ",\"spotfix_queue_versions\":[3,4,5]",
+    ",\"spotfix_stable_volume_identity\":true",
+    ",\"spotfix_targeted_classes\":[\"ea-summary\",\"allocation-bitmap\",\"hardlink-count\",\"reparse-flag\"]",
+    ",\"spotfix_full_audit_required\":true",
+    ",\"spotfix_exported_command_version\":1",
+    ",\"spotfix_native_log_acknowledgement\":true",
+    ",\"spotfix_native_log_scope\":\"checksummed-unambiguous-full-audit\"",
+    ",\"spotfix_native_targeted_commands\":[",
+    "\"file-record\",\"invalid-security-id\",\"index-order-leaves\",\"mixed-metadata\",",
+    "\"directory-index\",\"security-store\",\"mapped-allocation\",\"directory-connect\",",
+    "\"anchored-directory-cycle\",\"empty-orphan-extension\",\"mapped-data-crosslink\",\"prior-parent-connect\"]",
+    ",\"spotfix_native_surface_recheck\":true",
+    ",\"spotfix_native_surface_recovery\":\"archive-and-loss-map\"",
     ",\"boot_repair_scheduling\":true",
     ",\"boot_repair_intents\":[\"structural\",\"surface\",\"bad-cluster-reassessment\",\"index-policy\",\"log-size\"]",
     ",\"spotfix_preflight\":true",
@@ -240,13 +260,6 @@ fn main() {
         let value = value.as_str();
         if let Some(bytes) = parse_option(value, "--repair-log-size=", |text| parse_log_size(text).ok()) {
             repair_log_bytes = Some(bytes);
-        } else if let Some(mode) = parse_option(value, "--index-check=", |mode| match mode {
-            "full" => Some(IndexCheck::Full),
-            "quick" => Some(IndexCheck::Quick),
-            _ => None,
-        }) {
-            check_options.index_check = mode;
-            index_options_set = true;
         } else if let Some(passes) = parse_option(value, "--index-cache-passes=", IndexCachePasses::parse) {
             check_options.index_cache_passes = passes;
             index_options_set = true;
@@ -266,6 +279,10 @@ fn main() {
             scan_resources_set = true;
         } else {
             match value {
+                "--quick" => {
+                    check_options.index_check = IndexCheck::Quick;
+                    index_options_set = true;
+                }
                 "--skip-cycles" => check_options.skip_directory_cycles = true,
                 "--json" => json = true,
                 "--progress" => show_progress = true,
@@ -294,14 +311,22 @@ fn main() {
         args.0.next();
     }
     let first = args.value();
-    let command = first.to_str().unwrap_or("");
+    let command = match first.to_str().unwrap_or("") {
+        "--quick-check" | "--quick-repair" => {
+            check_options.index_check = IndexCheck::Quick;
+            index_options_set = true;
+            if first == "--quick-check" {
+                "--check"
+            } else {
+                "--repair"
+            }
+        }
+        command => command,
+    };
     if (unmount_requested || schedule_if_busy) && command != "--repair" {
         refuse("--unmount and --schedule-if-busy require --repair DEVICE");
     }
     let is_command = |allowed: &[&str]| !command.starts_with('-') || allowed.contains(&command);
-    if check_options.skip_directory_cycles && !is_command(&["--check", "--audit", "--online-check"]) {
-        refuse("--skip-cycles is read-only; offline repair requires directory cycle checking");
-    }
     let index_commands = [
         "--check",
         "--audit",
@@ -313,8 +338,12 @@ fn main() {
         "--resume-repair",
         "--online-check",
         "--online-scan",
+        "--recover-to",
+        "--resume-recovery",
+        "--recover-in-place",
+        "--resume-device-recovery",
     ];
-    if index_options_set && !is_command(&index_commands) {
+    if (index_options_set || check_options.skip_directory_cycles) && !is_command(&index_commands) {
         refuse("index checking options require a check, audit, scan or offline repair command");
     }
     maintenance.index_audit = check_options;
@@ -373,6 +402,7 @@ fn main() {
         || recover_data
         || maintenance.rescan_bad_clusters
         || index_options_set
+        || check_options.skip_directory_cycles
         || repair_log_bytes.is_some();
     if (recover_data || repair_log_bytes.is_some()) && !matches!(command, "--repair" | "--schedule-repair") {
         refuse("--recover-data and --repair-log-size require --repair or --schedule-repair");
@@ -490,12 +520,12 @@ fn main() {
                 let stop = test_flush_boundary();
                 let result = recovery_io::resize_log_to(&source, &target, bytes, stop, progress);
                 finish(result, "resize log");
-                println!("log_size_bytes={bytes} source_unchanged=1");
+                println!("log_size_bytes={} source_unchanged=1", resulting_log_size(&target));
             } else {
                 let resume = command == "--resume-log-resize";
                 let result = recovery_io::resize_log_in_place(&source, &target, bytes, resume, progress);
                 finish(result, "resize log in place");
-                println!("log_size_bytes={bytes} resize_complete=1 preimages_retained=1");
+                println!("log_size_bytes={} resize_complete=1 preimages_retained=1", resulting_log_size(&source));
             }
         }
         "--recover-for-mount" => {
@@ -593,7 +623,7 @@ fn main() {
                 .unwrap_or_else(|error| {
                     fail("device recovery", format!("{error}; archive, loss map and journal retained when present"))
                 });
-            print_file_recovery("device_recovery_complete=1 ", &report);
+            print_file_recovery("device_recovery_complete=1 ", &report, check_options);
         }
         "--recover-to" | "--resume-recovery" => {
             let source = args.path();
@@ -610,7 +640,7 @@ fn main() {
                 maintenance,
             )
             .unwrap_or_else(|error| fail("file recovery", format!("{error}; archive and private evidence retained")));
-            print_file_recovery("", &report);
+            print_file_recovery("", &report, check_options);
         }
         "--online-repair-allocation" => {
             let mount = args.path();
@@ -646,11 +676,64 @@ fn main() {
         }
         "--spotfix" => {
             let device = args.path();
-            let queue = args.path();
-            let journal = args.path();
+            let input = args.path();
+            let journal = args.0.next().map(PathBuf::from);
             args.end();
-            finish(recovery_io::spotfix_in_place(&device, &queue, &journal, progress), "spotfix");
+            if let Some(journal) = journal {
+                finish(recovery_io::spotfix_in_place(&device, &input, &journal, progress), "spotfix");
+            } else {
+                finish(recovery_io::native_spotfix_in_place(&device, &input, progress), "native spotfix");
+            }
             println!("spotfix_complete=1 preimages_retained=1");
+        }
+        "--inspect-spotfix-commands" => {
+            let input = args.path();
+            args.end();
+            let summary = finish(checker::inspect_spotfix_commands(&input), "corruption-command inspection");
+            print_spotfix_commands(summary);
+        }
+        "--spotfix-status" => {
+            let source = args.path();
+            args.end();
+            let status = finish(checker::native_spotfix_status(&source), "native spotfix status");
+            println!(
+                "native_log_present={} native_log_reset={} native_log_unusable={} native_log_discarded={}",
+                u8::from(status.state.is_some() || status.reset || status.unusable || status.discarded),
+                u8::from(status.reset),
+                u8::from(status.unusable),
+                u8::from(status.discarded)
+            );
+            if status.discarded {
+                // Windows discards this on mount; show what the volume still stores.
+                let stored = finish(checker::native_spotfix_stored_status(&source), "native spotfix status");
+                println!("native_log_stored_pending={}", stored.state.map_or(0, |state| state.checkpoint.pending));
+            }
+            if let Some(state) = status.state {
+                println!(
+                    "native_log_pending={} native_log_checksummed={} invalid_checkpoints={}",
+                    state.checkpoint.pending,
+                    u8::from(state.checksummed),
+                    state.invalid_checkpoints
+                );
+            }
+            print_spotfix_commands(status.commands);
+        }
+        "--spotfix-commands" => {
+            let device = args.path();
+            let input = args.path();
+            let journal = args.path();
+            if args.text() != "--volume-serial" {
+                usage();
+            }
+            let text = args.text();
+            let serial = u64::from_str_radix(text.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage());
+            args.end();
+            let summary = finish(
+                recovery_io::spotfix_commands_in_place(&device, &input, &journal, serial, progress),
+                "corruption-command repair",
+            );
+            print_spotfix_commands(summary);
+            println!("spotfix_commands_complete=1 input_retained=1");
         }
         "--freeze-guard" => {
             let mount = args.path();
@@ -674,7 +757,10 @@ fn main() {
             args.end();
             let resume = command == "--resume-repair";
             finish(recovery_io::repair_in_place(&source, &journal, resume, progress, maintenance), "repair");
-            println!("repair_complete=1 preimages_retained=1");
+            println!(
+                "repair_complete=1 preimages_retained=1 directory_cycles_checked={}",
+                u8::from(!check_options.skip_directory_cycles)
+            );
         }
         "--repair-evidence" => {
             let source = args.path();
@@ -699,7 +785,10 @@ fn main() {
             if let Err(error) = recovery_io::repair_to(&source, &destination, stop, progress, maintenance) {
                 fail("repair-to", format!("{error}; inspect any NEW_IMAGE.repair-incomplete before use"));
             }
-            println!("repair_supported=1 repair_complete=1");
+            println!(
+                "repair_supported=1 repair_complete=1 directory_cycles_checked={}",
+                u8::from(!check_options.skip_directory_cycles)
+            );
         }
         "--help" => print!("{USAGE}"),
         _ => {
@@ -807,7 +896,7 @@ fn recover_in_place(
     )
 }
 
-fn print_file_recovery(prefix: &str, report: &recovery_io::FileRecoveryReport) {
+fn print_file_recovery(prefix: &str, report: &recovery_io::FileRecoveryReport, audit: AuditOptions) {
     println!(
         "{prefix}metadata_consistent=1 recovered_bytes={} unreadable_bytes={} lost_file_bytes={} \
          encoded_storage_loss_bytes={} affected_compressed_bytes={} surface_clean=0 loss_map_required=1",
@@ -817,6 +906,7 @@ fn print_file_recovery(prefix: &str, report: &recovery_io::FileRecoveryReport) {
         report.encoded_storage_loss_bytes,
         report.affected_compressed_bytes,
     );
+    println!("directory_cycles_checked={}", u8::from(!audit.skip_directory_cycles));
     exit_unless(!report.has_data_loss());
 }
 
@@ -832,6 +922,18 @@ fn named_paths<const N: usize>(args: &mut Arguments, names: &[&str; N]) -> [Path
         values[slot] = Some(args.path());
     }
     values.map(|value| value.unwrap_or_else(|| usage()))
+}
+
+fn print_spotfix_commands(summary: checker::SpotfixCommandSummary) {
+    println!(
+        "commands={} no_ops={} scan_requests={} full_check_requests={} metadata_requests={} surface_requests={}",
+        summary.records,
+        summary.no_ops,
+        summary.scan_requests,
+        summary.full_check_requests,
+        summary.metadata_requests,
+        summary.surface_requests
+    );
 }
 
 fn runlist_widths(command: &str, args: &mut Arguments, progress: &mut dyn FnMut(recovery_io::RepairProgress)) {
@@ -1148,21 +1250,17 @@ fn test_flush_boundary() -> Option<usize> {
 }
 
 fn parse_log_size(value: &str) -> Result<u64, &'static str> {
-    let split = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
-    let (number, unit) = value.split_at(split);
-    let scale = match unit.to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kib" => KIB,
-        "m" | "mib" => MIB,
-        "g" | "gib" => GIB,
-        _ => return Err("use bytes or a K, M, G, KiB, MiB, or GiB suffix"),
-    };
-    let bytes =
-        number.parse::<u64>().ok().and_then(|n| n.checked_mul(scale)).ok_or("invalid or overflowing log size")?;
-    if !(MIN_LOG_BYTES..=u64::from(u32::MAX)).contains(&bytes) || bytes % KIB != 0 {
-        return Err("log size must be a multiple of 1 KiB, at least 2 MiB, and below 4 GiB");
-    }
-    Ok(bytes)
+    recovery_io::LogResizeRequest::parse(value).map(|request| request.word())
+}
+
+fn resulting_log_size(path: &Path) -> u64 {
+    let probe = checker::probe(path).unwrap_or_else(|error| fail_code(EXIT_FAILURE, "resized volume", error));
+    checker::inspect_logfile_size(
+        checker::Image::open(path).unwrap_or_else(|error| fail_code(EXIT_FAILURE, "resized volume", error)),
+        probe.boot,
+    )
+    .unwrap_or_else(|error| fail_code(EXIT_FAILURE, "resized log size", error))
+    .data_bytes
 }
 
 #[cfg(test)]
