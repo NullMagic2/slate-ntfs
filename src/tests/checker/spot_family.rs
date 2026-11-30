@@ -11,6 +11,7 @@ use super::*;
 
 fn family(entries: Vec<Entry>) -> Family {
     Family {
+        allocation: Default::default(),
         reference: 40 | 1 << 48,
         map: Members::new(),
         list: Some(entries),
@@ -67,27 +68,10 @@ fn empty_record_room_matches_insert_into_file() {
 }
 
 #[test]
-fn pair_sizes_match_encoded_mapping_pairs() {
-    let runs = vec![
-        Extent { vcn: 0, len: 1, lcn: Some(0x10_0000) },
-        Extent { vcn: 1, len: 0x200, lcn: Some(0x8) },
-        Extent { vcn: 0x201, len: 3, lcn: None },
-        Extent { vcn: 0x204, len: 0x7f, lcn: Some(0x7fff_ffff) },
-        Extent { vcn: 0x283, len: 0x80, lcn: Some(0x7fff_ff00) },
-    ];
-    let mut buffer = vec![0; 256];
-    let written = ntfs_rs::allocation::encode_runs_at(0, &runs, &mut buffer).unwrap();
-    let sizes = pair_sizes(&runs).unwrap();
-    assert_eq!(sizes.iter().sum::<usize>() + 1, written);
-}
-
-#[test]
 fn partition_keeps_the_terminator_inside_the_room() {
     // Each run: header + one length byte + one delta byte.
     let runs: Vec<Extent> =
         (0..10).map(|i| Extent { vcn: i, len: 1, lcn: Some(if i == 0 { 1 } else { 1 + 2 * i }) }).collect();
-    let sizes = pair_sizes(&runs).unwrap();
-    assert!(sizes.iter().all(|&size| size == 3));
     assert_eq!(partition(&runs, 7).unwrap(), 2);
     assert_eq!(partition(&runs, 6).unwrap(), 1);
     assert_eq!(partition(&runs, 3).unwrap(), 0);
@@ -95,19 +79,11 @@ fn partition_keeps_the_terminator_inside_the_room() {
 }
 
 #[test]
-fn later_pieces_take_one_run_fewer_after_a_mapped_head() {
-    let runs: Vec<Extent> =
-        (0..10).map(|i| Extent { vcn: 10 + i, len: 1, lcn: Some(if i == 0 { 1 } else { 1 + 2 * i }) }).collect();
-    // Two pairs and the terminator fit; the remainder's implied leading hole
-    // makes PartitionExtentList take one.
+fn later_pieces_use_all_valid_mapping_space() {
+    let runs = [Extent { vcn: 10, len: 1, lcn: Some(1) }, Extent { vcn: 11, len: 1, lcn: Some(3) }];
     assert_eq!(partition(&runs, 7).unwrap(), 2);
-    assert_eq!(partition_rest(&runs, 7).unwrap(), 1);
-    // Every run fits: all of them.
-    assert_eq!(partition_rest(&runs, 1000).unwrap(), 10);
-    // A remainder that starts with a hole has no extra extent.
-    let mut holed = runs.clone();
-    holed[0].lcn = None;
-    assert_eq!(partition(&holed, 6).unwrap(), partition_rest(&holed, 6).unwrap());
+    let mut encoded = [0; 7];
+    assert_eq!(ntfs_rs::allocation::encode_runs_at(10, &runs, &mut encoded).unwrap(), encoded.len());
 }
 
 #[test]
@@ -129,4 +105,42 @@ fn coalesce_joins_runs_an_extent_list_merges() {
             Extent { vcn: 11, len: 1, lcn: Some(300) },
         ]
     );
+}
+
+#[test]
+fn allocator_handles_belong_to_one_context_and_forks_are_isolated() {
+    const RECORD_BYTES: u32 = 1024;
+    const CLUSTER_BYTES: u32 = 4096;
+    let boot = BootSector {
+        bytes_per_sector: ntfs_rs::boot::MIN_SECTOR_BYTES,
+        sectors_per_cluster: CLUSTER_BYTES / u32::from(ntfs_rs::boot::MIN_SECTOR_BYTES),
+        cluster_bytes: CLUSTER_BYTES,
+        total_sectors: 0,
+        mft_lcn: 0,
+        mft_mirror_lcn: 0,
+        record_bytes: RECORD_BYTES,
+        index_block_bytes: CLUSTER_BYTES,
+        serial_number: 0,
+    };
+    let mut context = Context {
+        source: Path::new("unused-state-test"),
+        boot,
+        plan: RepairPlan::new(u64::from(CLUSTER_BYTES)).unwrap(),
+        touched: Touched::default(),
+        allocation: Default::default(),
+    };
+    let independent: Allocation = Default::default();
+    context.allocation.borrow_mut().volume_cursor = u64::from(CLUSTER_BYTES);
+    let fork = context.fork().unwrap();
+    assert!(!Rc::ptr_eq(&fork.allocation, &context.allocation));
+    assert_eq!(fork.allocation.borrow().volume_cursor, u64::from(CLUSTER_BYTES));
+    fork.allocation.borrow_mut().volume_cursor += 1;
+    assert_eq!(context.allocation.borrow().volume_cursor, u64::from(CLUSTER_BYTES));
+    assert_eq!(independent.borrow().volume_cursor, 0);
+    drop(fork);
+    let adopted = context.fork().unwrap();
+    adopted.allocation.borrow_mut().volume_cursor += 1;
+    context.adopt(adopted);
+    assert_eq!(context.allocation.borrow().volume_cursor, u64::from(CLUSTER_BYTES) + 1);
+    assert!(!has_pending(&context.allocation));
 }

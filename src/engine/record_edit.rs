@@ -72,11 +72,8 @@ pub fn validate(rec: &[u8]) -> Result<()> {
         let a = entry?;
         // An assembled family of a file with many hard links holds more
         // attributes than the stack-sized table: rescan only past its end.
-        let repeated = if count < ids.len() {
-            ids[..count].contains(&a.id)
-        } else {
-            id_before(&record, a.record_offset(), a.id)?
-        };
+        let repeated =
+            if count < ids.len() { ids[..count].contains(&a.id) } else { id_before(&record, a.record_offset(), a.id)? };
         if a.kind < previous || repeated {
             return Err(Error::InvalidAttribute);
         }
@@ -727,6 +724,20 @@ pub const fn first_attribute_offset(record_bytes: usize) -> usize {
 /// end marker.
 pub const fn attribute_room(record_bytes: usize) -> usize {
     record_bytes - first_attribute_offset(record_bytes) - rf::END_MARKER_BYTES
+}
+
+/// Initialize a decoded extension with its existing generation and owner.
+/// Reservation and durable publication remain the caller's responsibility.
+pub fn format_extension(buf: &mut [u8], number: u64, owner: u64, sequence: u16) -> Result<()> {
+    if sequence == 0 {
+        return Err(Error::InvalidRecord);
+    }
+    format_empty(buf, number)?;
+    p16(buf, rf::SEQUENCE_OFFSET, sequence)?;
+    p16(buf, rf::FLAGS_OFFSET, rf::IN_USE)?;
+    p64(buf, rf::BASE_REFERENCE_OFFSET, owner)?;
+    p16(buf, rf::NUMBER_HIGH_OFFSET, (number >> u32::BITS) as u16)?;
+    Ok(())
 }
 
 pub fn format_empty(buf: &mut [u8], number: u64) -> Result<()> {

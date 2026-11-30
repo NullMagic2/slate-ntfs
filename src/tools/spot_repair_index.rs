@@ -833,7 +833,7 @@ fn rebuild(context: &mut Context<'_>, target: &Target, mut entries: Vec<Vec<u8>>
         let zero = checker::consistency::mft_image(&mut volume)?;
         let mft = MftRecord::from_decoded(&zero)?;
         let members = repair_members(&mut volume, &mft, target.reference)?;
-        let mut family = Family::open(&mut volume, target.reference, members)?;
+        let mut family = Family::open(context.allocation.clone(), &mut volume, target.reference, members)?;
         let find_root = |family: &Family| family.located(ATTR_INDEX_ROOT, &target.name);
         if find_root(&family)?.is_none() {
             // A lost root is recreated empty, as the full check's

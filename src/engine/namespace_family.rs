@@ -609,15 +609,7 @@ fn free_list<R: ReadAt>(tx: &mut Tx<'_>, volume: &mut Volume<R>, attr: Attribute
 }
 
 fn entry_order(a: ListEntry<'_>, b: ListEntry<'_>, upcase: &[u8]) -> core::cmp::Ordering {
-    a.kind
-        .cmp(&b.kind)
-        .then_with(|| {
-            a.name_utf16le
-                .chunks_exact(2)
-                .map(|b| fold_unit(upcase, u16::from_le_bytes([b[0], b[1]])))
-                .cmp(b.name_utf16le.chunks_exact(2).map(|b| fold_unit(upcase, u16::from_le_bytes([b[0], b[1]]))))
-        })
-        .then(a.first_vcn.cmp(&b.first_vcn))
+    a.compare(&b, upcase)
 }
 
 fn append_entry(out: &mut [u8], used: &mut usize, entry: ListEntry<'_>) -> Result<()> {

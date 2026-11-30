@@ -218,3 +218,20 @@ fn nonresident_runs_append_and_merge() {
     assert_eq!(out[1].lcn, Some(7));
     assert_eq!(u64_at(&rec, at + 24).unwrap(), 3);
 }
+
+#[test]
+fn extension_formatter_retains_owner_and_generation_without_zero_sequence() {
+    const GENERATION: u16 = 7;
+    let owner = super::super::mft::file_reference(super::super::mft_growth::FIRST_USER_RECORD, GENERATION).unwrap();
+    let number = (1_u64 << u32::BITS) | super::super::mft_growth::FIRST_USER_RECORD;
+    let mut record = empty();
+    format_extension(&mut record, number, owner, GENERATION).unwrap();
+    validate(&record).unwrap();
+    let parsed = MftRecord::from_decoded(&record).unwrap();
+    assert_eq!(parsed.base_file_reference().unwrap(), owner);
+    assert_eq!(parsed.sequence_number().unwrap(), GENERATION);
+    assert_eq!(parsed.physical_record_number().unwrap(), Some(number));
+    let before = record;
+    assert_eq!(format_extension(&mut record, number, owner, 0), Err(Error::InvalidRecord));
+    assert_eq!(record, before);
+}

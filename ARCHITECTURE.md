@@ -619,147 +619,28 @@ index with $Quota:$O under COLLATION_NTOFS_SID, recreating a lost $INDEX_ROOT
 and growing the allocation when the entries need it) and spot_repair_records.rs
 (BadRecord, AllocateRecord, CrossLink, SecurityEntry, InvalidSecurityId,
 BadClusters, BadFreeClusters). Family edits go through spot_repair_family.rs,
-which follows untfs.dll's NTFS_FILE_RECORD_SEGMENT. An attribute a handler adds
-(canned descriptor, empty $DATA, index root, bitmap or allocation, a reconnected
-FILE_NAME) goes to the base when it fits, else to the first set-up extension
-with room, else to a new extension record (InsertExternalAttributeRecord).
-AllocateFileRecordSegment picks that record: the lowest free MFT record is held
-while one is taken from a hint of one cluster's worth of records (later the
-last record taken), so the new extension is the second free record from there;
-NTFS_FILE_RECORD_SEGMENT::Create gives it sequence number = record number.
-When only the held record is free, the MFT grows as NTFS_MASTER_FILE_TABLE::
-Extend grows it: $MFT's $DATA gains eight records (NTFS_EXTENT_LIST::Resize
-takes clusters from just after its last one, else halves the request), the
-new space is zeroed (Fill), the record is taken from the grown part, and the
-run's end-of-run flush (NTFS_MFT_FILE::Flush) stores the bitmap (resized to the
-next quad-word; its valid length follows in the next flush, after Windows'
-log file), the $DATA (InsertMftDataIntoFile) and $MFT's names, whose
-duplicated sizes change in record 0 and in the root index. $MFT's own family
-follows InsertExternalAttributeRecord's $MFT rules: a $DATA piece goes only to
-an empty extension already mapped by the pieces before it (record 15 first),
-other attributes never to record 15 or an extension holding $DATA; the first
-$DATA piece is sized to the base's free space less 0xB8 bytes, and when no
-record can take a piece Windows' fallbacks run (list made nonresident, bitmap
-made nonresident, bitmap evicted from the base). An emptied record 11-15 is
-reinitialized as a generic system record, not freed. Flushing a family
-refreshes its FILE_NAMEs' duplicated information as NTFS_FILE_RECORD_SEGMENT::
-Flush does (QueryDuplicatedInformation, UpdateFileNames: $STANDARD_INFORMATION
-times and attributes, EA sizes or reparse tag, and the sizes of the unnamed
-$DATA's first record, whose compressed-size field is the allocated size of a
-compressed or sparse stream); the parent's index entry is left as it is. At
-the end of every run SpotFixVerify's NTFS_MFT_FILE::Flush is reproduced: three
-passes store $MFT's bitmap again (resized to one bit per record rounded to 8
-bytes, clusters past it freed), its $DATA and its list; $MFT's names and its
-root index entry take its duplicated information, and the root's own names
-are refreshed. Windows does this in every run (its attribute ids 20/21 come
-back as 26/27); here nothing is written when only ids would change, while a
-crowded base can see its bitmap move to an extension once the list is saved
-there, as in Windows. When a record $MFT's own flush takes finds only the
-record AllocateFileRecordSegment holds free, the MFT grows again (Extend) and
-the flush runs again with the new size, as NTFS_MFT_FILE::Flush loops until
-$MFT's $DATA keeps its size. A resident $MFT bitmap is read and changed in
-the record that holds it, as the run's earlier edits left that record: new
-records are taken from its bits, and a grown MFT's bitmap stays resident,
-one quad-word longer. Windows overwrites record 15 for $MFT's $DATA whatever
-it holds; when another file uses it, that file keeps it here and the piece
-goes where Windows puts it once record 15 is already $MFT's (the lowest free
-record). Windows runs (2026-11-30, b20-newpaths): with a resident $MFT bitmap
-(plain, and on a full MFT) Windows gives the same new record, $MFT mapping
-and bitmap bytes, its bitmap staying resident (one more bit for Windows'
-SpotFix log file); Windows' NTFS driver mounts such a volume neither before
-nor after either repair, and Windows' read-only check finds no problems in
-our results. With record 15 another file's extension, Windows stores the
-second $MFT piece over it, and its own read-only check then reports that
-file's attribute list corrupt; ours keeps the extension, stores the piece in
-record 16, and passes that check. The MFT growing again during its own flush
-is reached only by a family edit taking seven of the eight grown records,
-which no logged command does, and is tested on synthetic volumes. An attribute list allocated at exactly 256 KiB keeps
-that allocation when it is resized (NTFS_ATTRIBUTE::Resize). Clusters a family edit
-takes come from the volume bitmap's cursor as NTFS_BITMAP::AllocateClusters
-keeps it (MakeNonresident asks with no hint; a growing stream asks from its
-last cluster). A
-list-less family gets an attribute list (CreateAttributeList) whose entries keep
-AddEntry's order (type, $UpCase name, lowest VCN; a new entry goes before its
-equal). SaveAttributeList stores the list resident in the base when it fits,
-else makes it nonresident (one run of clusters) and then moves the base's
-largest attribute other than $STANDARD_INFORMATION to an extension until the
-nonresident list's record fits. A nonresident list is read, edited and written
-in its clusters, which grow or shrink with it. A nonresident stream whose
-mapping changes is rewritten in place when it is one piece whose mapping still
-fits its record (BadClusters always stores it again, as Windows calls
-InsertIntoFile after Hotfix); otherwise it is purged and stored again as
-NTFS_ATTRIBUTE::InsertIntoFile does: PartitionExtentList cuts the mapping into
-pieces whose mapping pairs fit an empty record (after the first piece, one
-run fewer when the rest starts with a mapped run: the extent list PartitionExtentList
-reads starts with a hole up to the rest's first VCN), every piece carries the
-stream's sizes and goes wherever it fits (never beside another piece of its
-stream), and an extension left empty is freed (Flush). Runs that continue on
-disk are one extent, as in Windows' MCB, also when a cross-link is matched
-across pieces. Compressed and sparse streams are cut the same way, each piece
-with the compressed header and the clusters it maps as its compressed size
-(CreateNonresidentRecord), except that the first piece carries the whole
-stream's total: Windows writes per-piece sizes there too and its own full
-check then reports the first piece's total allocated size as incorrect. That covers $SDS and
-index allocations split across records, a CrossLink or BadClusters remap
-across pieces or past its record's room, and a grown stream that no longer
-fits. Windows runs (2026-11-30, b20-newpaths: a full list-less base, a full
-listed family, a nonresident list, $SDS split in two pieces and $SDS
-fragmented past one record) give the same new record numbers, sequence
-numbers, extension contents, list placement (resident or nonresident, same
-clusters), list entry order and piece boundaries; only attribute ids differ,
-and Windows' read-only check finds no problems in our results. Windows runs
-(2026-11-30, b20-newpaths: a full MFT, a full MFT whose next cluster is taken
-and whose base record is crowded, and $SDS fragmented past two records) give
-the same grown $MFT mapping, sizes, zeroed records and bitmap bytes, the same
-extension record and list clusters, the same record 15 piece and $MFT
-attribute list, the same $MFT names in record 0 and the root index, and the
-same three $SDS pieces (boundaries at VCNs 221 and 441). The remaining
-differences come from Windows writing its SpotFix log file into the next
-free record (here 513, so $MFT's moved bitmap lands one record later there)
-and from the NTFS driver at mount (it allocates $MFT's attribute list to
-256 KiB, and adds a $SDS descriptor); Windows' read-only check finds no
-problems in our results. A compressed stream in four pieces with one
-unreadable cluster (BadClusters; the guest's disk returns EIO for it through
-QEMU blkdebug) gives the same hotfix and the same three new pieces as Windows
-(records 21-23 from VCNs 0, 2817 and 5649: same runs and compressed headers,
-same compressed sizes in the later pieces, same $BadClus entry); Windows'
-read-only check flags its own result there (the first piece's total), and
-finds no problems in ours. For a
-compressed stream cross-linked with $Boot, Windows reports the cross-link
-fixed but leaves the stream mapped onto $Boot and writes a zero compressed
-size into its first piece; the copy is kept here. An unreadable MFT record
-(the guest's disk returns EIO for it) is hotfixed by Windows only when the
-command logged it with sequence 0: HotFixFrsEntry passes the file reference
-where HotfixMftData expects a record number, so for any other sequence the
-$MFT VCN it looks up is out of range and Windows reports unexpected
-corruption and forces a full check (its SpotFix log: "cannot get the LCN in
-the data attribute for VCN 0x40000000006e of the MFT"); here the record the
-reference names is hotfixed whatever its sequence, as with sequence 0. With sequence 0 (Windows runs 2026-12-01: plain, a crowded base that
-splits the mapping into record 15, and a base crowded by $MFT's own resident
-list) the hotfix gives the same $MFT mapping, the same new cluster, copied
-neighbours, emptied record and $BadClus entry, the same record 15 piece and
-list placement, and the same move of $MFT's bitmap to an extension. Before
-running chkdsk the Windows guest mounts the volume, and the NTFS driver then
-makes $MFT's resident attribute list nonresident at 256 KiB; those cases are
-compared from the mounted volume.
-GenerateUsedNotFoundEntries may open a new 512 KiB $SDS block and grow the
-stream's allocation, as Windows' attribute write does; clusters that continue
-the last run join it. An exact duplicate name loses its twin as
-DeleteDuplicateFileNames does and the link count is recounted; Windows' BadFRS
-first runs NTFS_FRS_STRUCTURE::Sort, which deletes both of two identical
-indexed attributes, so the file loses every name (and then its data,
-AssureHasDataAttribute) while the parent keeps its index entry and Windows'
-own read-only check fails; that is not reproduced. CrossLink and BadClusters handle system streams too; one that
-cannot move ($MFT, $MFTMirr, $Bitmap, $Boot, $BadClus) keeps its clusters and
-the other side takes the copy. Windows runs (2026-11-29) give the same result
-for the $Quota:$O order, the $SDS growth (block, offset and run), the
-canned descriptor in an attribute-list family and the $LogFile cross-link
-(where Windows empties $LogFile and the volume no longer mounts; the copy is
-kept here), and Windows' read-only check finds nothing in our results beyond
-what a source already had. Windows
-writes a rebuilt index, a rewritten attribute list and the $DATA it re-adds
-under new attribute ids; the ids are kept here. Windows hangs on a user file
-cross-linked onto $Boot. Every handler but BadRecord verifies its records as
+which packs attributes into the base, existing extensions or newly reserved
+user slots. It preserves bootstrap readability for the MFT's own mappings,
+keeps foreign system-record ownership intact and grows exhausted tables using
+the shared growth quantum. Resident and nonresident table bitmaps use the same
+staged reservation helpers as ordinary offline repair.
+
+Context owns allocation cursors and pending growth. Family editors share that
+context's handle; command forks copy its state and only successful commands are
+adopted. Failed commands discard their private allocation and patch plans.
+Growth publication settles descriptor capacity and bitmap ownership before
+clearing pending state. Closing an unchanged table performs no extra rewrites.
+
+The live writer and offline editors share attribute-list comparison, descriptor
+space reservations, record capacity, bitmap sizing and stream encoders. The
+writer retains its journal transaction adapter; offline repair retains staged
+preimages and can inspect damaged structures that the live writer must refuse.
+Nonresident segments use the maximal valid mapping prefix. Lists grow or shrink
+to their encoded contents. Valid allocation identities and segment boundaries
+may differ from Windows; readable content, ownership and clean validation are
+the publication criteria.
+
+Every handler but BadRecord verifies its records as
 FrsVerify does without the fix flag: after the header, fixups and family, the
 read-only record checks whose findings count there (Sort's deletions of
 same-named attributes, the system-record and base-record rules of

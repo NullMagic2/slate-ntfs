@@ -185,6 +185,7 @@ fn replace_range(
 /// once the caller commits.
 #[allow(clippy::too_many_arguments)]
 fn stage_remap<R: ReadAt>(
+    allocation: super::family::Allocation,
     volume: &mut Volume<R>,
     mft: &Mft<'_>,
     number: u64,
@@ -196,7 +197,19 @@ fn stage_remap<R: ReadAt>(
     staged: &mut RepairPlan,
 ) -> io::Result<Result<super::family::Effects, &'static str>> {
     if number == system_record::MFT && kind == ATTR_DATA && name.is_empty() {
-        return remap_stream(volume, mft, number, kind, name, first, count, replacement, &[], staged);
+        return remap_stream(
+            allocation.clone(),
+            volume,
+            mft,
+            number,
+            kind,
+            name,
+            first,
+            count,
+            replacement,
+            &[],
+            staged,
+        );
     }
     let mut family = RepairFamily::load(volume, mft, number)?;
     let mut target = None;
@@ -216,7 +229,19 @@ fn stage_remap<R: ReadAt>(
         }
     }
     let Some((owner, at)) = target else {
-        return remap_stream(volume, mft, number, kind, name, first, count, replacement, &[], staged);
+        return remap_stream(
+            allocation.clone(),
+            volume,
+            mft,
+            number,
+            kind,
+            name,
+            first,
+            count,
+            replacement,
+            &[],
+            staged,
+        );
     };
     let image = &mut family.members.get_mut(&owner).unwrap().1;
     let runs = stream_runs(Mft::from_decoded(image)?.attribute_at(at)?)?;
@@ -226,7 +251,19 @@ fn stage_remap<R: ReadAt>(
     match e::set_runs(image, at, &edited) {
         Ok(()) => {}
         Err(ntfs_rs::Error::NoSpace) => {
-            return remap_stream(volume, mft, number, kind, name, first, count, replacement, &[], staged);
+            return remap_stream(
+                allocation.clone(),
+                volume,
+                mft,
+                number,
+                kind,
+                name,
+                first,
+                count,
+                replacement,
+                &[],
+                staged,
+            );
         }
         Err(error) => return Err(invalid(error)),
     }
@@ -263,6 +300,7 @@ fn stage_remap<R: ReadAt>(
 /// is stored again in pieces (Family::store_stream).
 #[allow(clippy::too_many_arguments)]
 fn remap_stream<R: ReadAt>(
+    allocation: super::family::Allocation,
     volume: &mut Volume<R>,
     mft: &Mft<'_>,
     number: u64,
@@ -274,7 +312,7 @@ fn remap_stream<R: ReadAt>(
     blocked: &[(u64, u64)],
     staged: &mut RepairPlan,
 ) -> io::Result<Result<super::family::Effects, &'static str>> {
-    let mut family = Members::load(volume, mft, number)?;
+    let mut family = Members::load(allocation.clone(), volume, mft, number)?;
     let Some((mut stream, _)) = family.stream(kind, name)? else {
         return Ok(Err("stream range is not held by its stream"));
     };
@@ -540,6 +578,7 @@ fn add_bad_clusters(context: &mut Context<'_>, runs: &[(u64, u64)]) -> io::Resul
                 let mft = Mft::from_decoded(&zero)?;
                 let identity = [Extent { vcn: start, len: length, lcn: Some(start) }];
                 let result = stage_remap(
+                    context.allocation.clone(),
                     &mut volume,
                     &mft,
                     system_record::BADCLUS,
@@ -1225,6 +1264,7 @@ fn hotfix_record(context: &mut Context<'_>, number: u64) -> io::Result<Step> {
                 .collect(),
         );
         let effects = match remap_stream(
+            context.allocation.clone(),
             &mut volume,
             &mft,
             system_record::MFT,
@@ -1464,7 +1504,7 @@ fn fix_live_record(work: &mut Context<'_>, family: RepairFamily) -> io::Result<S
     let mut volume = work.volume()?;
     let zero = checker::consistency::mft_image(&mut volume)?;
     let mft = Mft::from_decoded(&zero)?;
-    let mut members = Members::open(&mut volume, reference, family.members)?;
+    let mut members = Members::open(work.allocation.clone(), &mut volume, reference, family.members)?;
     let listed = members.listed();
     let mut freed = Vec::new();
     let mut fixes: Vec<String> = Vec::new();
@@ -1927,8 +1967,18 @@ pub(super) fn cross_link(context: &mut Context<'_>, record: Record<'_>) -> io::R
         };
         let lcn = fresh[0].0;
         let replacement = [Extent { vcn: first_vcn, len: shared, lcn: Some(lcn) }];
-        let result =
-            stage_remap(&mut volume, &mft, copy_number, b.kind, b.name, first_vcn, shared, &replacement, &mut staged)?;
+        let result = stage_remap(
+            context.allocation.clone(),
+            &mut volume,
+            &mft,
+            copy_number,
+            b.kind,
+            b.name,
+            first_vcn,
+            shared,
+            &replacement,
+            &mut staged,
+        )?;
         let effects = match result {
             Ok(effects) => effects,
             Err(reason) => return Ok(Step::Failed(reason)),
@@ -2349,7 +2399,7 @@ fn set_sds_sizes(context: &mut Context<'_>, size: u64, initialized: Option<u64>)
         let mut volume = context.volume()?;
         let zero = checker::consistency::mft_image(&mut volume)?;
         let mft = Mft::from_decoded(&zero)?;
-        let mut family = Members::load(&mut volume, &mft, system_record::SECURE)?;
+        let mut family = Members::load(context.allocation.clone(), &mut volume, &mft, system_record::SECURE)?;
         let Some((mut stream, pieces)) = family.stream(ATTR_DATA, SDS_STREAM)? else {
             return Ok(Some("$SDS has no first extent"));
         };
@@ -2813,6 +2863,7 @@ fn probe_block(
             };
             let replacement = [Extent { vcn, len: 1, lcn: Some(fresh) }];
             let effects = match stage_remap(
+                context.allocation.clone(),
                 &mut volume,
                 &mft,
                 system_record::SECURE,
@@ -3072,6 +3123,7 @@ pub(super) fn bad_clusters(context: &mut Context<'_>, record: Record<'_>) -> io:
             // NTFS_ATTRIBUTE::InsertIntoFile after the hotfix: the stream is
             // purged and stored again in pieces, wherever they now fall.
             let result = remap_stream(
+                context.allocation.clone(),
                 &mut volume,
                 &mft,
                 number,

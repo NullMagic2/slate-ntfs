@@ -373,6 +373,32 @@ pub fn find_free_run_planned<R: ReadAt>(
     Err(Error::NoSpace)
 }
 
+/// Largest leading set of runs whose shared mapping-pair encoding and
+/// terminator fit the available attribute space. Each piece resets its LCN delta.
+pub fn fitting_run_prefix(runs: &[Extent], room: usize) -> Result<usize> {
+    let mut previous = 0_i64;
+    let mut next = runs.first().map_or(0, |run| run.vcn);
+    let mut used = 1_usize;
+    for (index, run) in runs.iter().enumerate() {
+        if run.vcn != next || run.len == 0 {
+            return Err(Error::InvalidRunlist);
+        }
+        let lcn = run.lcn.map(i64::try_from).transpose().map_err(|_| Error::Overflow)?;
+        let delta = lcn.map(|lcn| lcn.checked_sub(previous).ok_or(Error::Overflow)).transpose()?;
+        let (length, displacement) = mapping_pair_widths(run.len, delta)?;
+        let wanted = used.checked_add(1 + length + displacement).ok_or(Error::Overflow)?;
+        if wanted > room {
+            return Ok(index);
+        }
+        used = wanted;
+        next = next.checked_add(run.len).ok_or(Error::Overflow)?;
+        if let Some(lcn) = lcn {
+            previous = lcn;
+        }
+    }
+    Ok(runs.len())
+}
+
 /// Minimal signed-delta NTFS mapping-pairs encoding; output includes terminator.
 pub fn encode_runs(runs: &[Extent], out: &mut [u8]) -> Result<usize> {
     encode_runs_at(0, runs, out)

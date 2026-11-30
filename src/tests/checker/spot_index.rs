@@ -239,7 +239,8 @@ fn spot_index_fixtures() {
         let boot = checker::probe(&image).unwrap().boot;
         let empty = RepairPlan::new(image_length(&crate::linux::open_image(&image).unwrap()).unwrap()).unwrap();
         let (errors_before, _, findings_before) = audit(&image, boot, &empty);
-        let context = Context { source: &image, boot, plan: empty, touched: Touched::default() };
+        let context =
+            Context { source: &image, boot, plan: empty, touched: Touched::default(), allocation: Default::default() };
         let mut requests = Vec::new();
         let mut commands = Vec::new();
         for bytes in pending_records(&image, boot).unwrap() {
@@ -267,7 +268,13 @@ fn spot_index_fixtures() {
         let problems = check_changes(&image, boot, &outcome.plan, &requests);
         assert!(problems.is_empty(), "{}: unrelated changes {problems:?}", image.display());
         // A rebuilt index keeps every entry a salvage of the source finds.
-        let candidate = Context { source: &image, boot, plan: outcome.plan, touched: Touched::default() };
+        let candidate = Context {
+            source: &image,
+            boot,
+            plan: outcome.plan,
+            touched: Touched::default(),
+            allocation: Default::default(),
+        };
         let mut index_notes = Vec::new();
         for (bytes, request) in pending_records(&image, boot).unwrap().iter().zip(&requests) {
             let record = Record::parse(bytes).unwrap();
@@ -405,7 +412,7 @@ fn clean() -> Clean {
 fn context<'a>(image: &'a Path, boot: BootSector, plan: Option<RepairPlan>) -> Context<'a> {
     let plan = plan
         .unwrap_or_else(|| RepairPlan::new(image_length(&crate::linux::open_image(image).unwrap()).unwrap()).unwrap());
-    Context { source: image, boot, plan, touched: Touched::default() }
+    Context { source: image, boot, plan, touched: Touched::default(), allocation: Default::default() }
 }
 
 fn target(context: &Context<'_>, reference: u64) -> Target {
@@ -836,7 +843,7 @@ fn split_allocation(clean: &Clean) -> (RepairPlan, u64) {
         let mut volume = work.volume().unwrap();
         let zero = checker::consistency::mft_image(&mut volume).unwrap();
         let mft = MftRecord::from_decoded(&zero).unwrap();
-        let mut family = Family::load(&mut volume, &mft, number).unwrap();
+        let mut family = Family::load(work.allocation.clone(), &mut volume, &mft, number).unwrap();
         let (mut stream, pieces) = family.stream(ATTR_INDEX_ALLOCATION, I30).unwrap().unwrap();
         assert_eq!(pieces, 1);
         let clusters: u64 = stream.runs.iter().map(|run| run.len).sum();
@@ -893,7 +900,6 @@ fn split_allocation(clean: &Clean) -> (RepairPlan, u64) {
 #[ignore = "needs SLATE_SPOT_INDEX_CLEAN_IMAGE"]
 fn spot_index_split_allocation_salvage() {
     let clean = clean();
-    super::super::family::reset_mft_hint();
     let (plan, extension) = split_allocation(&clean);
     let (errors, complete, findings) = audit(&clean.image, clean.boot, &plan);
     assert!(complete);
@@ -918,7 +924,6 @@ fn spot_index_split_allocation_salvage() {
     tail.extend(u64::MAX.to_le_bytes());
     tail.extend(1_u32.to_le_bytes());
     tail.extend(0_u32.to_le_bytes());
-    super::super::family::reset_mft_hint();
     let (fixed, errors, entries, findings) =
         run(&clean, work.plan, &command(Command::IndexOffset as u16, clean.reference, &tail));
     println!(

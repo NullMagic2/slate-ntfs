@@ -56,7 +56,7 @@ pub(crate) const FAMILY_PACKED: u8 = 2;
 pub(crate) const FAMILY_SELECTIVE: u8 = 3;
 /// Room kept in a base record for the descriptor of its attribute list
 /// while the family's other attributes are placed.
-pub(crate) const LIST_RESERVE: usize = 96;
+pub(crate) use super::attrlist::FAMILY_LIST_RESERVE_BYTES as LIST_RESERVE;
 /// Room kept in record 0 for $MFT's resident attribute list: its header and
 /// an entry for each attribute of record 0 and for a map segment in every
 /// reserved extension record. A longer list goes to clusters of its own.
@@ -501,10 +501,7 @@ impl<'s> Tx<'s> {
             let number = self.record_number(slot);
             let sequence = reference_sequence(self.record_reference(slot)?);
             let record_bytes = self.record_bytes();
-            record_edit::format_empty(&mut self.record_mut(slot)[..record_bytes], number)?;
-            record_edit::p16(self.record_mut(slot), 16, sequence)?;
-            record_edit::p16(self.record_mut(slot), 22, 1)?;
-            record_edit::p64(self.record_mut(slot), 32, reference)?;
+            record_edit::format_extension(&mut self.record_mut(slot)[..record_bytes], number, reference, sequence)?;
             record_edit::insert(self.record_mut(slot), image)?;
             self.rec_slot_mut(slot)[FAMILY_STATE] = FAMILY_SELECTIVE;
             return Ok(());
@@ -865,10 +862,7 @@ impl<'s> Tx<'s> {
             let sequence = reference_sequence(self.record_reference(slot)?);
             let record_bytes = self.record_bytes();
             let rec = self.record_mut(slot);
-            record_edit::format_empty(&mut rec[..record_bytes], number)?;
-            record_edit::p16(rec, 16, sequence)?;
-            record_edit::p16(rec, 22, 1)?;
-            record_edit::p64(rec, 32, reference)?;
+            record_edit::format_extension(&mut rec[..record_bytes], number, reference, sequence)?;
             let at = record_edit::insert(rec, attr)?;
             used[slot] = true;
             (slot, at)

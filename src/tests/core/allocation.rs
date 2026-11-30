@@ -88,3 +88,28 @@ fn bitmap_capacity_rejection_preserves_the_entire_plan() {
     assert_eq!(plan.bytes, before);
     assert_eq!(plan.count, BITMAP_PATCHES);
 }
+
+#[test]
+fn segment_prefix_uses_maximal_space_and_roundtrips_sparse_signed_runs() {
+    const ENCODED_BYTES: usize = 96;
+    let runs = [
+        Extent { vcn: 20, len: 128, lcn: Some(1000) },
+        Extent { vcn: 148, len: 2, lcn: None },
+        Extent { vcn: 150, len: 3, lcn: Some(1) },
+    ];
+    for room in 1..ENCODED_BYTES {
+        let count = fitting_run_prefix(&runs, room).unwrap();
+        let mut buffer = [0; ENCODED_BYTES];
+        let used = encode_runs_at(runs[0].vcn, &runs[..count], &mut buffer[..room]).unwrap();
+        assert!(used <= room);
+        assert_eq!(
+            DataRuns::new(&buffer[..used], runs[0].vcn).collect::<std::vec::Vec<_>>(),
+            runs[..count].iter().copied().map(Ok).collect::<std::vec::Vec<_>>()
+        );
+        if count < runs.len() {
+            assert_eq!(encode_runs_at(runs[0].vcn, &runs[..=count], &mut buffer[..room]), Err(Error::NoSpace));
+        }
+    }
+    let invalid = [runs[0], Extent { vcn: 200, len: 2, lcn: None }];
+    assert_eq!(fitting_run_prefix(&invalid, ENCODED_BYTES), Err(Error::InvalidRunlist));
+}

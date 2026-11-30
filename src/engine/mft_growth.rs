@@ -46,6 +46,11 @@ const RETRY_DIVISOR: u64 = 4;
 const COMPACT_RUNS: usize = 8;
 const COMPACT_BYTES: u64 = 16 * 1024 * 1024;
 
+/// NTFS allocation bitmaps are rounded to complete 64-bit words.
+pub const fn bitmap_bytes(records: u64) -> u64 {
+    records.div_ceil(u64::BITS as u64) * core::mem::size_of::<u64>() as u64
+}
+
 /// Where a growth step may place its new extent.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Placement {
@@ -448,7 +453,7 @@ impl Writer {
         let data_at = record_edit::require(tx.record(zero), ATTR_DATA, &[])?;
         record_edit::set_sizes(tx.record_mut(zero), data_at, new_allocated, new_data, new_data)?;
         // $BITMAP: one bit per record, quad-word granular, new bits zero.
-        let bitmap_bytes = new_total.div_ceil(64) * 8;
+        let bitmap_bytes = bitmap_bytes(new_total);
         let bitmap_at = record_edit::require(tx.record(zero), ATTR_BITMAP, &[])?;
         let mut zero_range = None;
         if record_edit::is_nonresident(tx.record(zero), bitmap_at)? {

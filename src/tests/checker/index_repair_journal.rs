@@ -34,16 +34,19 @@ fn native_surface_requests_recheck_readable_ranges() {
         assert!(!outcome.force_full_check, "{name}");
         let plan = outcome.plan;
         assert_eq!(native_log_in_plan(&source, boot, &plan).unwrap().state.unwrap().checkpoint.pending, 0, "{name}");
-        assert!(checker::consistency::audit_reader(
-            PlannedImage::open(&source, &plan).unwrap(),
-            boot,
-            |_, _, _| Ok(()),
-            |_| Ok(()),
-            Default::default(),
-            plan.index_cache_bytes,
-        )
-        .unwrap()
-        .passed(), "{name}");
+        assert!(
+            checker::consistency::audit_reader(
+                PlannedImage::open(&source, &plan).unwrap(),
+                boot,
+                |_, _, _| Ok(()),
+                |_| Ok(()),
+                Default::default(),
+                plan.index_cache_bytes,
+            )
+            .unwrap()
+            .passed(),
+            "{name}"
+        );
         assert_eq!(checker::native_spotfix_status(&source).unwrap().state.unwrap().checkpoint.pending, 1);
         println!("native_surface_case={name} audit=passed pending_candidate=0 source_unchanged=1");
     }
@@ -973,7 +976,13 @@ fn native_spotfix_corpus() {
         let _ = std::fs::remove_dir_all(&ours);
         std::fs::create_dir(&ours).unwrap();
         let image = ours.join("spot.img");
-        assert!(std::process::Command::new("cp").arg("--sparse=always").arg(&logged).arg(&image).status().unwrap().success());
+        assert!(std::process::Command::new("cp")
+            .arg("--sparse=always")
+            .arg(&logged)
+            .arg(&image)
+            .status()
+            .unwrap()
+            .success());
         let before = checker::native_spotfix_stored_status(&image).unwrap();
         let journal = ours.join("spot.journal");
         // bad.txt: volume byte ranges ("start end") that read as EIO, as the
@@ -988,20 +997,32 @@ fn native_spotfix_corpus() {
             .collect();
         super::spot_repair::inject_unreadable(&bad);
         let open = || OpenOptions::new().read(true).write(true).open(&image).unwrap();
-        let result = apply_in_place_journal(open(), &journal, false, None, InPlaceOperation::NativeSpotfix, None, &mut |_| {});
+        let result =
+            apply_in_place_journal(open(), &journal, false, None, InPlaceOperation::NativeSpotfix, None, &mut |_| {});
         super::spot_repair::inject_unreadable(&[]);
+        assert!(result.is_ok(), "{}: {result:?}", case.display());
         let after = checker::native_spotfix_stored_status(&image).unwrap();
         let flags = checker::probe(&image).unwrap().info.flags;
+        if flags & VOLUME_FULL_CHECK_REQUIRED == 0 {
+            assert_eq!(after.state.map_or(0, |state| state.checkpoint.pending), 0, "{}", case.display());
+        }
+        assert!(
+            after.state.map_or(0, |state| state.checkpoint.pending)
+                <= before.state.map_or(0, |state| state.checkpoint.pending)
+        );
         let boot = checker::probe(&image).unwrap().boot;
         let audit = checker::consistency::audit(&image, boot, Default::default()).unwrap();
-        let errors: Vec<_> = audit.findings.iter().filter(|f| f.is_error).map(|f| format!("{}@{:?}", f.code, f.record)).collect();
+        let errors: Vec<_> =
+            audit.findings.iter().filter(|f| f.is_error).map(|f| format!("{}@{:?}", f.code, f.record)).collect();
         println!(
             "corpus_case={} result={} pending {}->{} full_check_flags={} audit_errors={:?}",
             case.file_name().unwrap().to_string_lossy(),
             result.as_ref().map_or_else(|error| format!("error:{error}"), |_| "ok".into()),
             before.state.map_or(0, |state| state.checkpoint.pending),
             after.state.map_or(0, |state| state.checkpoint.pending),
-            u8::from(flags & (VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED) == VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED),
+            u8::from(
+                flags & (VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED) == VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED
+            ),
             errors
         );
     }

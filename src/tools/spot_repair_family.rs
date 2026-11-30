@@ -1,59 +1,28 @@
 //! Module: recovery_io::spot_repair::family
-//! Purpose: Edit one record family as untfs.dll's NTFS_FILE_RECORD_SEGMENT does
-//!     during spot repair: attributes go to the base, an extension with room or
-//!     a newly allocated extension record; the attribute list is kept in memory
-//!     and saved resident, nonresident, or after moving base attributes out;
-//!     a nonresident stream is stored as pieces that each fit an empty record.
-//!     $MFT's own family follows NTFS_ATTRIBUTE::InsertMftDataIntoFile, and a
-//!     full MFT grows as NTFS_MASTER_FILE_TABLE::Extend grows it.
+//! Purpose: Edit validated record families and publish their allocation changes.
 //! Created: 2026-11-30
-//! Architecture: Child of spot_repair. A handler opens a family, edits it here
-//!     (or in place, for edits that keep every attribute where it is) and
-//!     stages it with Family::stage, which also stages new MFT records and the
-//!     list's own clusters; the returned Effects publish the volume bitmap
-//!     after the handler commits, then write a pending MFT growth the way
-//!     NTFS_MFT_FILE::Flush does at the end of a Windows run. Mirrors
-//!     InsertAttributeRecord (180022630), InsertExternalAttributeRecord
-//!     (1800229f0), CreateAttributeList (18001fd08),
-//!     NTFS_ATTRIBUTE_LIST::AddEntry/FindEntry (18000c3b4, 18000cbb4),
-//!     SaveAttributeList (180025104), NTFS_ATTRIBUTE::InsertIntoFile
-//!     (180007850) and InsertMftDataIntoFile (180007c68) with
-//!     PartitionExtentList (18000879c) and CreateNonresidentRecord (1800139e0),
-//!     MftMakeNonResident (180023340), MftEvictFromBaseRecord (180023158),
-//!     PurgeAttribute (1800234c4), AllocateFileRecordSegment (180047950) with
-//!     NTFS_MASTER_FILE_TABLE::Extend (180047c00), NTFS_ATTRIBUTE::Resize
-//!     (180009900), NTFS_EXTENT_LIST::Resize (18001b970), NTFS_BITMAP::Resize
-//!     and AllocateClusters (18004a7ac, 18004a000),
-//!     NTFS_FILE_RECORD_SEGMENT::Create (18001fb38), Flush (180021cc0) with
-//!     ReInitializeGenericSystemFrs (180024c7c), and NTFS_MFT_FILE::Flush
-//!     (180048330).
+//! Architecture: Spot handlers stage family edits through shared record encoders.
+//! Context owns allocation and pending-growth state; durable RepairPlan publication
+//! remains the responsibility of recovery_io.
 
 use super::*;
+use ntfs_rs::allocation::fitting_run_prefix as partition;
 use ntfs_rs::bytes::u32_at;
 use ntfs_rs::mft::attribute_layout as af;
 use ntfs_rs::mft::{
     record_layout, MftRecord as Mft, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_STANDARD_INFORMATION,
 };
 use ntfs_rs::record_edit as e;
+use ntfs_rs::record_edit::attribute_room as empty_record_room;
 use ntfs_rs::runlist::{DataRuns, Extent};
-use std::cell::{Cell, RefCell};
-use std::cmp::Ordering;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Physical records of one family: reference -> (image as read, edited image).
 pub(super) type Members = BTreeMap<u64, (Vec<u8>, Vec<u8>)>;
 
-/// InsertAttributeRecord keeps this much of $MFT's base record free for
-/// anything but its attribute list.
-const MFT_BASE_RESERVE: usize = 0x73;
-/// InsertMftDataIntoFile keeps this much of $MFT's base record free when it
-/// sizes the first piece of $MFT's $DATA.
-const MFT_DATA_RESERVE: usize = 0xb8;
-/// AllocateFileRecordSegment grows a full MFT by this many records.
-const MFT_GROWTH_RECORDS: u64 = 8;
-/// CreateNonresidentRecord's header without and with the compressed size.
-const NONRESIDENT_HEADER: usize = 0x40;
-const COMPRESSED_HEADER: usize = 0x48;
+use ntfs_rs::attrlist::FAMILY_LIST_RESERVE_BYTES as MFT_BASE_RESERVE;
+const MFT_DATA_RESERVE: usize = MFT_BASE_RESERVE + af::EXTENDED_HEADER_BYTES;
 /// Attribute flags that give a nonresident record its compressed size.
 const COMPRESSED_FLAGS: u16 = 0x80ff;
 /// The resident "indexed" flag; such an attribute in a base counts a link.
@@ -71,12 +40,6 @@ const NTFS_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 const STANDARD_TIMES: usize = 4;
 const STANDARD_ATTRIBUTES_OFFSET: usize = 0x20;
 const TIME_BYTES: usize = 8;
-/// The attribute list allocation NTFS_ATTRIBUTE::Resize never changes.
-const FULL_LIST_BYTES: u64 = 0x40000;
-/// NTFS_MFT_FILE::Flush runs at the end of every Windows spot run store
-/// $MFT's bitmap and $DATA again this many times (attribute ids 20/21 come
-/// back as 26/27 in every Windows run).
-const TABLE_FLUSH_PASSES: usize = 3;
 /// A resident attribute's value offset field.
 const RESIDENT_VALUE_OFFSET: usize = 0x14;
 /// DUPLICATED_INFORMATION in a FILE_NAME value: times, sizes, attributes,
@@ -126,98 +89,25 @@ struct Growth {
     clusters: Vec<(u64, u64)>,
 }
 
-thread_local! {
-    /// AllocateFileRecordSegment's next-record hint (DAT_1800a2fa8, zero in
-    /// the image), which lives for one chkdsk process; run() resets it.
-    static MFT_HINT: Cell<u64> = const { Cell::new(0) };
-    /// The volume bitmap's allocation cursor (NTFS_BITMAP+0x28), used when
-    /// AllocateClusters is given no hint.
-    static VOLUME_CURSOR: Cell<u64> = const { Cell::new(0) };
-    static PENDING: RefCell<Option<Growth>> = const { RefCell::new(None) };
-    /// Set while a growth is written: the write is not started again from
-    /// within itself (a growth then is written by the same flush).
-    static FLUSHING: Cell<bool> = const { Cell::new(false) };
+/// Allocation state belongs to one repair context, never to a worker thread.
+#[derive(Clone, Default)]
+pub(super) struct AllocationState {
+    volume_cursor: u64,
+    pending: Option<Growth>,
 }
 
-/// Reset the per-run allocator state (one chkdsk process).
-pub(super) fn reset_mft_hint() {
-    MFT_HINT.with(|hint| hint.set(0));
-    VOLUME_CURSOR.with(|cursor| cursor.set(0));
-    PENDING.with(|pending| *pending.borrow_mut() = None);
-    FLUSHING.with(|flag| flag.set(false));
+pub(super) type Allocation = Rc<RefCell<AllocationState>>;
+
+pub(super) fn has_pending(state: &Allocation) -> bool {
+    state.borrow().pending.is_some()
 }
 
-/// Drop an MFT growth no Effects published (its command failed); true when
-/// there was one.
-pub(super) fn discard_growth() -> bool {
-    PENDING.with(|pending| pending.borrow_mut().take()).is_some()
-}
-
-fn pending() -> Option<Growth> {
-    PENDING.with(|pending| pending.borrow().clone())
-}
-
-fn set_pending(growth: Growth) {
-    PENDING.with(|pending| *pending.borrow_mut() = Some(growth));
+fn pending(state: &Allocation) -> Option<Growth> {
+    state.borrow().pending.clone()
 }
 
 fn align(value: usize) -> usize {
     value.next_multiple_of(RECORD_ALIGNMENT)
-}
-
-/// The largest attribute record an empty FILE record holds, as
-/// NTFS_ATTRIBUTE::InsertIntoFile sizes its buffer: the record less its
-/// update sequence array header and the end marker.
-fn empty_record_room(record_bytes: usize) -> usize {
-    let header = (((record_bytes >> 9) * 2 + 0x39) & !7) + RECORD_ALIGNMENT;
-    record_bytes.saturating_sub(header)
-}
-
-/// Mapping-pair bytes (header, length, delta) of each run when the runs are
-/// encoded on their own: the first delta is absolute, holes carry none.
-fn pair_sizes(runs: &[Extent]) -> io::Result<Vec<usize>> {
-    let width = |value: i64| {
-        let magnitude = if value < 0 { !value } else { value };
-        (i64::BITS + 1 - magnitude.leading_zeros()).div_ceil(u8::BITS) as usize
-    };
-    let mut previous = 0_i64;
-    let mut sizes = Vec::with_capacity(runs.len());
-    for run in runs {
-        let length = i64::try_from(run.len).map_err(|_| reject("run length overflow"))?;
-        let delta = match run.lcn {
-            Some(lcn) => {
-                let lcn = i64::try_from(lcn).map_err(|_| reject("run position overflow"))?;
-                let delta = lcn - previous;
-                previous = lcn;
-                width(delta)
-            }
-            None => 0,
-        };
-        sizes.push(1 + width(length) + delta);
-    }
-    Ok(sizes)
-}
-
-/// How many leading runs' mapping pairs and their terminator fit `room`.
-fn partition(runs: &[Extent], room: usize) -> io::Result<usize> {
-    let sizes = pair_sizes(runs)?;
-    let (mut count, mut used) = (0, 0);
-    while count < runs.len() && used + sizes[count] + 1 <= room {
-        used += sizes[count];
-        count += 1;
-    }
-    Ok(count)
-}
-
-/// PartitionExtentList on what is left after a piece. Its extent list (an
-/// MCB) starts with an implied hole up to the remainder's first VCN, so when
-/// the remainder starts with a mapped run the pair count PartitionExtentList
-/// finds names one extent less: the piece takes one run fewer unless every
-/// run fits.
-fn partition_rest(runs: &[Extent], room: usize) -> io::Result<usize> {
-    let count = partition(runs, room)?;
-    let mapped_head = runs.first().is_some_and(|run| run.lcn.is_some());
-    Ok(if count < runs.len() && mapped_head { count.saturating_sub(1) } else { count })
 }
 
 /// The runs as an NTFS_EXTENT_LIST (an MCB) holds them: adjacent holes and
@@ -248,17 +138,6 @@ fn runs_of(attribute: ntfs_rs::mft::Attribute<'_>) -> io::Result<Vec<Extent>> {
 
 fn end_vcn(runs: &[Extent]) -> u64 {
     runs.last().map_or(0, |run| run.vcn + run.len)
-}
-
-/// NtfsUpcaseCompare with case folding: unit by unit through $UpCase, then
-/// the shorter name first.
-fn upcase_compare(upcase: &[u8], a: &[u8], b: &[u8]) -> Ordering {
-    let fold = |name: &[u8]| -> Vec<u16> {
-        name.chunks_exact(2)
-            .map(|unit| ntfs_rs::upcase::fold_unit(upcase, u16::from_le_bytes([unit[0], unit[1]])))
-            .collect()
-    };
-    fold(a).cmp(&fold(b))
 }
 
 /// Stage `after` at stream byte `offset` through the stream's mapping.
@@ -350,13 +229,18 @@ pub(super) struct Effects {
 }
 
 impl Effects {
-    pub(super) fn publish(self, context: &mut Context<'_>) -> io::Result<()> {
+    fn publish_allocations(self, context: &mut Context<'_>) -> io::Result<()> {
         for (lcn, count) in self.claimed {
             super::records::set_clusters(context, lcn, count, true)?;
         }
         for (lcn, count) in self.released {
             super::records::set_clusters(context, lcn, count, false)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn publish(self, context: &mut Context<'_>) -> io::Result<()> {
+        self.publish_allocations(context)?;
         flush_table(context)
     }
 }
@@ -364,6 +248,7 @@ impl Effects {
 /// One family being edited: its physical records, its attribute list as
 /// NTFS_ATTRIBUTE_LIST holds it, and the records and clusters it takes.
 pub(super) struct Family {
+    allocation: Allocation,
     pub(super) reference: u64,
     pub(super) map: Members,
     /// None when the family has no list (and needs none yet).
@@ -384,13 +269,23 @@ pub(super) struct Family {
 }
 
 impl Family {
-    pub(super) fn load<R: ReadAt>(volume: &mut Volume<R>, mft: &Mft<'_>, number: u64) -> io::Result<Self> {
+    pub(super) fn load<R: ReadAt>(
+        allocation: Allocation,
+        volume: &mut Volume<R>,
+        mft: &Mft<'_>,
+        number: u64,
+    ) -> io::Result<Self> {
         let family = RepairFamily::load(volume, mft, number)?;
-        Self::open(volume, family.reference, family.members)
+        Self::open(allocation, volume, family.reference, family.members)
     }
 
     /// Take a loaded family's records and read its attribute list.
-    pub(super) fn open<R: ReadAt>(volume: &mut Volume<R>, reference: u64, map: Members) -> io::Result<Self> {
+    pub(super) fn open<R: ReadAt>(
+        allocation: Allocation,
+        volume: &mut Volume<R>,
+        reference: u64,
+        map: Members,
+    ) -> io::Result<Self> {
         let (list, list_runs) = {
             let base = &map.get(&reference).ok_or_else(|| reject("family base is missing"))?.1;
             match Mft::from_decoded(base)?
@@ -429,6 +324,7 @@ impl Family {
             }
         };
         Ok(Self {
+            allocation,
             reference,
             map,
             list,
@@ -470,7 +366,7 @@ impl Family {
     /// pending growth's.
     fn unavailable(&self) -> Vec<(u64, u64)> {
         let mut blocked = self.blocked.clone();
-        if let Some(growth) = pending() {
+        if let Some(growth) = pending(&self.allocation) {
             blocked.extend_from_slice(&growth.clusters);
         }
         blocked
@@ -578,25 +474,20 @@ impl Family {
     fn add_entry(&mut self, entry: Entry) -> io::Result<()> {
         let upcase = self.upcase.clone();
         let list = self.list.as_mut().ok_or_else(|| reject("family has no attribute list"))?;
-        let mut at = 0;
-        while at < list.len() && list[at].kind < entry.kind {
-            at += 1;
-        }
-        while at < list.len() && list[at].kind == entry.kind {
-            let order = match &upcase {
-                Some(table) => upcase_compare(table, &entry.name, &list[at].name),
-                None if entry.name.is_empty() && list[at].name.is_empty() => Ordering::Equal,
-                None => return Err(reject("attribute list order needs $UpCase")),
-            };
-            if order != Ordering::Greater {
-                break;
+        fn key(entry: &Entry) -> ntfs_rs::attrlist::ListEntry<'_> {
+            ntfs_rs::attrlist::ListEntry {
+                kind: entry.kind,
+                first_vcn: entry.vcn,
+                file_reference: entry.reference,
+                attribute_id: entry.id,
+                name_utf16le: &entry.name,
             }
-            at += 1;
         }
-        while at < list.len() && list[at].kind == entry.kind && list[at].name == entry.name && list[at].vcn < entry.vcn
-        {
-            at += 1;
+        if upcase.is_none() && (entry.name.len() != 0 || list.iter().any(|item| !item.name.is_empty())) {
+            return Err(reject("attribute list order needs $UpCase"));
         }
+        let upcase = upcase.as_deref().unwrap_or(&[]);
+        let at = list.partition_point(|current| key(current).compare(&key(&entry), upcase).is_lt());
         list.insert(at, entry);
         self.list_changed = true;
         Ok(())
@@ -722,13 +613,9 @@ impl Family {
         }
         self.external(volume, mft, attribute)
     }
-
-    /// InsertExternalAttributeRecord: a list is created if there is none, the
-    /// first set-up child with room takes the attribute, else a new extension
-    /// record does; the list gains its entry. In $MFT's family a $DATA record
-    /// goes only to an empty child that the pieces before it map (record 15
-    /// first), and other attributes never to record 15 or a child with
-    /// $DATA.
+    /// Use an existing extension or reserve one. Table mapping continuations
+    /// must remain reachable through their earlier segments, and foreign
+    /// system records retain their existing owners.
     fn external<R: ReadAt>(
         &mut self,
         volume: &mut Volume<R>,
@@ -824,29 +711,21 @@ impl Family {
     /// (in use on disk, taken by this edit, or taken from a pending growth).
     fn table_slots<R: ReadAt>(&self, volume: &mut Volume<R>, mft: &Mft<'_>) -> io::Result<u64> {
         let record = u64::from(volume.boot.record_bytes);
-        Ok(match pending() {
+        Ok(match pending(&self.allocation) {
             Some(growth) => growth.data.data / record,
             None => mft.stream(ATTR_DATA, &[])?.initialized_size()? / record,
         })
     }
-
-    /// NTFS_BITMAP::AllocateClusters on the MFT bitmap for one record: the
-    /// first free record from the hint, else the last free one below it.
-    fn take<R: ReadAt>(
-        &self,
-        volume: &mut Volume<R>,
-        mft: &Mft<'_>,
-        hint: u64,
-        held: Option<u64>,
-    ) -> io::Result<Option<u64>> {
+    /// Find a free slot within the requested record domain, including staged growth.
+    fn take<R: ReadAt>(&self, volume: &mut Volume<R>, mft: &Mft<'_>, hint: u64) -> io::Result<Option<u64>> {
         let record = u64::from(volume.boot.record_bytes);
         let bitmap = mft.stream(ATTR_BITMAP, &[])?;
-        let growth = pending();
+        let growth = pending(&self.allocation);
         let disk_slots = mft.stream(ATTR_DATA, &[])?.initialized_size()? / record;
         let slots = self.table_slots(volume, mft)?;
         let mut cache = (u64::MAX, [0; BITMAP_CACHE_BYTES]);
         let mut free = |number: u64| -> io::Result<bool> {
-            if Some(number) == held || self.created.contains(&number) {
+            if self.created.contains(&number) {
                 return Ok(false);
             }
             match &growth {
@@ -854,13 +733,7 @@ impl Family {
                 _ => Ok(!bitmap_bit(volume, bitmap, number, disk_slots, &mut cache)?),
             }
         };
-        let hint = if slots < hint + 1 { slots / 2 } else { hint };
         for number in hint..slots {
-            if free(number)? {
-                return Ok(Some(number));
-            }
-        }
-        for number in (1..=hint.min(slots.saturating_sub(1))).rev() {
             if free(number)? {
                 return Ok(Some(number));
             }
@@ -872,80 +745,50 @@ impl Family {
     /// when it lies there.
     fn claim_number(&mut self, number: u64) {
         self.created.push(number);
-        PENDING.with(|pending| {
-            if let Some(growth) = pending.borrow_mut().as_mut() {
+        {
+            if let Some(growth) = self.allocation.borrow_mut().pending.as_mut() {
                 if number >= growth.old_slots && !growth.taken.contains(&number) {
                     growth.taken.push(number);
                 }
             }
-        });
+        }
     }
 
     /// NTFS_BITMAP::SetFree of a record this edit took and no longer uses.
     fn release_number(&mut self, number: u64) {
         self.created.retain(|&taken| taken != number);
-        PENDING.with(|pending| {
-            if let Some(growth) = pending.borrow_mut().as_mut() {
+        {
+            if let Some(growth) = self.allocation.borrow_mut().pending.as_mut() {
                 growth.taken.retain(|&taken| taken != number);
             }
-        });
-    }
-
-    /// AllocateFileRecordSegment: the lowest free record from 1 is held while
-    /// the record is taken from the hint (a cluster's worth of records at
-    /// first, then the last record taken), forward and then backward. With
-    /// none free the MFT grows by eight records (Extend) and the search runs
-    /// again.
-    fn allocate_number<R: ReadAt>(&mut self, volume: &mut Volume<R>, mft: &Mft<'_>) -> io::Result<u64> {
-        let record = u64::from(volume.boot.record_bytes);
-        let cluster = u64::from(volume.boot.cluster_bytes);
-        let mut hint = MFT_HINT.with(Cell::get);
-        if record * hint < cluster {
-            hint = cluster / record;
         }
-        let held = match self.take(volume, mft, 1, None)? {
-            Some(held) => held,
-            None => {
-                self.extend(volume, mft)?;
-                match self.take(volume, mft, 1, None)? {
-                    Some(held) => held,
-                    None => return give_up("the grown MFT has no free record"),
-                }
-            }
-        };
-        let number = match self.take(volume, mft, hint, Some(held))? {
+    }
+    /// Allocate a free user slot, growing the table only when needed.
+    fn allocate_number<R: ReadAt>(&mut self, volume: &mut Volume<R>, mft: &Mft<'_>) -> io::Result<u64> {
+        let first = ntfs_rs::mft_growth::FIRST_USER_RECORD;
+        let number = match self.take(volume, mft, first)? {
             Some(number) => number,
             None => {
                 self.extend(volume, mft)?;
-                match self.take(volume, mft, hint, Some(held))? {
-                    Some(number) => number,
-                    None => return give_up("the grown MFT has no free record"),
-                }
+                self.take(volume, mft, first)?.ok_or_else(|| reject("the grown MFT has no free user record"))?
             }
         };
-        MFT_HINT.with(|cell| cell.set(number));
         self.claim_number(number);
         Ok(number)
     }
-
-    /// AllocateFileRecordSegment for $MFT's own $DATA: the lowest free
-    /// record from 1, without the hint and without growing the MFT.
+    /// Prefer a reserved table-extension slot that bootstrap mappings can read.
     fn allocate_lowest<R: ReadAt>(&mut self, volume: &mut Volume<R>, mft: &Mft<'_>) -> io::Result<Option<u64>> {
-        let found = self.take(volume, mft, 1, None)?;
+        let found = self.take(volume, mft, ntfs_rs::mft_growth::FIRST_TABLE_EXTENSION)?;
         if let Some(number) = found {
             self.claim_number(number);
         }
         Ok(found)
     }
-
-    /// NTFS_MASTER_FILE_TABLE::Extend: $MFT's $DATA grows by eight records
-    /// (NTFS_ATTRIBUTE::Resize from its allocated size; NTFS_EXTENT_LIST::
-    /// Resize takes the clusters after its last one, else halves the request)
-    /// and is zero-filled to its new size (Fill); the bitmap grows with it.
+    /// Add the shared growth quantum and retain its unpublished allocation.
     fn extend<R: ReadAt>(&mut self, volume: &mut Volume<R>, mft: &Mft<'_>) -> io::Result<()> {
         let record = u64::from(volume.boot.record_bytes);
         let cluster = u64::from(volume.boot.cluster_bytes);
-        let mut growth = match pending() {
+        let mut growth = match pending(&self.allocation) {
             Some(growth) => growth,
             None => {
                 let data = mft.stream(ATTR_DATA, &[])?;
@@ -972,7 +815,7 @@ impl Family {
             }
         };
         let have = end_vcn(&growth.data.runs);
-        let size = have * cluster + MFT_GROWTH_RECORDS * record;
+        let size = have * cluster + ntfs_rs::mft_growth::GROWTH_RECORDS * record;
         let want = size.div_ceil(cluster);
         let taken = self.grow_runs(volume, mft, &mut growth.data.runs, want)?;
         growth.clusters.extend_from_slice(&taken);
@@ -984,7 +827,7 @@ impl Family {
             size / record,
             growth.data.runs.iter().map(|run| (run.lcn, run.len)).collect::<Vec<_>>()
         );
-        set_pending(growth);
+        self.allocation.borrow_mut().pending = Some(growth);
         Ok(())
     }
 
@@ -1007,7 +850,7 @@ impl Family {
             Ok(blocked.iter().any(|&(start, length)| start <= lcn && lcn < start + length)
                 || bitmap_bit(volume, bitmap, lcn, total, &mut cache)?)
         };
-        let mut hint = if hint == 0 { VOLUME_CURSOR.with(Cell::get) } else { hint };
+        let mut hint = if hint == 0 { self.allocation.borrow().volume_cursor } else { hint };
         if total < hint + count {
             hint = total / 2;
         }
@@ -1017,7 +860,7 @@ impl Family {
             lcn += 1;
         }
         if run == count {
-            VOLUME_CURSOR.with(|cursor| cursor.set(lcn));
+            self.allocation.borrow_mut().volume_cursor = lcn;
             return Ok(Some(lcn - count));
         }
         let (mut needed, mut lcn) = (count, hint + count - 1);
@@ -1028,7 +871,7 @@ impl Family {
             needed = if used(lcn)? { count } else { needed - 1 };
             lcn -= 1;
         }
-        VOLUME_CURSOR.with(|cursor| cursor.set(0));
+        self.allocation.borrow_mut().volume_cursor = 0;
         Ok(Some(lcn + 1))
     }
 
@@ -1037,7 +880,7 @@ impl Family {
     fn read_slot<R: ReadAt>(&self, volume: &mut Volume<R>, mft: &Mft<'_>, number: u64) -> io::Result<Vec<u8>> {
         let record = u64::from(volume.boot.record_bytes);
         let mut image = vec![0; record as usize];
-        match pending() {
+        match pending(&self.allocation) {
             Some(growth) if number * record >= growth.old_bytes => {
                 read_mapped(volume, &growth.data.runs, number * record, &mut image)?
             }
@@ -1049,6 +892,7 @@ impl Family {
     /// Stage a record write where the record lives (a pending growth's
     /// mapping past the old one; records 0-3 are mirrored).
     fn patch_record<R: ReadAt>(
+        allocation: &Allocation,
         volume: &mut Volume<R>,
         mft: &Mft<'_>,
         number: u64,
@@ -1057,18 +901,14 @@ impl Family {
         staged: &mut RepairPlan,
     ) -> io::Result<()> {
         let record = u64::from(volume.boot.record_bytes);
-        match pending() {
+        match pending(allocation) {
             Some(growth) if number * record >= growth.old_bytes => {
                 stage_mapped(volume, &growth.data.runs, number * record, after, staged)
             }
             _ => repair_record_patch(volume, mft.stream(ATTR_DATA, &[])?, number, before, after, staged),
         }
     }
-
-    /// A new extension record as NTFS_FILE_RECORD_SEGMENT::Create lays it
-    /// out (sequence number = record number, at least 1), owned by the base.
-    /// Record 15 is overwritten as Windows does; it may only hold the
-    /// generic system layout.
+    /// Format an owned extension record and retain its original physical preimage.
     fn new_record<R: ReadAt>(&mut self, volume: &mut Volume<R>, mft: &Mft<'_>, number: u64) -> io::Result<u64> {
         let before = self.read_slot(volume, mft, number)?;
         if number == MFT_DATA_EXTENSION {
@@ -1080,12 +920,8 @@ impl Family {
             }
         }
         let mut after = vec![0; before.len()];
-        e::format_empty(&mut after, number)?;
-        let sequence = if number > 1 { number as u16 } else { 1 };
-        e::p16(&mut after, record_layout::SEQUENCE_OFFSET, sequence)?;
-        e::p16(&mut after, record_layout::FLAGS_OFFSET, record_layout::IN_USE)?;
-        e::p64(&mut after, record_layout::BASE_REFERENCE_OFFSET, self.reference)?;
-        e::p16(&mut after, record_layout::NUMBER_HIGH_OFFSET, (number >> 32) as u16)?;
+        let sequence = (number as u16).max(1);
+        e::format_extension(&mut after, number, self.reference, sequence)?;
         let reference = number | (u64::from(sequence) << 48);
         self.map.insert(reference, (before, after));
         println!(
@@ -1150,13 +986,10 @@ impl Family {
         self.purge(u32_at(attribute, 0)?, e::attr_name(attribute, 0)?)?;
         self.insert(volume, mft, attribute)
     }
-
-    /// Room for mapping pairs in a piece of `stream` in an empty record.
+    /// Available mapping bytes after the shared header and UTF-16 name.
     fn piece_room<R: ReadAt>(volume: &Volume<R>, stream: &Stream) -> io::Result<usize> {
-        let header = if stream.flags & COMPRESSED_FLAGS != 0 { COMPRESSED_HEADER } else { NONRESIDENT_HEADER };
-        // Windows rounds the name's length in characters, not bytes.
         empty_record_room(volume.boot.record_bytes as usize)
-            .checked_sub(header + align(stream.name.len() / 2))
+            .checked_sub(align(af::EXTENDED_HEADER_BYTES + stream.name.len()))
             .ok_or_else(|| reject("record too small for a nonresident attribute"))
     }
 
@@ -1179,7 +1012,7 @@ impl Family {
         let mut remaining = &runs[..];
         let mut pieces = 0;
         loop {
-            let count = if pieces == 0 { partition(remaining, room)? } else { partition_rest(remaining, room)? };
+            let count = if pieces == 0 { partition(remaining, room)? } else { partition(remaining, room)? };
             if count == 0 && !remaining.is_empty() {
                 return give_up("a mapping pair does not fit an empty record");
             }
@@ -1209,13 +1042,8 @@ impl Family {
         }
         Ok(())
     }
-
-    /// NTFS_ATTRIBUTE::InsertMftDataIntoFile: the first piece is sized to the
-    /// base record's free space less 0xB8 bytes, the rest to an empty record;
-    /// a piece that finds no record (InsertExternalAttributeRecord's $MFT
-    /// rules) makes Windows purge the stream and retry after making the list
-    /// nonresident (MftMakeNonResident 0x20), then the bitmap (0xB0), then
-    /// after evicting the bitmap from the base (MftEvictFromBaseRecord).
+    /// Keep the first table mapping in its base record. If it cannot fit,
+    /// externalize list/bitmap storage before relocating the bitmap descriptor.
     fn store_table_data<R: ReadAt>(
         &mut self,
         volume: &mut Volume<R>,
@@ -1271,7 +1099,7 @@ impl Family {
         let mut remaining = &runs[..];
         let mut pieces = 0;
         loop {
-            let count = if pieces == 0 { partition(remaining, first)? } else { partition_rest(remaining, later)? };
+            let count = if pieces == 0 { partition(remaining, first)? } else { partition(remaining, later)? };
             if count == 0 && !remaining.is_empty() {
                 return give_up("a mapping pair of $MFT does not fit its record");
             }
@@ -1454,46 +1282,33 @@ impl Family {
         let slots = mft.stream(ATTR_DATA, &[])?.initialized_size()? / record;
         let mut cache = (u64::MAX, [0; BITMAP_CACHE_BYTES]);
         let mut free = 0;
-        for number in 1..slots {
+        for number in ntfs_rs::mft_growth::FIRST_USER_RECORD..slots {
             if !bitmap_bit(volume, bitmap, number, slots, &mut cache)? {
                 free += 1;
             }
         }
         Ok(free)
     }
-
-    /// CreateNonresidentRecord for one piece: name after the header, mapping
-    /// pairs after the name, every piece with the stream's sizes.
+    /// Encode a stream segment through the shared record builder.
     fn piece<R: ReadAt>(&self, volume: &Volume<R>, stream: &Stream, runs: &[Extent]) -> io::Result<Vec<u8>> {
-        let compressed = stream.flags & COMPRESSED_FLAGS != 0;
-        let header = if compressed { COMPRESSED_HEADER } else { NONRESIDENT_HEADER };
-        let (name_at, pairs_at) =
-            if stream.name.is_empty() { (0, header) } else { (header, align(header + stream.name.len())) };
         let first = runs.first().map_or(0, |run| run.vcn);
-        let clusters: u64 = runs.iter().map(|run| run.len).sum();
         let mut image = vec![0; empty_record_room(volume.boot.record_bytes as usize)];
-        let written = ntfs_rs::allocation::encode_runs_at(first, runs, &mut image[pairs_at..])?;
-        let length = align(pairs_at + written);
+        let length = e::build_nonresident_at(
+            stream.kind,
+            &stream.name,
+            runs,
+            first,
+            stream.allocated,
+            stream.data,
+            stream.initialized,
+            &mut image,
+        )?;
         image.truncate(length);
-        e::p32(&mut image, af::TYPE_OFFSET, stream.kind)?;
-        e::p32(&mut image, af::LENGTH_OFFSET, length as u32)?;
-        image[af::NONRESIDENT_OFFSET] = 1;
-        image[af::NAME_LENGTH_OFFSET] = (stream.name.len() / 2) as u8;
-        e::p16(&mut image, af::NAME_OFFSET_OFFSET, name_at as u16)?;
         e::p16(&mut image, af::FLAGS_OFFSET, stream.flags)?;
-        e::p64(&mut image, af::FIRST_VCN_OFFSET, first)?;
-        e::p64(&mut image, af::LAST_VCN_OFFSET, (first + clusters).wrapping_sub(1))?;
-        e::p16(&mut image, af::MAPPING_PAIRS_OFFSET, pairs_at as u16)?;
         image[af::COMPRESSION_UNIT_OFFSET] = stream.unit;
-        e::p64(&mut image, af::ALLOCATED_SIZE_OFFSET, stream.allocated)?;
-        e::p64(&mut image, af::DATA_SIZE_OFFSET, stream.data)?;
-        e::p64(&mut image, af::INITIALIZED_SIZE_OFFSET, stream.initialized)?;
-        if compressed {
+        if stream.flags & COMPRESSED_FLAGS != 0 {
             let mapped: u64 = runs.iter().filter(|run| run.lcn.is_some()).map(|run| run.len).sum();
             e::p64(&mut image, af::COMPRESSED_SIZE_OFFSET, mapped * u64::from(volume.boot.cluster_bytes))?;
-        }
-        if !stream.name.is_empty() {
-            image[name_at..name_at + stream.name.len()].copy_from_slice(&stream.name);
         }
         Ok(image)
     }
@@ -1582,9 +1397,7 @@ impl Family {
         self.blocked.push((lcn, count));
         self.effects.claimed.push((lcn, count));
     }
-
-    /// NTFS_ATTRIBUTE::Resize of the nonresident list to `bytes`: clusters
-    /// past the new allocation are released, missing ones appended.
+    /// Grow or release list clusters to match its current encoded length.
     fn resize_list<R: ReadAt>(
         &mut self,
         volume: &mut Volume<R>,
@@ -1595,12 +1408,6 @@ impl Family {
         let cluster = u64::from(volume.boot.cluster_bytes);
         let want = bytes.div_ceil(cluster);
         let have: u64 = runs.iter().map(|run| run.len).sum();
-        // NTFS_ATTRIBUTE::Resize keeps an attribute list allocated at the
-        // full 256 KiB (as the NTFS driver allocates $MFT's) and only sets
-        // its size.
-        if have * cluster == FULL_LIST_BYTES {
-            return Ok(());
-        }
         if want > have {
             self.grow_runs(volume, mft, runs, want)?;
         } else if want < have {
@@ -1831,7 +1638,7 @@ impl Family {
     ) -> io::Result<Staged> {
         let mut created = self.created.clone();
         let mut retired = Vec::new();
-        let growth = pending();
+        let growth = pending(&self.allocation);
         let table_bits = bits && self.is_table();
         for (member, (before, mut image)) in std::mem::take(&mut self.map) {
             let number = reference_number(member);
@@ -1866,7 +1673,7 @@ impl Family {
             }
             e::validate(&image)?;
             protect_mft_record(&mut image, volume.boot.bytes_per_sector)?;
-            Self::patch_record(volume, mft, number, &before, &image, staged)?;
+            Self::patch_record(&self.allocation, volume, mft, number, &before, &image, staged)?;
         }
         for (physical, after) in std::mem::take(&mut self.writes) {
             let mut before = vec![0; after.len()];
@@ -1879,7 +1686,8 @@ impl Family {
             if table_bits && (!to_set.is_empty() || !retired.is_empty()) {
                 let boot = volume.boot;
                 let (current_zero, patch_set, patch_clear) = {
-                    let mut current = Volume::new(PlannedImage { image: VolumeReader(volume), patches: &*staged }, boot)?;
+                    let mut current =
+                        Volume::new(PlannedImage { image: VolumeReader(volume), patches: &*staged }, boot)?;
                     let zero = checker::consistency::mft_image(&mut current)?;
                     let current_mft = Mft::from_decoded(&zero)?;
                     let record = u64::from(boot.record_bytes);
@@ -2015,15 +1823,8 @@ struct Staged {
     created: Vec<u64>,
     retired: Vec<u64>,
 }
-
-/// NTFS_FILE_RECORD_SEGMENT::Flush: QueryDuplicatedInformation, then
-/// UpdateFileNames without an index tree: every resident FILE_NAME of the
-/// family takes the $STANDARD_INFORMATION times and attributes (with the
-/// directory and view-index bits of the base record), the reparse tag or EA
-/// sizes, and QueryFileSizes' sizes: the unnamed $DATA's first record gives
-/// the data size and, as allocated size, the value rounded to 8 bytes when
-/// resident, its compressed-size field when compressed or sparse, else its
-/// allocated size. The parent's index entry is not touched.
+/// Refresh filename caches from validated standard information and DATA
+/// sizes; this does not change their names or parent identities.
 pub(super) fn refresh_duplicated<R: ReadAt>(volume: &mut Volume<R>, map: &mut Members, base: u64) -> io::Result<()> {
     if let Some(info) = duplicated(volume, map, base)? {
         write_duplicated(map, &info)?;
@@ -2200,13 +2001,14 @@ fn unprotect(block: &mut [u8], sector: usize) -> bool {
 /// duplicated information (in place: the key's order does not change); the
 /// root's own record is flushed too, refreshing its names.
 fn refresh_root_entry<R: ReadAt>(
+    allocation: Allocation,
     volume: &mut Volume<R>,
     mft: &Mft<'_>,
     info: &[u8; DUPLICATED_BYTES],
     staged: &mut RepairPlan,
 ) -> io::Result<()> {
     let i30: Vec<u8> = "$I30".encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let mut root = Family::load(volume, mft, system_record::ROOT)?;
+    let mut root = Family::load(allocation, volume, mft, system_record::ROOT)?;
     let Some((member, at)) = root.located(ATTR_INDEX_ROOT, &i30)? else {
         return Ok(());
     };
@@ -2245,142 +2047,14 @@ fn refresh_root_entry<R: ReadAt>(
     root.stage(volume, mft, staged)?;
     Ok(())
 }
-
-/// A family's records with attribute ids and the next-id counter zeroed:
-/// what a store that only renumbers attributes leaves unchanged.
-fn without_ids(map: &Members, edited: bool, sector: u16) -> io::Result<Vec<(u64, Vec<u8>)>> {
-    let mut out = Vec::new();
-    for (&member, (before, image)) in map {
-        let mut copy = if edited { image.clone() } else { before.clone() };
-        if !edited && Mft::parse(&mut copy, sector).is_err() {
-            return Ok(Vec::new());
-        }
-        let offsets: Vec<usize> =
-            Mft::from_decoded(&copy)?.attributes().filter_map(|a| a.ok()).map(|a| a.record_offset()).collect();
-        for at in offsets {
-            e::p16(&mut copy, at + af::ID_OFFSET, 0)?;
-        }
-        e::p16(&mut copy, record_layout::NEXT_ATTRIBUTE_ID_OFFSET, 0)?;
-        out.push((member, copy));
-    }
-    Ok(out)
-}
-
-/// NTFS_MFT_FILE::Flush at the end of the run (SpotFixVerify calls it before
-/// and after writing its log file). Every pass writes $MFT's bitmap
-/// (NTFS_BITMAP::Write: the attribute is resized to the bitmap, one bit per
-/// record rounded to 8 bytes, freeing clusters past it, and stored again with
-/// InsertIntoFile), then its $DATA (InsertMftDataIntoFile), then saves the
-/// list; $MFT's names take its duplicated information (UpdateFileNames) and
-/// so does its root index entry, and the root's record is flushed. Nothing
-/// is written when the passes would only renumber attribute ids, as they do
-/// on a base with room; on a crowded base an attribute can move, as a later
-/// pass finds the list saved where the bitmap was. If a pass allocates an
-/// extension record on a full MFT and triggers Extend (once or repeatedly),
-/// the pass re-runs with the new size until $MFT's $DATA keeps its size,
-/// then finalizes the grown bitmap and zeroed slots just like flush_growth.
-pub(super) fn settle_table(context: &mut Context<'_>) -> io::Result<()> {
-    let was_flushing = FLUSHING.with(Cell::get);
-    FLUSHING.with(|flag| flag.set(true));
-    let result = settle_table_inner(context);
-    FLUSHING.with(|flag| flag.set(was_flushing));
-    PENDING.with(|pending| *pending.borrow_mut() = None);
-    result
-}
-
-fn settle_table_inner(context: &mut Context<'_>) -> io::Result<()> {
-    let mut staged = context.staging()?;
-    let (staged_table, grew, changed) = {
-        let mut volume = context.volume()?;
-        let zero = checker::consistency::mft_image(&mut volume)?;
-        let mft = Mft::from_decoded(&zero)?;
-        let record = u64::from(volume.boot.record_bytes);
-        let mut table = Family::load(&mut volume, &mft, system_record::MFT)?;
-        let sector = volume.boot.bytes_per_sector;
-        let before = without_ids(&table.map, false, sector)?;
-        let mut settled = true;
-        for _ in 0..TABLE_FLUSH_PASSES {
-            let mut pass_data = match pending() {
-                Some(growth) => growth.data,
-                None => match table.stream(ATTR_DATA, &[])? {
-                    Some((data, _)) => data,
-                    None => {
-                        settled = false;
-                        break;
-                    }
-                },
-            };
-            if table.located(ATTR_BITMAP, &[])?.is_none() {
-                settled = false;
-                break;
-            }
-            loop {
-                let bytes = (pass_data.data / record).div_ceil(8).next_multiple_of(8);
-                table.resize_table_bitmap(&mut volume, &mft, bytes, false)?;
-                if let Some(growth) = pending() {
-                    if growth.data.data != pass_data.data {
-                        pass_data = growth.data;
-                        println!("spotfix_mft_flush regrown records={}", pass_data.data / record);
-                        continue;
-                    }
-                }
-                table.store_table_data(&mut volume, &mft, &pass_data)?;
-                table.save_list(&mut volume, &mft)?;
-                match pending() {
-                    Some(growth) if growth.data.data != pass_data.data => {
-                        pass_data = growth.data;
-                        println!("spotfix_mft_flush regrown records={}", pass_data.data / record);
-                    }
-                    _ => break,
-                }
-            }
-        }
-        let base = table.reference;
-        refresh_duplicated(&mut volume, &mut table.map, base)?;
-        let info = duplicated(&mut volume, &table.map, base)?;
-        let grew = pending().is_some();
-        let changed = grew || (settled && without_ids(&table.map, true, sector)? != before);
-        let staged_table = if changed {
-            println!(
-                "spotfix_table_settle records={:?}",
-                table.map.keys().map(|&m| reference_number(m)).collect::<Vec<_>>()
-            );
-            table.stage_members(&mut volume, &mft, &mut staged, !grew)?
-        } else {
-            Staged { effects: Effects::default(), created: Vec::new(), retired: Vec::new() }
-        };
-        if !grew {
-            if let Some(info) = info {
-                refresh_root_entry(&mut volume, &mft, &info, &mut staged)?;
-            }
-        }
-        (staged_table, grew, changed)
-    };
-    context.commit(staged)?;
-    if changed {
-        context.touched.records.insert(system_record::MFT);
-    }
-    if grew {
-        finalize_growth(context, staged_table.effects, &staged_table.created, &staged_table.retired)
-    } else {
-        staged_table.effects.publish(context)
-    }
-}
-
-/// NTFS_MFT_FILE::Flush for a pending growth: $MFT's bitmap is resized
-/// (NTFS_BITMAP::Write, InsertIntoFile when its size changed), its $DATA is
-/// stored (InsertMftDataIntoFile) and its records flushed; then the bitmap's
-/// bytes are written with every record taken from the grown part, and the
-/// grown records nobody took are zero (Extend's Fill).
-fn flush_table(context: &mut Context<'_>) -> io::Result<()> {
-    if FLUSHING.with(Cell::get) || pending().is_none() {
+/// Publish pending table growth; a context without growth requires no rewrite.
+pub(super) fn flush_table(context: &mut Context<'_>) -> io::Result<()> {
+    if !has_pending(&context.allocation) {
         return Ok(());
     }
-    FLUSHING.with(|flag| flag.set(true));
-    let result = flush_growth(context);
-    FLUSHING.with(|flag| flag.set(false));
-    PENDING.with(|pending| *pending.borrow_mut() = None);
-    result
+    flush_growth(context)?;
+    context.allocation.borrow_mut().pending = None;
+    Ok(())
 }
 
 fn flush_growth(context: &mut Context<'_>) -> io::Result<()> {
@@ -2394,26 +2068,35 @@ fn flush_growth(context: &mut Context<'_>) -> io::Result<()> {
         let mut volume = context.volume()?;
         let zero = checker::consistency::mft_image(&mut volume)?;
         let mft = Mft::from_decoded(&zero)?;
-        let mut table = Family::load(&mut volume, &mft, system_record::MFT)?;
+        let mut table = Family::load(context.allocation.clone(), &mut volume, &mft, system_record::MFT)?;
         loop {
-            let growth = pending().unwrap();
-            let bytes = (growth.data.data / record).div_ceil(8).next_multiple_of(8);
+            let growth = pending(&context.allocation).unwrap();
+            let bytes = ntfs_rs::mft_growth::bitmap_bytes(growth.data.data / record);
             let later_bitmap = table.resize_table_bitmap(&mut volume, &mft, bytes, true)?;
-            if pending().unwrap().data.data != growth.data.data {
-                println!("spotfix_mft_flush regrown records={}", pending().unwrap().data.data / record);
+            if pending(&context.allocation).unwrap().data.data != growth.data.data {
+                println!(
+                    "spotfix_mft_flush regrown records={}",
+                    pending(&context.allocation).unwrap().data.data / record
+                );
                 continue;
             }
             table.store_table_data(&mut volume, &mft, &growth.data)?;
             table.save_list(&mut volume, &mft)?;
-            if pending().unwrap().data.data != growth.data.data {
-                println!("spotfix_mft_flush regrown records={}", pending().unwrap().data.data / record);
+            if pending(&context.allocation).unwrap().data.data != growth.data.data {
+                println!(
+                    "spotfix_mft_flush regrown records={}",
+                    pending(&context.allocation).unwrap().data.data / record
+                );
                 continue;
             }
             if let Some(stream) = later_bitmap {
                 table.store_stream(&mut volume, &mft, &stream)?;
                 table.save_list(&mut volume, &mft)?;
-                if pending().unwrap().data.data != growth.data.data {
-                    println!("spotfix_mft_flush regrown records={}", pending().unwrap().data.data / record);
+                if pending(&context.allocation).unwrap().data.data != growth.data.data {
+                    println!(
+                        "spotfix_mft_flush regrown records={}",
+                        pending(&context.allocation).unwrap().data.data / record
+                    );
                     continue;
                 }
             }
@@ -2438,9 +2121,9 @@ fn finalize_growth(
     table_retired: &[u64],
 ) -> io::Result<()> {
     let record = u64::from(context.boot.record_bytes);
-    let growth = pending().unwrap();
+    let growth = pending(&context.allocation).unwrap();
     let slots = growth.data.data / record;
-    let bytes = slots.div_ceil(8).next_multiple_of(8);
+    let bytes = ntfs_rs::mft_growth::bitmap_bytes(slots);
     let mut staged = context.staging()?;
     {
         let mut volume = context.volume()?;
@@ -2469,7 +2152,7 @@ fn finalize_growth(
             }
         }
         if resident_bitmap {
-            let mut table = Family::load(&mut volume, &mft, system_record::MFT)?;
+            let mut table = Family::load(context.allocation.clone(), &mut volume, &mft, system_record::MFT)?;
             let (member, at) = table.located(ATTR_BITMAP, &[])?.unwrap();
             e::set_resident_value(&mut table.map.get_mut(&member).unwrap().1, at, &wanted)?;
             table.stage_members(&mut volume, &mft, &mut staged, false)?;
@@ -2502,9 +2185,9 @@ fn finalize_growth(
                 stage_mapped(&mut volume, &data, number * record, &zeros, &mut staged)?;
             }
         }
-        let table = Family::load(&mut volume, &mft, system_record::MFT)?;
+        let table = Family::load(context.allocation.clone(), &mut volume, &mft, system_record::MFT)?;
         if let Some(info) = duplicated(&mut volume, &table.map, table.reference)? {
-            refresh_root_entry(&mut volume, &mft, &info, &mut staged)?;
+            refresh_root_entry(context.allocation.clone(), &mut volume, &mft, &info, &mut staged)?;
         }
         println!(
             "spotfix_mft_flush records={slots} bitmap_bytes={bytes} taken={:?} table_records={table_created:?}",
@@ -2512,7 +2195,7 @@ fn finalize_growth(
         );
     }
     context.commit(staged)?;
-    effects.publish(context)
+    effects.publish_allocations(context)
 }
 
 #[cfg(test)]

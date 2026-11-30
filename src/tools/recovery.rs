@@ -4318,7 +4318,7 @@ pub(super) mod family {
     const MFT_MAPPING_HEADER_BYTES: usize = 64;
     const RESIDENT_BUILD_OVERHEAD_BYTES: usize = 32;
     const EMPTY_ATTRIBUTE_SCRATCH_BYTES: usize = 32;
-    const ATTRIBUTE_LIST_SPACE_RESERVE_BYTES: usize = 96;
+    use ntfs_rs::attrlist::FAMILY_LIST_RESERVE_BYTES as ATTRIBUTE_LIST_SPACE_RESERVE_BYTES;
     const FAMILY_MEMBER_SLACK_BYTES: usize = 24;
     const ATTRIBUTE_LIST_HEADER_BYTES: usize = 26;
     const ATTRIBUTE_LIST_TYPE_OFFSET: usize = 0;

@@ -1704,12 +1704,6 @@ fn repair_new_extension<R: ReadAt>(
     let boot = volume.boot;
     let data = mft.stream(ATTR_DATA, &[])?;
     let bitmap = mft.stream(ATTR_BITMAP, &[])?;
-    if !bitmap.nonresident {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "MFT bitmap must be externalized before reserving extension slots",
-        ));
-    }
     let slots = (data.initialized_size()? / u64::from(boot.record_bytes)).min(limit);
     let mut bits = (u64::MAX, [0; 8192]);
     while *cursor < slots {
@@ -1721,9 +1715,16 @@ fn repair_new_extension<R: ReadAt>(
         }
         // Earlier family updates in the same stage may already own this slot.
         let mut staged = [0_u8];
-        volume.read_attribute(bitmap, number / 8, &mut staged)?;
-        for span in overwrite_spans(bitmap, boot, number / 8, 1)? {
-            extra.overlay(span.physical_offset, &mut staged)?;
+        if bitmap.nonresident {
+            volume.read_attribute(bitmap, number / u8::BITS as u64, &mut staged)?;
+            for span in overwrite_spans(bitmap, boot, number / u8::BITS as u64, 1)? {
+                extra.overlay(span.physical_offset, &mut staged)?;
+            }
+        } else {
+            let mut current = Volume::new(PlannedImage { image: VolumeReader(volume), patches: &*extra }, boot)?;
+            let zero = checker::consistency::mft_image(&mut current)?;
+            let current_mft = MftRecord::from_decoded(&zero)?;
+            current.read_attribute(current_mft.stream(ATTR_BITMAP, &[])?, number / u8::BITS as u64, &mut staged)?;
         }
         let already_allocated = staged[0] & (1 << (number % 8)) != 0;
         if already_allocated && !reserved_mft {
@@ -1743,10 +1744,7 @@ fn repair_new_extension<R: ReadAt>(
         }
         let sequence = record.sequence_number()?;
         let mut after = vec![0; boot.record_bytes as usize];
-        e::format_empty(&mut after, number)?;
-        e::p16(&mut after, 16, sequence)?;
-        e::p16(&mut after, 22, 1)?;
-        e::p64(&mut after, 32, base)?;
+        e::format_extension(&mut after, number, base, sequence)?;
         if !already_allocated {
             repair_record_bit(volume, mft, number, true, extra)?;
         }

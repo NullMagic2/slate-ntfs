@@ -53,6 +53,7 @@ pub(super) struct Context<'a> {
     pub(super) boot: BootSector,
     pub(super) plan: RepairPlan,
     pub(super) touched: Touched,
+    allocation: family::Allocation,
 }
 
 impl<'a> Context<'a> {
@@ -83,12 +84,19 @@ impl<'a> Context<'a> {
         for patch in self.plan.iter() {
             plan.push(patch?)?;
         }
-        Ok(Self { source: self.source, boot: self.boot, plan, touched: Touched::default() })
+        Ok(Self {
+            source: self.source,
+            boot: self.boot,
+            plan,
+            touched: Touched::default(),
+            allocation: std::rc::Rc::new(std::cell::RefCell::new(self.allocation.borrow().clone())),
+        })
     }
 
     /// Publish a fork whose command fixed its targets.
     pub(super) fn adopt(&mut self, fork: Self) {
         self.plan = fork.plan;
+        self.allocation = fork.allocation;
         self.touched.records.extend(fork.touched.records);
         self.touched.directories.extend(fork.touched.directories);
     }
@@ -280,12 +288,12 @@ pub(super) fn run(
     if records.len() as u64 != u64::from(state.checkpoint.pending) {
         return Err(reject("native log record count disagrees with its checkpoint; no writes made"));
     }
-    family::reset_mft_hint();
     let mut context = Context {
         source,
         boot,
         plan: RepairPlan::new(image_length(&crate::linux::open_image(source)?)?)?,
         touched: Touched::default(),
+        allocation: Default::default(),
     };
     let mut completed = 0_u32;
     let mut force_full_check = false;
@@ -293,10 +301,13 @@ pub(super) fn run(
         crate::cancellation::checkpoint()?;
         progress(RepairProgress::new(Phase::Planning, u64::from(completed), records.len() as u64));
         let record = Record::parse(bytes)?;
-        let step = dispatch(&mut context, record)?;
-        // A growth that no Effects published belongs to a discarded edit.
-        if family::discard_growth() && matches!(step, Step::Clean | Step::Fixed) {
-            return Err(reject("an MFT growth was staged but never written"));
+        let mut command = context.fork()?;
+        let step = dispatch(&mut command, record)?;
+        if matches!(step, Step::Clean | Step::Fixed) {
+            if family::has_pending(&command.allocation) {
+                return Err(reject("successful command left unpublished MFT growth"));
+            }
+            context.adopt(command);
         }
         match step {
             Step::Clean | Step::Fixed => completed += 1,
@@ -310,7 +321,7 @@ pub(super) fn run(
     // SpotFixVerify's closing NTFS_MFT_FILE::Flush; a failure there fails
     // the run as it does in Windows.
     if !force_full_check {
-        if let Step::Failed(reason) = settle(family::settle_table(&mut context).map(|()| Step::Fixed))? {
+        if let Step::Failed(reason) = settle(family::flush_table(&mut context).map(|()| Step::Fixed))? {
             println!("spotfix_table_settle failed={reason}");
             force_full_check = true;
         }

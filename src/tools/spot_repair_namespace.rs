@@ -145,6 +145,7 @@ fn duplicated_information<R: ReadAt>(volume: &mut Volume<R>, logical: &[u8]) -> 
 /// DeleteIndexFileName does at 0x18007b887..0x18007b89a). The Effects
 /// publish any clusters a nonresident attribute list took.
 fn store_names<R: ReadAt>(
+    allocation: super::family::Allocation,
     volume: &mut Volume<R>,
     mft: &MftRecord<'_>,
     family: RepairFamily,
@@ -152,7 +153,7 @@ fn store_names<R: ReadAt>(
     extra: &mut RepairPlan,
 ) -> io::Result<Effects> {
     let count = u16::try_from(names.len()).map_err(|_| reject("filename count exceeds its field"))?;
-    let mut edit = Family::open(volume, family.reference, family.members)?;
+    let mut edit = Family::open(allocation.clone(), volume, family.reference, family.members)?;
     let mut wanted: Vec<&(Vec<u8>, u8)> = names.iter().collect();
     for (member, id) in edit.find(ATTR_FILE_NAME, &[])? {
         let at = edit.offset(member, id)?;
@@ -448,7 +449,18 @@ fn reconnect_filename(
             }
             inserts.push(key);
         }
-        return finish_filename(work.plan.length, volume, &mft, family, &original, &names, index, &inserts, child);
+        return finish_filename(
+            work.allocation.clone(),
+            work.plan.length,
+            volume,
+            &mft,
+            family,
+            &original,
+            &names,
+            index,
+            &inserts,
+            child,
+        );
     }
     // Names under other parents keep the child when that parent is valid and
     // indexes it (stop, success); otherwise they are deleted (:177-194).
@@ -460,7 +472,18 @@ fn reconnect_filename(
         }
         match verify_prior(&mut volume, &mft, upcase, &names[at].0, child)? {
             Prior::Indexed => {
-                return finish_filename(work.plan.length, volume, &mft, family, &original, &names, index, &[], child)
+                return finish_filename(
+                    work.allocation.clone(),
+                    work.plan.length,
+                    volume,
+                    &mft,
+                    family,
+                    &original,
+                    &names,
+                    index,
+                    &[],
+                    child,
+                )
             }
             Prior::Invalid => {
                 names.remove(at);
@@ -507,11 +530,23 @@ fn reconnect_filename(
             }
         }
     }
-    finish_filename(work.plan.length, volume, &mft, family, &original, &names, index, &inserts, child)
+    finish_filename(
+        work.allocation.clone(),
+        work.plan.length,
+        volume,
+        &mft,
+        family,
+        &original,
+        &names,
+        index,
+        &inserts,
+        child,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finish_filename<R: ReadAt>(
+    allocation: super::family::Allocation,
     length: u64,
     mut volume: Volume<R>,
     mft: &MftRecord<'_>,
@@ -541,7 +576,7 @@ fn finish_filename<R: ReadAt>(
     let mut store = None;
     if names != original {
         let mut extra = RepairPlan::new(length)?;
-        let effects = store_names(&mut volume, mft, family, names, &mut extra)?;
+        let effects = store_names(allocation, &mut volume, mft, family, names, &mut extra)?;
         store = Some((extra, effects));
     }
     Ok(Staged { changed: store.is_some() || !inserts.is_empty(), store })
@@ -703,7 +738,7 @@ fn cycle(work: &mut Context<'_>, child: u64, parent: u64) -> io::Result<Step> {
         .filter(|(value, _)| name_parent(value).is_ok_and(|p| p != parent))
         .collect();
     let mut extra = work.staging()?;
-    let effects = store_names(&mut volume, &mft, family, &kept, &mut extra)?;
+    let effects = store_names(work.allocation.clone(), &mut volume, &mft, family, &kept, &mut extra)?;
     drop(volume);
     work.commit(extra)?;
     effects.publish(work)?;

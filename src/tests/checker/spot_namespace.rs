@@ -573,6 +573,7 @@ fn index_editor_keeps_directory_trees_valid() {
         boot,
         plan: RepairPlan::new(image_length(&crate::linux::open_image(&source).unwrap()).unwrap()).unwrap(),
         touched: Touched::default(),
+        allocation: Default::default(),
     };
     let (original, capacity) = open(&work);
     assert!(capacity > 1 && original.len() > 100, "directory {DIRECTORY} is not multi-block");
@@ -718,6 +719,7 @@ fn view_index_editor_round_trips_synthetic_keys() {
         boot,
         plan: RepairPlan::new(image_length(&crate::linux::open_image(&source).unwrap()).unwrap()).unwrap(),
         touched: Touched::default(),
+        allocation: Default::default(),
     };
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut next = move || {

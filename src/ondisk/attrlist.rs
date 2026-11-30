@@ -21,6 +21,8 @@ const ENTRY_ALIGNMENT: usize = 8;
 pub(crate) const ENTRY_MIN_BYTES: usize = 32;
 /// Largest attribute-list value imported from a Windows file.
 pub const MAX_ATTRIBUTE_LIST_BYTES: usize = 256 * 1024;
+/// Space kept available for a family list descriptor during record packing.
+pub const FAMILY_LIST_RESERVE_BYTES: usize = 96;
 const MAX_NAME_BYTES: usize = u8::MAX as usize * CODE_UNIT_BYTES;
 
 /// Entries in an NTFS $ATTRIBUTE_LIST value. The caller supplies exactly
@@ -41,6 +43,20 @@ pub struct ListEntry<'a> {
 }
 
 impl ListEntry<'_> {
+    /// Canonical list ordering shared by journaled and offline family editors.
+    pub fn compare(&self, other: &ListEntry<'_>, upcase: &[u8]) -> core::cmp::Ordering {
+        let folded = |unit: &[u8]| super::upcase::fold_unit(upcase, u16::from_le_bytes([unit[0], unit[1]]));
+        self.kind
+            .cmp(&other.kind)
+            .then_with(|| {
+                self.name_utf16le
+                    .chunks_exact(CODE_UNIT_BYTES)
+                    .map(folded)
+                    .cmp(other.name_utf16le.chunks_exact(CODE_UNIT_BYTES).map(folded))
+            })
+            .then(self.first_vcn.cmp(&other.first_vcn))
+    }
+
     pub fn encoded_len(&self) -> Result<usize> {
         if self.name_utf16le.len() > MAX_NAME_BYTES {
             return Err(Error::Truncated);
