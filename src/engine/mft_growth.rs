@@ -14,7 +14,7 @@ use super::replay::protect_mft_record;
 use super::resident_writer::unnamed;
 use super::resident_writer::{WriteIo, Writer, METADATA_SCRATCH_BYTES};
 use super::tx::{map_one, stage, Tx, IO_CHUNK};
-use super::volume::Volume;
+use super::volume::{ReadAt, Volume};
 use super::write_plan::{map_metadata, metadata_spans, METADATA_MAP_BYTES};
 use super::{Error, Result};
 
@@ -30,7 +30,7 @@ const MAX_GROWTH_RECORDS: u64 = 65536;
 /// the number of growth steps, and of extents, rises with its logarithm.
 const AHEAD_DIVISOR: u64 = 8;
 /// Upper bound of that read-ahead: 16 MiB of records.
-const AHEAD_RECORDS: u64 = 16384;
+const MAX_AHEAD_BYTES: u64 = 16 << 20;
 /// Free records made usable at once when blank slots are met.
 const FORMAT_AHEAD_RECORDS: u64 = 256;
 /// Free records prepared for the table's map once its reserved ones are
@@ -311,7 +311,8 @@ impl Writer {
     // Kernel stacks are small: these frames must not be merged into one.
     #[inline(never)]
     fn grow_ahead<I: WriteIo>(&mut self, io: &mut I, needed: u64, records: u64, scratch: &mut [u8]) -> Result<u64> {
-        let ahead = (records / AHEAD_DIVISOR).clamp(needed, AHEAD_RECORDS.max(needed));
+        let max_ahead = MAX_AHEAD_BYTES / u64::from(self.boot.record_bytes);
+        let ahead = (records / AHEAD_DIVISOR).clamp(needed, max_ahead.max(needed));
         for placement in [Placement::Adjacent, Placement::Anywhere] {
             let mut size = ahead;
             loop {
@@ -365,7 +366,7 @@ impl Writer {
         if moved.len() < 2 {
             return Err(Error::NoSpace);
         }
-        let lcn = tx.allocate_apart(&mut volume, clusters, None)?;
+        let lcn = tx.allocate_table_clusters(&mut volume, clusters, None, false)?;
         let mut target = lcn.checked_mul(cluster).ok_or(Error::Overflow)?;
         for run in moved {
             let source = run.lcn.ok_or(Error::Unsupported)?.checked_mul(cluster).ok_or(Error::Overflow)?;
@@ -424,13 +425,18 @@ impl Writer {
         let cluster = u64::from(boot.cluster_bytes);
         let record_bytes = u64::from(boot.record_bytes);
         let mft_reference = tx.mft_reference()?;
-        let zero = tx.load_family(&mut volume, mft_reference)?;
-        if u64_at(tx.record(zero), 8)? > self.current_lsn {
+        let zero = tx.load_record(&mut volume, mft_reference)?;
+        let used = record_edit::used(tx.mft_zero())?;
+        let work = core::mem::take(&mut tx.mft_edit);
+        let image = work.get_mut(..used + tx.record_bytes()).ok_or(Error::Truncated)?;
+        image[..used].copy_from_slice(&tx.mft_zero()[..used]);
+        record_edit::p32(image, record_layout::CAPACITY_OFFSET, image.len() as u32)?;
+        if u64_at(image, 8)? > self.current_lsn {
             return Err(Error::Unsupported);
         }
         // $DATA: new records, contiguous with the last extent when possible.
-        let data_at = record_edit::require(tx.record(zero), ATTR_DATA, &[])?;
-        let (allocated, data, initialized) = record_edit::sizes(tx.record(zero), data_at)?;
+        let data_at = record_edit::require(image, ATTR_DATA, &[])?;
+        let (allocated, data, initialized) = record_edit::sizes(image, data_at)?;
         // NTFS-3G and Windows may leave the valid length at any record
         // boundary inside the last allocated cluster.
         if data != initialized || data % record_bytes != 0 || allocated % cluster != 0 || data > allocated {
@@ -438,26 +444,29 @@ impl Writer {
         }
         let old_total = data / record_bytes;
         let new_total = (old_total + records).div_ceil(GROWTH_RECORDS) * GROWTH_RECORDS;
+        if new_total > super::resident_writer::MAX_WRITABLE_RECORDS {
+            return Err(Error::NoSpace);
+        }
         let new_data = new_total * record_bytes;
         let mut new_allocated = allocated;
+        let mut data_growth = None;
         if new_data > allocated {
             let clusters = (new_data - allocated).div_ceil(cluster);
-            let hint = last_lcn(tx.record(zero), data_at)?;
-            let lcn = tx.allocate_apart(&mut volume, clusters, hint)?;
-            if placement == Placement::Adjacent && Some(lcn) != hint {
-                return Err(Error::NoSpace);
-            }
-            record_edit::append_run(tx.record_mut(zero), data_at, lcn, clusters)?;
+            let hint = last_lcn(image, data_at)?;
+            let lcn = tx.allocate_table_clusters(&mut volume, clusters, hint, placement == Placement::Adjacent)?;
+            record_edit::append_run(image, data_at, lcn, clusters)?;
             new_allocated = allocated + clusters * cluster;
+            data_growth = Some((lcn, clusters));
         }
-        let data_at = record_edit::require(tx.record(zero), ATTR_DATA, &[])?;
-        record_edit::set_sizes(tx.record_mut(zero), data_at, new_allocated, new_data, new_data)?;
+        let data_at = record_edit::require(image, ATTR_DATA, &[])?;
+        record_edit::set_sizes(image, data_at, new_allocated, new_data, new_data)?;
         // $BITMAP: one bit per record, quad-word granular, new bits zero.
         let bitmap_bytes = bitmap_bytes(new_total);
-        let bitmap_at = record_edit::require(tx.record(zero), ATTR_BITMAP, &[])?;
+        let bitmap_at = record_edit::require(image, ATTR_BITMAP, &[])?;
         let mut zero_range = None;
-        if record_edit::is_nonresident(tx.record(zero), bitmap_at)? {
-            let (b_alloc, b_data, b_init) = record_edit::sizes(tx.record(zero), bitmap_at)?;
+        let mut bitmap_growth = None;
+        if record_edit::is_nonresident(image, bitmap_at)? {
+            let (b_alloc, b_data, b_init) = record_edit::sizes(image, bitmap_at)?;
             if b_data != b_init {
                 return Err(Error::Unsupported);
             }
@@ -465,30 +474,50 @@ impl Writer {
                 let mut b_alloc = b_alloc;
                 if bitmap_bytes > b_alloc {
                     let clusters = (bitmap_bytes - b_alloc).div_ceil(cluster);
-                    let hint = last_lcn(tx.record(zero), bitmap_at)?;
+                    let hint = last_lcn(image, bitmap_at)?;
                     let lcn = tx.allocate_apart(&mut volume, clusters, hint)?;
-                    record_edit::append_run(tx.record_mut(zero), bitmap_at, lcn, clusters)?;
+                    record_edit::append_run(image, bitmap_at, lcn, clusters)?;
                     b_alloc += clusters * cluster;
+                    bitmap_growth = Some((lcn, clusters));
                 }
-                let bitmap_at = record_edit::require(tx.record(zero), ATTR_BITMAP, &[])?;
-                record_edit::set_sizes(tx.record_mut(zero), bitmap_at, b_alloc, bitmap_bytes, bitmap_bytes)?;
+                let bitmap_at = record_edit::require(image, ATTR_BITMAP, &[])?;
+                record_edit::set_sizes(image, bitmap_at, b_alloc, bitmap_bytes, bitmap_bytes)?;
                 zero_range = Some((b_data, bitmap_bytes));
             }
         } else {
-            let old = record_edit::resident_value(tx.record(zero), bitmap_at)?;
+            let old = record_edit::resident_value(image, bitmap_at)?;
             if (bitmap_bytes as usize) > old.len() {
-                let mut value = [0_u8; 512];
-                if bitmap_bytes as usize > value.len() {
-                    return Err(Error::NoSpace);
-                }
-                value[..old.len()].copy_from_slice(old);
-                record_edit::set_resident_value(tx.record_mut(zero), bitmap_at, &value[..bitmap_bytes as usize])?;
+                // Keep the live bits, then initialize the newly exposed range
+                // before the transaction publishes the larger bitmap.
+                let count = bitmap_bytes.div_ceil(cluster);
+                let lcn = tx.allocate_apart(&mut volume, count, None)?;
+                super::tx::stage_bytes(self, &mut **volume.reader_mut(), lcn * cluster, old, staging)?;
+                zero_range = Some((old.len() as u64, bitmap_bytes));
+                let run = super::runlist::Extent { vcn: 0, lcn: Some(lcn), len: count };
+                let n = record_edit::build_nonresident(
+                    ATTR_BITMAP,
+                    &[],
+                    &[run],
+                    count * cluster,
+                    bitmap_bytes,
+                    bitmap_bytes,
+                    staging,
+                )?;
+                record_edit::replace_stream(image, bitmap_at, &staging[..n])?;
             }
         }
-        record_edit::validate(tx.record(zero))?;
+        record_edit::validate(image)?;
+        if MftRecord::from_decoded(tx.record(zero))?.physical_attribute(super::mft::ATTR_ATTRIBUTE_LIST, &[])?.is_some()
+        {
+            tx.publish_split_growth(&mut volume, zero, &MftRecord::from_decoded(image)?, data_growth, bitmap_growth)?;
+        } else {
+            let size = record_edit::used(image)?;
+            tx.record_mut(zero)[..size].copy_from_slice(&image[..size]);
+            record_edit::p32(tx.record_mut(zero), record_layout::CAPACITY_OFFSET, super::tx::RECORD_IMAGE as u32)?;
+        }
         // Stage formatted records through the new mapping. Only new record
         // slots are written, so live records sharing a cluster are untouched.
-        let after = MftRecord::from_decoded(tx.record(zero))?;
+        let after = MftRecord::from_decoded(image)?;
         let mft_data = unnamed(&after, ATTR_DATA)?;
         stage_records(self, &mut **volume.reader_mut(), mft_data, boot, old_total, new_total, staging)?;
         if let Some((from, to)) = zero_range {
@@ -513,5 +542,143 @@ impl Writer {
         // complete on disk.
         self.checkpoint(io, scratch)?;
         Ok(new_total)
+    }
+}
+
+pub(super) struct TableStreamOwners {
+    pub head: super::attrlist::ListEntry<'static>,
+    tail: super::attrlist::ListEntry<'static>,
+    list_bytes: usize,
+}
+
+impl Tx<'_> {
+    /// Find the physical records that own the sizes and final mapping pairs.
+    pub(super) fn table_stream_owners<R: ReadAt>(
+        &mut self,
+        volume: &mut Volume<R>,
+        base: usize,
+        kind: u32,
+    ) -> Result<TableStreamOwners> {
+        use super::mft::ATTR_ATTRIBUTE_LIST;
+        let work = core::mem::take(&mut self.family);
+        let result = (|| {
+            let record = MftRecord::from_decoded(self.record(base))?;
+            let list = record.physical_attribute(ATTR_ATTRIBUTE_LIST, &[])?.ok_or(Error::InvalidAttributeList)?;
+            let list_bytes = usize::try_from(list.data_size()?).map_err(|_| Error::Overflow)?;
+            let entries = work.get_mut(..list_bytes).ok_or(Error::Truncated)?;
+            volume.read_attribute(list, 0, entries)?;
+            let mut head = None;
+            let mut tail = None;
+            for entry in super::attrlist::AttributeList::new(entries) {
+                let entry = entry?;
+                if entry.kind == kind && entry.name_utf16le.is_empty() {
+                    let owner = super::attrlist::ListEntry { name_utf16le: &[], ..entry };
+                    if entry.first_vcn == 0 {
+                        head = Some(owner);
+                    }
+                    tail = Some(owner);
+                }
+            }
+            Ok(TableStreamOwners {
+                head: head.ok_or(Error::InvalidAttributeList)?,
+                tail: tail.ok_or(Error::InvalidAttributeList)?,
+                list_bytes,
+            })
+        })();
+        self.family = work;
+        result
+    }
+
+    /// Record zero already supplied a validated bootstrap map. Change only the
+    /// owners of the stream sizes and the last mapping pairs.
+    fn publish_split_growth<R: ReadAt>(
+        &mut self,
+        volume: &mut Volume<R>,
+        base: usize,
+        image: &MftRecord<'_>,
+        data_growth: Option<(u64, u64)>,
+        bitmap_growth: Option<(u64, u64)>,
+    ) -> Result<()> {
+        use super::attrlist::ENTRY_MIN_BYTES;
+        use super::mft::ATTR_ATTRIBUTE_LIST;
+        use super::tx::{FAMILY_PACKED, FAMILY_SELECTIVE, FAMILY_STATE};
+
+        let mut added = 0;
+        // Publish the bitmap location first: allocating a new DATA continuation
+        // can set a bit in a bitmap converted during the same transaction.
+        for (kind, growth) in [(ATTR_BITMAP, bitmap_growth), (ATTR_DATA, data_growth)] {
+            let owners = self.table_stream_owners(volume, base, kind)?;
+            let head = self.load_record(volume, owners.head.file_reference)?;
+            self.limit_record(head, 0)?;
+            let stream = image.stream(kind, &[])?;
+            let at = super::volume::listed_attribute(&MftRecord::from_decoded(self.record(head))?, owners.head)?
+                .record_offset();
+            if stream.nonresident && !record_edit::is_nonresident(self.record(head), at)? {
+                record_edit::replace_stream(self.record_mut(head), at, stream.raw())?;
+                continue;
+            }
+            if !stream.nonresident {
+                record_edit::set_resident_value(self.record_mut(head), at, stream.resident_value()?)?;
+                continue;
+            }
+            record_edit::set_sizes(
+                self.record_mut(head),
+                at,
+                stream.allocated_size()?,
+                stream.data_size()?,
+                stream.initialized_size()?,
+            )?;
+            let Some((lcn, count)) = growth else { continue };
+            let tail = self.load_record(volume, owners.tail.file_reference)?;
+            self.limit_record(tail, 0)?;
+            let at = super::volume::listed_attribute(&MftRecord::from_decoded(self.record(tail))?, owners.tail)?
+                .record_offset();
+            match record_edit::append_run(self.record_mut(tail), at, lcn, count) {
+                Ok(()) => continue,
+                Err(Error::NoSpace) => (),
+                Err(error) => return Err(error),
+            }
+            added += ENTRY_MIN_BYTES;
+            if owners.list_bytes + added > super::volume::MFT_LIST_BYTES {
+                return Err(Error::NoSpace);
+            }
+            let first = stream.allocated_size()? / self.cluster_bytes() - count;
+            let reach =
+                if kind == ATTR_DATA { first * self.cluster_bytes() / self.record_bytes() as u64 } else { u64::MAX };
+            let slot = self.allocate_table_extension(volume, reach)?;
+            let number = self.record_number(slot);
+            let sequence = super::mft::reference_sequence(self.record_reference(slot)?);
+            let base_ref = self.record_reference(base)?;
+            let bytes = self.record_bytes();
+            record_edit::format_extension(&mut self.record_mut(slot)[..bytes], number, base_ref, sequence)?;
+            let mut attribute = [0; super::mft::attribute_layout::EXTENDED_HEADER_BYTES
+                + super::runlist::MAX_MAPPING_PAIR_BYTES
+                + super::mft::attribute_layout::ALIGNMENT];
+            let run = super::runlist::Extent { vcn: first, lcn: Some(lcn), len: count };
+            let length = record_edit::build_nonresident_at(
+                kind,
+                &[],
+                &[run],
+                first,
+                stream.allocated_size()?,
+                stream.data_size()?,
+                stream.initialized_size()?,
+                &mut attribute,
+            )?;
+            record_edit::insert(self.record_mut(slot), &attribute[..length])?;
+        }
+        if added != 0 {
+            self.load_upcase(volume)?;
+            let record = MftRecord::from_decoded(self.record(base))?;
+            let at = record
+                .physical_attribute(ATTR_ATTRIBUTE_LIST, &[])?
+                .ok_or(Error::InvalidAttributeList)?
+                .record_offset();
+            record_edit::remove(self.record_mut(base), at)?;
+            self.rec_slot_mut(base)[FAMILY_STATE] = FAMILY_SELECTIVE;
+        } else {
+            self.rec_slot_mut(base)[FAMILY_STATE] = FAMILY_PACKED;
+        }
+        Ok(())
     }
 }

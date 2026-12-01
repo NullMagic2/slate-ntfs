@@ -23,23 +23,23 @@ fn mft_reservation_excludes_system_slots_and_rejects_double_free() {
     assert_eq!(reserve_mft_slot(&mut bits, 32), Ok(16));
 }
 
-#[test]
-fn bitmap_capacity_rejection_preserves_the_entire_plan() {
+struct Zeros {
+    reads: usize,
+}
+impl ReadAt for Zeros {
+    fn read_exact_at(&mut self, _offset: u64, output: &mut [u8]) -> Result<()> {
+        self.reads += 1;
+        output.fill(0);
+        Ok(())
+    }
+}
+
+fn empty_bitmap() -> (Volume<Zeros>, [u8; 1024], u64) {
     use super::super::{
         boot::BootSector,
-        mft::{system_record, MftRecord, ATTR_DATA},
+        mft::{system_record, ATTR_DATA},
         record_edit,
     };
-    struct Zeros {
-        reads: usize,
-    }
-    impl ReadAt for Zeros {
-        fn read_exact_at(&mut self, _offset: u64, output: &mut [u8]) -> Result<()> {
-            self.reads += 1;
-            output.fill(0);
-            Ok(())
-        }
-    }
     let geometry = BootSector {
         bytes_per_sector: 512,
         sectors_per_cluster: 1,
@@ -67,11 +67,40 @@ fn bitmap_capacity_rejection_preserves_the_entire_plan() {
     )
     .unwrap();
     record_edit::insert(&mut raw, &descriptor[..len]).unwrap();
+    (Volume::new(Zeros { reads: 0 }, geometry).unwrap(), raw, limit)
+}
+
+#[test]
+fn zone_search_respects_bounds_pending_bits_and_quarantine() {
+    use super::super::mft::{MftRecord, ATTR_DATA};
+    let (mut volume, raw, limit) = empty_bitmap();
+    let record = MftRecord::from_decoded(&raw).unwrap();
+    let attr = record.stream(ATTR_DATA, &[]).unwrap();
+    let mut storage = std::vec![0; BITMAP_PLAN_BYTES];
+    let mut plan = BitmapPlan::new(&mut storage).unwrap();
+    let mut scratch = [0; BITMAP_SECTOR_BYTES as usize];
+    // A single free span crosses a bitmap sector and the allocation cursor.
+    let edge = CLUSTERS_PER_BITMAP_SECTOR;
+    let range = edge - 8..edge + 8;
+    plan.change(&mut volume, attr, edge - 6, 2, true, limit).unwrap();
+    let blocked = [(edge + 4, 2)];
+    let mut search = |count, hint, short| {
+        find_free_run_in(&mut volume, attr, &plan, &blocked, count, range.clone(), hint, edge, short, &mut scratch)
+    };
+    assert_eq!(search(8, Some(range.start - 8), false), Ok((edge - 4, 8)));
+    assert_eq!(search(9, Some(range.end - 1), false), Err(Error::NoSpace));
+    assert_eq!(search(9, None, true), Ok((edge - 4, 8)));
+    assert_eq!(search(2, Some(range.end - 2), false), Ok((range.end - 2, 2)));
+}
+
+#[test]
+fn bitmap_capacity_rejection_preserves_the_entire_plan() {
+    use super::super::mft::{MftRecord, ATTR_DATA};
+    let (mut volume, raw, limit) = empty_bitmap();
     let record = MftRecord::from_decoded(&raw).unwrap();
     let attribute = record.local_attribute(ATTR_DATA, &[]).unwrap().unwrap();
     let mut storage = std::vec![0; BITMAP_PLAN_BYTES];
     let mut plan = BitmapPlan::new(&mut storage).unwrap();
-    let mut volume = Volume::new(Zeros { reads: 0 }, geometry).unwrap();
     assert_eq!(plan.change(&mut volume, attribute, 0, limit, true, limit), Err(Error::NoSpace));
     assert_eq!(volume.reader_mut().reads, 0);
     assert_eq!(plan.count, 0);

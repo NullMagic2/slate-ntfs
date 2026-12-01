@@ -119,7 +119,7 @@ const MFT_SCAN_BITMAP_BYTES: usize = 64;
 
 /// Largest attribute list of $MFT that the table loader assembles: room
 /// for more than two hundred and fifty map segments.
-const MFT_LIST_BYTES: usize = 8192;
+pub(crate) const MFT_LIST_BYTES: usize = 8192;
 /// Scratch the family visitor keeps for each record of a family: its
 /// reference and one bit for each of its attributes.
 const FAMILY_MEMBER_BYTES: usize = 8 + 16;
@@ -135,7 +135,13 @@ const MFT_MEMBER_BYTES: usize = MFT_LIST_BYTES / super::attrlist::ENTRY_MIN_BYTE
 /// chained, and room for the attribute list, one extension record and the
 /// family members while they are read.
 pub const fn mft_space_bytes(record_bytes: usize) -> usize {
-    2 * record_bytes + 2 * super::tx::RECORD_IMAGE + MFT_LIST_BYTES + MFT_MEMBER_BYTES
+    let entries = MFT_LIST_BYTES / super::attrlist::ENTRY_MIN_BYTES;
+    let map = if record_bytes <= super::boot::MAX_WRITER_RECORD_BYTES {
+        (entries + 1) * record_bytes
+    } else {
+        record_bytes + super::tx::RECORD_IMAGE
+    };
+    2 * record_bytes + 2 * map + MFT_LIST_BYTES + MFT_MEMBER_BYTES
 }
 
 impl<R: ReadAt> Volume<R> {
@@ -198,14 +204,25 @@ impl<R: ReadAt> Volume<R> {
         let (zero, rest) = space.split_at_mut(record_bytes);
         self.read_mft_zero(zero)?;
         let base = MftRecord::parse(zero, self.boot.bytes_per_sector)?;
-        if !base.attributes().any(|a| a.is_ok_and(|a| a.kind == ATTR_ATTRIBUTE_LIST)) {
+        let Some(list) = base.physical_attribute(ATTR_ATTRIBUTE_LIST, &[])? else {
             return Ok(0..record_bytes);
+        };
+        let list_bytes = usize::try_from(list.data_size()?).map_err(|_| Error::Overflow)?;
+        if list_bytes == 0 || list_bytes > MFT_LIST_BYTES {
+            return Err(Error::InvalidAttributeList);
         }
-        if rest.len() < 2 * super::tx::RECORD_IMAGE + record_bytes {
-            return Err(Error::Unsupported);
+        let entries = list_bytes / super::attrlist::ENTRY_MIN_BYTES;
+        let work_bytes = record_bytes + list_bytes + entries * FAMILY_MEMBER_BYTES;
+        // Each list entry contributes at most one physical record of mapping.
+        // Small split tables and callers with smaller buffers use only what fits.
+        let available = rest.len().checked_sub(work_bytes).ok_or(Error::Truncated)? / 2;
+        let map_bytes = available.min((entries + 1) * record_bytes);
+        if map_bytes < record_bytes {
+            return Err(Error::Truncated);
         }
-        let (image, rest) = rest.split_at_mut(super::tx::RECORD_IMAGE);
-        let (chain, work) = rest.split_at_mut(super::tx::RECORD_IMAGE);
+        let (image, rest) = rest.split_at_mut(map_bytes);
+        let (chain, work) = rest.split_at_mut(map_bytes);
+        let work = &mut work[..work_bytes];
         self.chain_table_map(&base, chain, work)?;
         let reach = MftRecord::from_decoded(chain)?;
         if base.physical_record_number()?.is_none() {
@@ -213,7 +230,9 @@ impl<R: ReadAt> Volume<R> {
         } else {
             self.resolve_record(&reach, &base, image, work)?;
         }
-        Ok(record_bytes..record_bytes + super::tx::RECORD_IMAGE)
+        let used = super::record_edit::used(image)?.max(record_bytes);
+        super::record_edit::p32(image, super::mft::record_layout::CAPACITY_OFFSET, used as u32)?;
+        Ok(record_bytes..record_bytes + used)
     }
 
     /// Build the map that reaches every extension record of a split table:
@@ -813,6 +832,43 @@ impl<R: ReadAt> Volume<R> {
         edit::validate(output)
     }
 
+    /// Read the parent shared by a directory's long names and DOS aliases,
+    /// including names stored in extension records. A zero input sequence
+    /// requests lookup by record number for an exported file handle.
+    pub fn directory_parent(&mut self, mft: &MftRecord<'_>, reference: u64, scratch: &mut [u8]) -> Result<u64> {
+        use super::mft::{record_layout, system_record, ATTR_FILE_NAME};
+        let number = reference_number(reference);
+        let (raw, work) = scratch.split_at_mut_checked(self.boot.record_bytes as usize).ok_or(Error::Truncated)?;
+        self.read_mft_record(mft, number, raw)?;
+        let base = MftRecord::parse(raw, self.boot.bytes_per_sector)?;
+        let sequence = base.sequence_number()?;
+        let directory = record_layout::IN_USE | record_layout::DIRECTORY;
+        if base.flags()? & directory != directory
+            || base.base_file_reference()? != record_layout::NO_BASE_REFERENCE
+            || base.physical_record_number()?.is_some_and(|stored| stored != number)
+            || (reference_sequence(reference) != 0 && reference_sequence(reference) != sequence)
+        {
+            return Err(Error::InvalidRecord);
+        }
+        let resolved = file_reference(number, sequence)?;
+        if number == system_record::ROOT {
+            return Ok(resolved);
+        }
+        let mut parent = None;
+        self.visit_record_family_reference(mft, &base, resolved, work, |_, attribute| {
+            if attribute.kind == ATTR_FILE_NAME {
+                let candidate =
+                    super::filename_metadata::FileNameValue::parse(attribute.resident_value()?)?.parent_reference;
+                if parent.is_some_and(|old| old != candidate) {
+                    return Err(Error::InvalidAttributeList);
+                }
+                parent = Some(candidate);
+            }
+            Ok(())
+        })?;
+        parent.ok_or(Error::InvalidRecord)
+    }
+
     /// Validate a family without assembling its data runlists or retaining
     /// every physical record in a writer transaction. Caller scratch carries
     /// the attribute list and membership bits; only one record is read at a time.
@@ -870,7 +926,7 @@ impl<R: ReadAt> Volume<R> {
         }
         let (entries, rest) = scratch.split_at_mut(n);
         let (raw, table) = rest.split_at_mut(record_bytes);
-        let members = table.len() / FAMILY_MEMBER_BYTES;
+        let members = (table.len() / FAMILY_MEMBER_BYTES).min(n / super::attrlist::ENTRY_MIN_BYTES);
         let table_capacity = if members > super::tx::MAX_RECORDS { members } else { 0 };
         let (refs, seen) = table.split_at_mut(table_capacity * 8);
         // Caller scratch is reusable. Discard membership bits from an earlier
@@ -1100,13 +1156,15 @@ impl<R: ReadAt> Volume<R> {
         if !allow_validated_attribute_list
             && record.attributes().any(|a| a.is_ok_and(|a| a.kind == ATTR_ATTRIBUTE_LIST))
         {
-            if block_buffer.len() < self.directory_scratch_bytes() {
+            let spare = block_buffer.len().saturating_sub(self.directory_scratch_bytes()) / block_bytes;
+            if block_buffer.len() < block_bytes + 2 * super::tx::RECORD_IMAGE + self.boot.record_bytes as usize {
                 return Err(Error::Truncated);
             }
-            let spare = (block_buffer.len() - self.directory_scratch_bytes()) / block_bytes;
             let (block, rest) = block_buffer.split_at_mut((1 + spare).min(INDEX_LEVEL_BUFFERS) * block_bytes);
             let (image, rest) = rest.split_at_mut(super::tx::RECORD_IMAGE);
-            let (zero, rest) = rest.split_at_mut(mft_space_bytes(self.boot.record_bytes as usize));
+            let record_bytes = self.boot.record_bytes as usize;
+            let map = mft_space_bytes(record_bytes).min(rest.len() - record_bytes - super::tx::RECORD_IMAGE);
+            let (zero, rest) = rest.split_at_mut(map);
             let mft = self.load_mft(zero)?;
             self.resolve_record(&mft, record, image, rest)?;
             let record = MftRecord::from_decoded(image)?;
@@ -1440,7 +1498,7 @@ fn is_i30(attribute: Attribute<'_>) -> Result<bool> {
     Ok(attribute.name_utf16le()? == b"$\0I\03\00\0")
 }
 
-fn listed_attribute<'a>(record: &'a MftRecord<'_>, entry: ListEntry<'_>) -> Result<Attribute<'a>> {
+pub(crate) fn listed_attribute<'a>(record: &'a MftRecord<'_>, entry: ListEntry<'_>) -> Result<Attribute<'a>> {
     let mut found = None;
     for item in record.attributes() {
         let attr = item?;

@@ -576,7 +576,7 @@ fn rebuild_missing_quota_lookup_from_extension_controls_preserving_limits() {
     f.family(24, 25);
     f.save();
     let mut plan = RepairPlan::new(f.image.len() as u64).unwrap();
-    quota_repairs(&f.path, f.boot, &mut plan).unwrap();
+    quota_repairs(&f.path, f.boot, &mut plan, false).unwrap();
     let q = f.view(&plan, 24, b"$\0Q\0", 16);
     assert_eq!(q.len(), rows.len());
     let (_, defaults) = semantic::quota_control(&q[0]).unwrap();
@@ -591,7 +591,7 @@ fn rebuild_missing_quota_lookup_from_extension_controls_preserving_limits() {
     assert_eq!(u32_at(&o[0], ntfs_rs::bytes::u16_at(&o[0], 0).unwrap() as usize).unwrap(), 256);
     assert_eq!(std::fs::read(&f.path).unwrap(), f.image);
     let count = plan.iter().count();
-    quota_repairs(&f.path, f.boot, &mut plan).unwrap();
+    quota_repairs(&f.path, f.boot, &mut plan, false).unwrap();
     assert_eq!(plan.iter().count(), count);
 }
 
@@ -743,7 +743,7 @@ fn quota_totals_count_file_charges_once_and_preserve_custom_limits() {
     f.root(24, b"$\0Q\0", 16, &rows);
     f.save();
     let mut plan = RepairPlan::new(f.image.len() as u64).unwrap();
-    quota_repairs(&f.path, f.boot, &mut plan).unwrap();
+    quota_repairs(&f.path, f.boot, &mut plan, false).unwrap();
     let rows = f.view(&plan, 24, b"$\0Q\0", 16);
     let at = ntfs_rs::bytes::u16_at(&rows[1], 0).unwrap() as usize;
     assert_eq!(u64_at(&rows[1], at + 8).unwrap(), 5300);
@@ -765,7 +765,7 @@ fn usn_external_max_reset_retains_its_storage_and_saved_source_bytes() {
     e::p64(&mut f.image, 33 * 4096 + 16, 7).unwrap();
     f.save();
     let mut plan = RepairPlan::new(f.image.len() as u64).unwrap();
-    usn_repairs(&f.path, f.boot, &mut plan).unwrap();
+    usn_repairs(&f.path, f.boot, &mut plan, false).unwrap();
     let logical = f.logical(&plan, 24);
     let record = MftRecord::from_decoded(&logical).unwrap();
     let max_attribute = record.local_attribute(ATTR_DATA, USN_MAX_NAME).unwrap().unwrap();
@@ -785,7 +785,7 @@ fn usn_external_max_reset_retains_its_storage_and_saved_source_bytes() {
     plan.overlay(32 * 4096, &mut old).unwrap();
     assert_eq!(old, f.image[32 * 4096..33 * 4096]);
     let count = plan.len();
-    usn_repairs(&f.path, f.boot, &mut plan).unwrap();
+    usn_repairs(&f.path, f.boot, &mut plan, false).unwrap();
     assert_eq!(plan.len(), count);
 }
 

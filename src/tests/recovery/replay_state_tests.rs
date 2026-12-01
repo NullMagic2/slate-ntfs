@@ -76,3 +76,13 @@ fn saved_journal_mapping_lifetimes() {
     );
     assert_eq!(std::fs::read(path.join("logfile.bin")).unwrap(), original);
 }
+
+#[test]
+fn volume_bitmap_images_preserve_only_out_of_range_bits() {
+    // Ten clusters occupy a full byte and the low two bits of the next.
+    const CLUSTERS: u64 = 10;
+    assert!(check_bitmap_padding(0, CLUSTERS, &[0, 0xfc, 0xff], &[0xff, 0xff, 0xff]).is_ok());
+    assert!(check_bitmap_padding(1, CLUSTERS, &[0xff], &[0x7f]).is_err());
+    assert!(check_bitmap_padding(2, CLUSTERS, &[0xff], &[0]).is_err());
+    assert!(check_bitmap_padding(2, CLUSTERS, &[0xff], &[0xff]).is_ok());
+}

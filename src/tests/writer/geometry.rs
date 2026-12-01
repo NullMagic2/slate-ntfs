@@ -214,7 +214,7 @@ fn geometry_large_directory_deletion_preserves_storage() {
     std::fs::remove_file(path).unwrap();
 }
 
-fn scattered_metadata_deletion(split_journal: bool) {
+fn scattered_metadata_deletion(split_journal: bool, split_bootstrap: bool) {
     let source = std::env::var("SLATE_LIFECYCLE_SOURCE").expect("Set SLATE_LIFECYCLE_SOURCE to a disposable image");
     let (mut image, path, boot) =
         open_copy(&source, if split_journal { "geometry-scattered-journal" } else { "geometry-scattered" });
@@ -259,20 +259,25 @@ fn scattered_metadata_deletion(split_journal: bool) {
     if cluster_of(boot) < u64::from(boot.record_bytes) {
         let file_cluster = reference_number(files[0].1) * u64::from(boot.record_bytes) / cluster_of(boot);
         let volume_cluster = system_record::VOLUME * u64::from(boot.record_bytes) / cluster_of(boot);
-        scatter_attribute(
-            &mut image,
-            boot,
-            system_record::MFT,
-            ATTR_DATA,
-            &[],
-            &[1, file_cluster + 1, volume_cluster + 1],
-        );
-        assert!(mapped_spans(&mut image, boot, reference_number(files[0].1)).len() > 1);
+        // Windows rejects fixtures with a split $Volume record during bootstrap.
+        // Keep the ordinary interoperability case separate from the recovery stress case.
+        let record_clusters = u64::from(boot.record_bytes) / cluster_of(boot);
+        let mut vcns: Vec<_> = (1..record_clusters).step_by(2).map(|vcn| file_cluster + vcn).collect();
+        if split_bootstrap {
+            vcns.extend([1, volume_cluster + 1]);
+        }
+        scatter_attribute(&mut image, boot, system_record::MFT, ATTR_DATA, &[], &vcns);
+        assert_eq!(mapped_spans(&mut image, boot, reference_number(files[0].1)).len(), record_clusters as usize);
     }
     if split_journal {
         scatter_attribute(&mut image, boot, system_record::LOG, ATTR_DATA, &[], &[1, 9, 33]);
     }
-    save_fixture(&path, if split_journal { "scattered-journal-source.img" } else { "scattered-source.img" });
+    let prefix = match (split_journal, split_bootstrap) {
+        (true, false) => "scattered-windows-journal",
+        (true, true) => "scattered-journal",
+        (false, _) => "scattered",
+    };
+    save_fixture(&path, &format!("{prefix}-source.img"));
     let mut writer = start(&mut image, boot, &mut scratch);
     writer.set_volume_label(&mut image, &"D28 split".encode_utf16().collect::<Vec<_>>(), &mut scratch).unwrap();
     for (name, file) in &files {
@@ -285,19 +290,24 @@ fn scattered_metadata_deletion(split_journal: bool) {
     writer.finish(&mut image, &mut scratch).unwrap();
     assert!(image.held.is_empty());
     assert_eq!(read_resolved(&mut image, boot, witness), payload);
-    save_fixture(&path, if split_journal { "scattered-journal-result.img" } else { "scattered-result.img" });
+    save_fixture(&path, &format!("{prefix}-result.img"));
     drop(image);
     std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn scattered_small_cluster_metadata_survives_deletion() {
-    scattered_metadata_deletion(false);
+    scattered_metadata_deletion(false, true);
 }
 
 #[test]
 fn scattered_journal_pages_survive_deletion() {
-    scattered_metadata_deletion(true);
+    scattered_metadata_deletion(true, true);
+}
+
+#[test]
+fn scattered_user_records_indexes_and_journal_keep_windows_bootstrap() {
+    scattered_metadata_deletion(true, false);
 }
 
 const PREALLOCATED_RECORDS: usize = 96;
@@ -561,28 +571,35 @@ fn imported_large_root_allows_metadata_refresh_and_deletion() {
                 .unwrap();
                 record_edit::p16(&mut member, rf::FLAGS_OFFSET, rf::IN_USE).unwrap();
                 record_edit::p64(&mut member, rf::BASE_REFERENCE_OFFSET, parent).unwrap();
-                let attr =
-                    MftRecord::from_decoded(&bytes).unwrap().local_attribute(ATTR_INDEX_ROOT, I30).unwrap().unwrap();
-                let at = attr.record_offset();
-                let length = record_edit::attr_len(&bytes, at).unwrap();
-                record_edit::insert(&mut member, &bytes[at..at + length]).unwrap();
-                let at = record_edit::require(&bytes, ATTR_INDEX_ROOT, I30).unwrap();
-                record_edit::remove(&mut bytes, at).unwrap();
-                let mut list = Vec::new();
+                for (kind, name) in [(ATTR_INDEX_ROOT, I30), (ATTR_FILE_NAME, &[][..])] {
+                    if kind == ATTR_FILE_NAME && !orphan {
+                        continue;
+                    }
+                    let at = record_edit::require(&bytes, kind, name).unwrap();
+                    let length = record_edit::attr_len(&bytes, at).unwrap();
+                    record_edit::insert(&mut member, &bytes[at..at + length]).unwrap();
+                    record_edit::remove(&mut bytes, at).unwrap();
+                }
+                let mut entries = Vec::new();
                 for (owner, record) in [(parent, &bytes), (spare, &member)] {
                     for attr in MftRecord::from_decoded(record).unwrap().attributes() {
                         let attr = attr.unwrap();
-                        let entry = ListEntry {
+                        entries.push(ListEntry {
                             kind: attr.kind,
                             first_vcn: 0,
                             file_reference: owner,
                             attribute_id: attr.id,
                             name_utf16le: attr.name_utf16le().unwrap(),
-                        };
-                        let mut encoded = vec![0; entry.encoded_len().unwrap()];
-                        entry.encode(&mut encoded).unwrap();
-                        list.extend_from_slice(&encoded);
+                        });
                     }
+                }
+                // Each kind occurs once in this directory.
+                entries.sort_by_key(|entry| entry.kind);
+                let mut list = Vec::new();
+                for entry in entries {
+                    let mut encoded = vec![0; entry.encoded_len().unwrap()];
+                    entry.encode(&mut encoded).unwrap();
+                    list.extend_from_slice(&encoded);
                 }
                 let mut attribute = vec![0; record_of(boot)];
                 let length = record_edit::build_resident(ATTR_ATTRIBUTE_LIST, &[], &list, &mut attribute).unwrap();
@@ -609,6 +626,19 @@ fn imported_large_root_allows_metadata_refresh_and_deletion() {
             save_fixture(&path, &format!("{case}-source.img"));
             let before = owned_storage(&mut image, boot, parent);
             let mut writer = start(&mut image, boot, &mut scratch);
+            writer
+                .move_entry(&mut image, branches[0].1, victim, "victim", branches[1].1, "moved", &mut scratch)
+                .unwrap();
+            assert_eq!(
+                writer.move_entry(&mut image, root, parent, "large-root", victim, "cycle", &mut scratch),
+                Err(Error::InvalidIndex)
+            );
+            writer.finish(&mut image, &mut scratch).unwrap();
+            save_fixture(&path, &format!("{case}-moved.img"));
+            let mut writer = start(&mut image, boot, &mut scratch);
+            writer
+                .move_entry(&mut image, branches[1].1, victim, "moved", branches[0].1, "victim", &mut scratch)
+                .unwrap();
             let result = writer.remove_node(&mut image, branches[0].1, "victim", victim, orphan, &mut scratch).unwrap();
             if orphan {
                 assert_eq!(result, Removal::Orphaned);

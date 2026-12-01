@@ -14,6 +14,9 @@ use format::resident_writer::{WriteIo, Writer, JOURNAL_MAP_WORDS, METADATA_SCRAT
 use format::security_writer::SECURITY_SCRATCH_BYTES;
 
 unsafe extern "C" {
+    fn ntfs_rs_change_ranges(context: *mut c_void, count: usize) -> *mut format::change_journal::ChangedRange;
+    fn ntfs_rs_change_status(context: *mut c_void, reference: u64, update: bool, reasons: *mut u32) -> bool;
+    fn ntfs_rs_change_time() -> u64;
     fn ntfs_rs_mount_refusal(context: *mut c_void, reason: *const u8, length: usize);
     fn ntfs_rs_write_data_at(context: *mut c_void, at: u64, data: *const u8, len: usize) -> c_int;
     fn ntfs_rs_hold_at(context: *mut c_void, at: u64, data: *const u8, len: usize, first: c_int) -> c_int;
@@ -46,6 +49,35 @@ impl ReadAt for WritableDevice {
     }
 }
 impl WriteIo for WritableDevice {
+    fn change_ranges(&mut self, count: usize) -> Result<&mut [format::change_journal::ChangedRange]> {
+        if count == 0 {
+            return Ok(&mut []);
+        }
+        // The caller holds io_lock. C retains at least count initialized entries
+        // until the next call. The mutable borrow prevents intervening callbacks.
+        let rows = unsafe { ntfs_rs_change_ranges(self.read.context, count) };
+        if rows.is_null() {
+            return Err(Error::NoSpace);
+        }
+        Ok(unsafe { core::slice::from_raw_parts_mut(rows, count) })
+    }
+
+    fn change_status(&self, reference: u64) -> (bool, u32) {
+        let mut reasons = 0;
+        // The synchronous callback reads the canonical inode under io_lock.
+        let open = unsafe { ntfs_rs_change_status(self.read.context, reference, false, &mut reasons) };
+        (open, reasons)
+    }
+
+    fn set_change_reasons(&mut self, reference: u64, mut reasons: u32) {
+        unsafe { ntfs_rs_change_status(self.read.context, reference, true, &mut reasons) };
+    }
+
+    fn change_time(&self) -> Result<u64> {
+        // The bridge reads the kernel wall clock and retains no references.
+        Ok(unsafe { ntfs_rs_change_time() })
+    }
+
     fn write_at(&mut self, at: u64, bytes: &[u8]) -> Result<()> {
         // SAFETY: C owns a live superblock; this synchronous callback copies
         // the borrowed bytes and never retains their pointer.
@@ -369,6 +401,11 @@ pub unsafe extern "C" fn ntfs_rs_writer_resize(
     writer.resize(&mut io, reference, size, scratch).map_or_else(ffi_error, |_| 0)
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn ntfs_rs_writer_has_usn(state: *const Writer) -> c_int {
+    unsafe { state.as_ref() }.is_some_and(Writer::has_change_journal) as c_int
+}
+
 /// Return unused preallocation; called with the volume transaction lock.
 #[no_mangle]
 pub unsafe extern "C" fn ntfs_rs_writer_trim(
@@ -379,12 +416,19 @@ pub unsafe extern "C" fn ntfs_rs_writer_trim(
     flush: FlushCallback,
     scratch: *mut u8,
     reference: u64,
+    close_usn: bool,
 ) -> c_int {
     if state.is_null() || scratch.is_null() {
         return -22;
     }
     let writer = unsafe { &mut *state };
     let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, METADATA_SCRATCH_BYTES) };
+    let mut io = device(context, read, write, flush);
+    if close_usn {
+        if let Err(err) = writer.close_changes(&mut io, reference, scratch) {
+            return ffi_error(err);
+        }
+    }
     // An idle session already has a durable checkpoint and nothing to write.
     if writer.parked() {
         return 0;

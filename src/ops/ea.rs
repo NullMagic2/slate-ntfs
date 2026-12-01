@@ -6,6 +6,7 @@
 //! flags and values. Large streams are staged in new clusters before one Tx
 //! publication, so live EA storage is never overwritten in place.
 
+use super::change_journal as usn;
 use super::bytes::{u16_at, u32_at, u64_at};
 use super::mft::{reference_number, reference_sequence};
 use super::mft::{Attribute, MftRecord};
@@ -437,6 +438,7 @@ impl Writer {
         let info = builder.info();
         let length = builder.len();
         store(&mut tx, &mut volume, self, file, &new[..length], &info, work)?;
+        self.file_change(&mut tx, &mut volume, file, usn::EA | usn::CLOSE)?;
         drop(volume);
         tx.commit(self, io, journal)
     }

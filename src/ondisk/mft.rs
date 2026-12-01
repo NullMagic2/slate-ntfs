@@ -340,6 +340,18 @@ impl<'a> MftRecord<'a> {
         self.local_attribute(kind, name)?.ok_or(Error::InvalidAttribute)
     }
 
+    /// Inspect a physical owner identified by the family's validated attribute list.
+    pub(crate) fn physical_attribute(&self, kind: u32, name: &[u8]) -> Result<Option<Attribute<'a>>> {
+        let mut found = None;
+        for attribute in self.attributes() {
+            let attribute = attribute?;
+            if attribute.kind == kind && attribute.name_utf16le()? == name && found.replace(attribute).is_some() {
+                return Err(Error::InvalidAttribute);
+            }
+        }
+        Ok(found)
+    }
+
     pub fn local_attribute(&self, kind: u32, name: &[u8]) -> Result<Option<Attribute<'a>>> {
         let mut found = None;
         let mut list = None;

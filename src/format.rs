@@ -20,6 +20,8 @@ pub mod bitlocker;
 pub mod boot;
 #[path = "ondisk/bytes.rs"]
 pub mod bytes;
+#[path = "engine/change_journal.rs"]
+pub mod change_journal;
 #[path = "crypto/ccm.rs"]
 pub mod ccm;
 #[path = "ondisk/corruption.rs"]

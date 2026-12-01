@@ -148,6 +148,17 @@ fn resize_raw(rec: &mut [u8], at: usize, new: usize) -> Result<()> {
     p32(rec, at + af::LENGTH_OFFSET, new as u32)
 }
 
+/// Replace a stream's representation without changing the ID held in its list.
+pub(crate) fn replace_stream(rec: &mut [u8], at: usize, attribute: &[u8]) -> Result<()> {
+    if attr_kind(rec, at)? != attr_kind(attribute, 0)? || attr_name(rec, at)? != attr_name(attribute, 0)? {
+        return Err(Error::InvalidAttribute);
+    }
+    let id = u16_at(rec, at + af::ID_OFFSET)?;
+    resize_raw(rec, at, attribute.len())?;
+    rec[at..at + attribute.len()].copy_from_slice(attribute);
+    p16(rec, at + af::ID_OFFSET, id)
+}
+
 /// Replace a resident attribute value, resizing the attribute as needed.
 pub fn set_resident_value(rec: &mut [u8], at: usize, value: &[u8]) -> Result<()> {
     if is_nonresident(rec, at)? {

@@ -14,6 +14,7 @@ use ntfs_rs::mft::{reference_number, reference_sequence};
 use ntfs_rs::mft::{Attribute, MftRecord, ATTR_ATTRIBUTE_LIST, ATTR_BITMAP, ATTR_DATA};
 use ntfs_rs::replay::protect_mft_record;
 use ntfs_rs::volume::{ReadAt, Volume};
+use ntfs_rs::volume_info::{flags_after_mount_repair, MOUNT_REPAIR_FLAGS, VOLUME_MOUNTED_ON_NT4};
 use ntfs_rs::write_plan::{plan_nonresident_overwrite, WriteSpan};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -4454,33 +4455,36 @@ pub(crate) fn audit_system_metadata_with_index_check<R: ReadAt>(
     })
 }
 
-const USN_MAX_BYTES: usize = 32;
-const USN_ID_OFFSET: usize = 16;
-const USN_LOW_OFFSET: usize = 24;
-const USN_PAGE_BYTES: u64 = 4096;
-const USN_ALIGNMENT: u64 = 8;
+use ntfs_rs::change_journal::{
+    CONFIG_BYTES as USN_MAX_BYTES,
+    ID_OFFSET as USN_ID_OFFSET,
+    LOW_OFFSET as USN_LOW_OFFSET,
+    PAGE_BYTES as USN_PAGE_BYTES,
+    ALIGNMENT as USN_ALIGNMENT,
+    MAJOR_OFFSET as USN_MAJOR_OFFSET,
+    V2_MAJOR as USN_V2_MAJOR,
+    V4_MAJOR as USN_V4_MAJOR,
+    V2_BYTES as USN_V2_BYTES,
+    V4_BYTES as USN_V4_BYTES,
+    V2_NUMBER_OFFSET as USN_V2_NUMBER_OFFSET,
+    WIDE_NUMBER_OFFSET as USN_WIDE_NUMBER_OFFSET,
+    V2_NAME_LENGTH as USN_V2_NAME_LENGTH,
+    V2_NAME_OFFSET as USN_V2_NAME_OFFSET,
+    EXTENT_COUNT as USN_EXTENT_COUNT,
+    EXTENT_SIZE as USN_EXTENT_SIZE,
+    EXTENT_BYTES as USN_EXTENT_BYTES,
+    J_NAME as USN_J_NAME,
+    MAX_NAME as USN_MAX_NAME,
+};
+const USN_RESTART_ALIGNMENT: u64 = 8192;
 const USN_COMMON_BYTES: usize = 8;
-const USN_MAJOR_OFFSET: usize = 4;
-const USN_V2_MAJOR: u16 = 2;
 const USN_V3_MAJOR: u16 = 3;
-const USN_V4_MAJOR: u16 = 4;
-const USN_V2_BYTES: usize = 60;
 const USN_V3_BYTES: usize = 76;
-const USN_V4_BYTES: usize = 64;
-const USN_V2_NUMBER_OFFSET: usize = 24;
-const USN_WIDE_NUMBER_OFFSET: usize = 40;
-const USN_V2_NAME_LENGTH: usize = 56;
-const USN_V2_NAME_OFFSET: usize = 58;
 const USN_V3_NAME_LENGTH: usize = 72;
 const USN_V3_NAME_OFFSET: usize = 74;
-const USN_EXTENT_COUNT: usize = 60;
-const USN_EXTENT_SIZE: usize = 62;
-const USN_EXTENT_BYTES: usize = 16;
 const USN_EXTENT_LENGTH: usize = 8;
 const USN_ADVANCE_BYTES: u64 = 64 * 1024;
 const USN_ADVANCE_LIMIT: u64 = 2 * 1024 * 1024 * 1024 * 1024;
-const USN_J_NAME: &[u8] = b"$\0J\0";
-const USN_MAX_NAME: &[u8] = b"$\0M\0a\0x\0";
 
 fn usn_damaged<R: ReadAt>(volume: &mut Volume<R>, j: Attribute<'_>, config: &[u8; USN_MAX_BYTES]) -> io::Result<bool> {
     use ntfs_rs::{bytes::u16_at, runlist::DataRuns};
@@ -4671,7 +4675,7 @@ mod usn_history_tests;
 
 // Invalid history has no replacement records. Publish a sparse valid boundary;
 // the original source or durable preimages retain its previous storage mapping.
-fn usn_repairs(source: &Path, boot: BootSector, patches: &mut RepairPlan) -> io::Result<()> {
+fn usn_repairs(source: &Path, boot: BootSector, patches: &mut RepairPlan, nt4_mount: bool) -> io::Result<()> {
     use ntfs_rs::{mft::attribute_layout as af, record_edit as edit, runlist::Extent};
     let mut volume = PlannedImage::volume(source, patches, boot)?;
     let zero = checker::consistency::mft_image(&mut volume)?;
@@ -4707,37 +4711,70 @@ fn usn_repairs(source: &Path, boot: BootSector, patches: &mut RepairPlan) -> io:
         }
     }
     let fix_sparse = j.is_some_and(|j| j.flags().is_ok_and(|flags| flags == 0));
-    if !damaged && !fix_sparse {
+    if !damaged && !fix_sparse && !nt4_mount {
         return Ok(());
     }
-    let low = usn_advance_position(largest);
+    let cluster = u64::from(boot.cluster_bytes);
+    let mut low = usn_advance_position(largest);
+    if nt4_mount {
+        let end = j.map(|stream| stream.data_size()).transpose()?.unwrap_or(0);
+        let boundary = end
+            .checked_next_multiple_of(cluster.max(USN_RESTART_ALIGNMENT))
+            .filter(|boundary| *boundary <= i64::MAX as u64 && (!damaged || *boundary <= USN_ADVANCE_LIMIT))
+            .ok_or_else(|| reject("change-journal boundary out of range"))?;
+        low = if damaged { low.max(boundary) } else { boundary };
+    }
     let old_id = u64_at(&config, USN_ID_OFFSET)?;
-    if damaged && (old_id == 0 || (low == 0 && largest != 0)) {
+    if nt4_mount {
+        let mut id = patches.recovery_created.max(1);
+        if id == old_id {
+            id = old_id.wrapping_add(1).max(1);
+        }
+        config[USN_ID_OFFSET..USN_LOW_OFFSET].copy_from_slice(&id.to_le_bytes());
+    } else if damaged && (old_id == 0 || (low == 0 && largest != 0)) {
         let id = if old_id == 0 { patches.recovery_created.max(1) } else { old_id.wrapping_add(1).max(1) };
         config[USN_ID_OFFSET..USN_LOW_OFFSET].copy_from_slice(&id.to_le_bytes());
     }
-    if damaged {
+    if damaged || nt4_mount {
         config[USN_LOW_OFFSET..USN_MAX_BYTES].copy_from_slice(&low.to_le_bytes());
     }
-    let cluster = u64::from(boot.cluster_bytes);
     let (runs, data, initialized) = if damaged {
         let runs = if low == 0 { Vec::new() } else { vec![Extent { vcn: 0, lcn: None, len: low.div_ceil(cluster) }] };
         (runs, low, low)
     } else {
         let j = j.unwrap();
-        let runs = ntfs_rs::runlist::DataRuns::new(j.data_runs()?, 0).collect::<ntfs_rs::Result<Vec<_>>>()?;
-        (runs, j.data_size()?, j.initialized_size()?)
+        let mut runs = ntfs_rs::runlist::DataRuns::new(j.data_runs()?, 0).collect::<ntfs_rs::Result<Vec<_>>>()?;
+        if nt4_mount {
+            // The old journal generation is no longer readable. Keep any preallocated tail
+            // for the next generation, including the remainder of a run crossing the boundary.
+            let first = low / cluster;
+            runs.retain_mut(|run| {
+                let skip = first.saturating_sub(run.vcn).min(run.len);
+                run.vcn += skip;
+                run.len -= skip;
+                run.lcn = run.lcn.map(|lcn| lcn + skip);
+                run.len != 0
+            });
+            if first != 0 {
+                runs.insert(0, Extent { vcn: 0, lcn: None, len: first });
+            }
+            (runs, low, low)
+        } else {
+            (runs, j.data_size()?, j.initialized_size()?)
+        }
     };
-    let coverage = runs.last().map_or(0, |run| (run.vcn + run.len) * cluster);
+    let clusters = runs.last().map_or(0, |run| run.vcn + run.len);
+    let coverage = clusters.checked_mul(cluster).ok_or_else(|| reject("change-journal size overflow"))?;
     let physical = runs.iter().filter(|run| run.lcn.is_some()).map(|run| run.len * cluster).sum();
     let mut sparse = vec![0; boot.record_bytes as usize];
     let used = edit::build_nonresident(ATTR_DATA, USN_J_NAME, &runs, coverage, data, initialized, &mut sparse)?;
     sparse.truncate(used);
     edit::p16(&mut sparse, af::FLAGS_OFFSET, af::SPARSE)?;
+    edit::p16(&mut sparse, af::COMPRESSION_UNIT_OFFSET, af::COMPRESSION_UNIT_SHIFT)?;
     edit::p64(&mut sparse, af::COMPRESSED_SIZE_OFFSET, physical)?;
     let mut changes = vec![StreamChange::replace(sparse)?];
     let mut extra = RepairPlan::new(patches.length)?;
-    if damaged {
+    if damaged || nt4_mount {
         if let Some(max) = max.filter(|a| a.nonresident && a.data_size().is_ok_and(|n| n >= USN_MAX_BYTES as u64)) {
             stage_overwrite(&mut volume, max, 0, &config, &mut extra)?;
         } else {
@@ -4756,7 +4793,7 @@ fn usn_repairs(source: &Path, boot: BootSector, patches: &mut RepairPlan) -> io:
     drop(volume);
     if result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::OutOfMemory) {
         repair_mft_growth(source, boot, patches)?;
-        return usn_repairs(source, boot, patches);
+        return usn_repairs(source, boot, patches, nt4_mount);
     }
     result?;
     for patch in extra.iter() {
@@ -6102,6 +6139,8 @@ pub(crate) fn preflight_frozen_repairs(
 pub(crate) struct PlanInputs<'a> {
     pub(crate) bad: Option<&'a File>,
     pub(crate) frozen_preflight: bool,
+    /// In-place verification reads the completed metadata while the original flag guards are still on disk.
+    pub(crate) mount_work_applied: bool,
     pub(crate) options: RepairOptions,
     pub(crate) recovery_created: Option<u64>,
     pub(crate) budget: Option<checker::ScanBudget>,
@@ -6116,8 +6155,16 @@ fn structural_repair_plan(
     progress: &mut dyn FnMut(RepairProgress),
     inputs: PlanInputs<'_>,
 ) -> io::Result<RepairPlan> {
-    let PlanInputs { bad, frozen_preflight, options, recovery_created, budget, unresolved, native_log_authorized } =
-        inputs;
+    let PlanInputs {
+        bad,
+        frozen_preflight,
+        mount_work_applied,
+        mut options,
+        recovery_created,
+        budget,
+        unresolved,
+        native_log_authorized,
+    } = inputs;
     progress(RepairProgress::new(Phase::Planning, 0, 0));
     let (boot, initial) = bootstrap_repairs(source).map_err(stage("bootstrapping structural repair"))?;
     // Only this primary plan receives the auxiliary allowance. Nested staging
@@ -6164,6 +6211,16 @@ fn structural_repair_plan(
     family_repairs(source, boot, &mut patches, progress, false)
         .map_err(stage("repairing attribute families before directory repair"))?;
     reserved::canonical_streams(source, boot, &mut patches).map_err(stage("repairing reserved metadata streams"))?;
+    let mount_work = {
+        let mut volume = PlannedImage::volume(source, &patches, boot)?;
+        let zero = checker::consistency::mft_image(&mut volume)?;
+        planned_volume_info(&mut volume, &MftRecord::from_decoded(&zero)?)?.flags & MOUNT_REPAIR_FLAGS
+    };
+    if mount_work != 0 {
+        options.index_audit.index_check = checker::consistency::IndexCheck::Full;
+        options.index_audit.skip_directory_cycles = false;
+    }
+    let nt4_mount = mount_work & VOLUME_MOUNTED_ON_NT4 != 0 && !mount_work_applied;
     usn_deletion(source, boot, &mut patches).map_err(stage("processing change journal deletion"))?;
     progress(RepairProgress::new(Phase::Allocation, 0, 0));
     let no_bad = checker::consistency::scratch_file()?;
@@ -6202,8 +6259,8 @@ fn structural_repair_plan(
     metadata::reparse_repairs(source, boot, &mut patches).map_err(stage("repairing reparse metadata"))?;
     semantic::object_id_repairs(source, boot, &mut patches, options.index_audit.index_check)
         .map_err(stage("repairing object-ID metadata"))?;
-    quota_repairs(source, boot, &mut patches).map_err(stage("repairing quota metadata"))?;
-    usn_repairs(source, boot, &mut patches).map_err(stage("repairing change journal metadata"))?;
+    quota_repairs(source, boot, &mut patches, nt4_mount).map_err(stage("repairing quota metadata"))?;
+    usn_repairs(source, boot, &mut patches, nt4_mount).map_err(stage("repairing change journal metadata"))?;
     // Allocation may grow the MFT during earlier phases. Clear only bits
     // beyond its final checked physical mapping, retaining every real slot.
     let mut padding = RepairPlan::new(patches.length)?;
@@ -6222,7 +6279,9 @@ fn structural_repair_plan(
     let zero = checker::consistency::mft_image(&mut volume)?;
     let mft = MftRecord::from_decoded(&zero)?;
     let info = planned_volume_info(&mut volume, &mft)?;
-    if info.has_unsupported_flags() || (info.major_version, info.minor_version) != (3, 1) {
+    if info.has_unsupported_flags()
+        || (info.major_version, info.minor_version) != ntfs_rs::volume_info::SUPPORTED_NTFS_VERSION
+    {
         return Err(reject(
             "structural repair requires NTFS 3.1 with supported volume flags; dirty state is permitted for recovery",
         ));
@@ -6328,6 +6387,11 @@ fn structural_repair_plan(
     .passed()
     {
         return Err(reject("proposed structural repair does not pass the selected checking mode"));
+    }
+    if mount_work != 0 && !mount_work_applied {
+        for patch in completion::volume_flag_patches(source, &patches, boot, flags_after_mount_repair)? {
+            patches.compose(patch)?;
+        }
     }
     // Preflight only assesses feasibility; the offline repair settles the log.
     if native_log_authorized || frozen_preflight {
@@ -6548,7 +6612,11 @@ fn native_spotfix_outcome(
     source: &Path,
     progress: &mut dyn FnMut(RepairProgress),
 ) -> io::Result<spot_repair::SpotOutcome> {
-    let boot = checker::probe(source)?.boot;
+    let probe = checker::probe(source)?;
+    if probe.info.flags & MOUNT_REPAIR_FLAGS != 0 {
+        return Err(reject("volume requires full structural repair before spot repair"));
+    }
+    let boot = probe.boot;
     let empty = RepairPlan::new(image_length(&crate::linux::open_image(source)?)?)?;
     let original = native_log_in_plan(source, boot, &empty)?;
     if original.state.is_none() && !original.reset && !original.unusable && !original.discarded {
@@ -8824,6 +8892,17 @@ enum InPlaceOperation<'a> {
 use completion::CompletionMode as Mode;
 
 impl InPlaceOperation<'_> {
+    fn completed_flags(self, flags: u16) -> u16 {
+        use ntfs_rs::volume_info::{flags_after_check, flags_after_repair, VOLUME_RESIZE_LOG_FILE};
+        match self {
+            Self::Repair | Self::RepairWithOptions(_) => flags_after_repair(flags_after_mount_repair(flags)),
+            Self::Recover(_) => flags_after_check(flags_after_mount_repair(flags)),
+            Self::NativeSpotfix => flags_after_repair(flags),
+            Self::Replay(_) => flags_after_check(flags),
+            Self::ResizeLog(_) => flags & !VOLUME_RESIZE_LOG_FILE,
+        }
+    }
+
     fn header_bytes(self) -> usize {
         match self {
             Self::Repair | Self::NativeSpotfix | Self::Replay(Mode::Replay(_) | Mode::Summaries(_)) => 40,
@@ -9544,13 +9623,13 @@ fn apply_in_place_journal(
             return Ok(());
         }
         let attr = record.stream(ntfs_rs::volume_info::ATTR_VOLUME_INFORMATION, &[])?;
-        let at = attr.record_offset() + attr.resident_value_offset()? + 10;
+        let at = attr.record_offset() + attr.resident_value_offset()? + ntfs_rs::volume_info::VOLUME_FLAGS_OFFSET;
         // Update only the flags word: never bypass multi-sector fixups.
         if at % 512 >= 509 {
             return Err(reject("volume flags overlap a protected sector tail"));
         }
         let flags = info.flags.to_le_bytes();
-        let dirty = (info.flags | 1).to_le_bytes();
+        let dirty = (info.flags | ntfs_rs::volume_info::VOLUME_IS_DIRTY).to_le_bytes();
         let mut guards = Vec::new();
         plan_nonresident_overwrite(
             mft.stream(ATTR_DATA, &[])?,
@@ -9585,20 +9664,13 @@ fn apply_in_place_journal(
                 Patch::new(
                     p.physical,
                     p.after.clone(),
-                    match operation {
-                        InPlaceOperation::NativeSpotfix if force_full_check => {
-                            force_full_check_flags(info.flags).to_le_bytes().to_vec()
-                        }
-                        InPlaceOperation::Repair
-                        | InPlaceOperation::NativeSpotfix
-                        | InPlaceOperation::RepairWithOptions(_) => {
-                            ntfs_rs::volume_info::flags_after_repair(info.flags).to_le_bytes().to_vec()
-                        }
-                        InPlaceOperation::Recover(_) | InPlaceOperation::Replay(_) => {
-                            ntfs_rs::volume_info::flags_after_check(info.flags).to_le_bytes().to_vec()
-                        }
-                        InPlaceOperation::ResizeLog(_) => (info.flags & !2).to_le_bytes().to_vec(),
-                    },
+                    if force_full_check {
+                        force_full_check_flags(info.flags)
+                    } else {
+                        operation.completed_flags(info.flags)
+                    }
+                    .to_le_bytes()
+                    .to_vec(),
                 )
             })
             .collect();
@@ -9799,8 +9871,13 @@ fn apply_in_place_journal(
             || finalizer.after.len() != 2
             || guard.physical != finalizer.physical
             || match operation {
-                InPlaceOperation::Replay(_) => {
-                    settled_word(guard, ntfs_rs::volume_info::flags_after_check).as_slice() != finalizer.after
+                _ if operation
+                    .completed_flags(u16::from_le_bytes([guard.before[0], guard.before[1]]))
+                    .to_le_bytes()
+                    .as_slice()
+                    == finalizer.after =>
+                {
+                    false
                 }
                 InPlaceOperation::NativeSpotfix
                     if settled_word(guard, force_full_check_flags).as_slice() == finalizer.after =>
@@ -9821,10 +9898,7 @@ fn apply_in_place_journal(
                         && settled_word(guard, ntfs_rs::volume_info::flags_after_check).as_slice() != finalizer.after
                         && settled_word(guard, ntfs_rs::volume_info::flags_after_repair).as_slice() != finalizer.after
                 }
-                InPlaceOperation::ResizeLog(_) => {
-                    (u16::from_le_bytes(guard.before[..].try_into().unwrap()) & !2).to_le_bytes().as_slice()
-                        != finalizer.after
-                }
+                InPlaceOperation::ResizeLog(_) | InPlaceOperation::Replay(_) => true,
             }
             || guard.after != finalizer.before
             || u16::from_le_bytes(guard.after[..].try_into().unwrap())
@@ -9896,14 +9970,24 @@ fn apply_in_place_journal(
                     completion::validate_completed_targets(&stable, length, &matching_finalizers)?;
                 }
                 InPlaceOperation::Repair => {
-                    if !structural_repair_plan(&stable, progress, PlanInputs::default())?.is_empty() {
+                    if !structural_repair_plan(
+                        &stable,
+                        progress,
+                        PlanInputs { mount_work_applied: true, ..Default::default() },
+                    )?
+                    .is_empty()
+                    {
                         return Err(reject("post-repair validation failed; dirty flags and journal retained"));
                     }
                 }
                 InPlaceOperation::Recover(recovery) => {
                     let options = RepairOptions { index_audit: recovery.index_audit, ..Default::default() };
-                    if !structural_repair_plan(&stable, progress, PlanInputs { options, ..Default::default() })?
-                        .is_empty()
+                    if !structural_repair_plan(
+                        &stable,
+                        progress,
+                        PlanInputs { options, mount_work_applied: true, ..Default::default() },
+                    )?
+                    .is_empty()
                     {
                         return Err(reject("post-recovery validation failed; dirty flags and journal retained"));
                     }
@@ -9914,8 +9998,12 @@ fn apply_in_place_journal(
                     }
                 }
                 InPlaceOperation::RepairWithOptions(options) => {
-                    if !structural_repair_plan(&stable, progress, PlanInputs { options, ..Default::default() })?
-                        .is_empty()
+                    if !structural_repair_plan(
+                        &stable,
+                        progress,
+                        PlanInputs { options, mount_work_applied: true, ..Default::default() },
+                    )?
+                    .is_empty()
                     {
                         return Err(reject("post-repair validation failed; dirty flags and journal retained"));
                     }

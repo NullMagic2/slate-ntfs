@@ -157,10 +157,10 @@ fn run() -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "hibernation state blocks the write lab"));
         }
     }
-    if probe.info.is_dirty() || recovery.log != LogState::Uninitialized {
+    if !probe.info.supports_writes() || recovery.log != LogState::Uninitialized {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "dirty or initialized-log image is not a lab target",
+            "write lab requires supported NTFS volume flags and version and an uninitialized log",
         ));
     }
     let spans = plan(&source, probe.boot, name, offset, &expected)?;

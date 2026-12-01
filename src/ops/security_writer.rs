@@ -5,6 +5,7 @@
 //! mirror before publishing SII/SDH indexes, Secure sizes/runs, bitmap changes
 //! and the file's security ID together. Shared descriptors are never edited.
 
+use super::change_journal as usn;
 use super::bytes::{u16_at, u32_at, u64_at};
 use super::index_tree::{IndexKind, T_NEW};
 use super::mft::{reference_number, reference_sequence};
@@ -315,6 +316,7 @@ impl Writer {
         } else {
             return Err(Error::InvalidAttribute);
         }
+        self.file_change(&mut tx, &mut volume, file, usn::SECURITY | usn::CLOSE)?;
         drop(volume);
         tx.commit(self, io, journal)
     }

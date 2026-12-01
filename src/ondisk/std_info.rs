@@ -5,6 +5,7 @@
 //! Linux atime, mtime and ctime map to access, modification and MFT-change
 //! times; creation is statx birth time. Filename copies are refreshed separately.
 
+use super::change_journal as usn;
 use super::bytes::{u32_at, u64_at};
 use super::mft::MftRecord;
 use super::record_edit::{self, p32, p64};
@@ -126,6 +127,7 @@ impl Writer {
             return Err(Error::Unsupported);
         }
         update(tx.record_mut(file), times, attributes)?;
+        self.file_change(&mut tx, &mut volume, file, usn::BASIC_INFO | usn::CLOSE)?;
         drop(volume);
         tx.commit(self, io, journal)
     }

@@ -3605,26 +3605,59 @@ pub(super) mod replay {
         if size == 0 || size > MAX_REPLAY_TARGET_BYTES {
             return Err(reject("target size limit"));
         }
-        let spans = stream_spans(volume, disk, boot, &mft, &file, open, logical, size as u64, targets, target_images)?;
-        if spans.is_empty() {
-            return Err(reject("missing physical target"));
+        let cluster = u64::from(boot.cluster_bytes);
+        let mut op = op;
+        let mut displacement = 0;
+        if kind == ReplayTargetKind::Index {
+            // An index operation may address a later INDX block in the logged
+            // transfer. Entry offsets are relative to that block. A byte
+            // update also carries the position of its payload within the block.
+            let address = logical.checked_add(u64::from(op.record_offset)).ok_or_else(|| reject("index offset overflow"))?;
+            let local = address % size as u64;
+            let action = if undo { op.undo_code } else { op.redo_code };
+            if local != 0 && action != operation::UPDATE_NONRESIDENT_VALUE {
+                return Err(reject("unaligned index block"));
+            }
+            displacement = (address - local).checked_sub(logical).ok_or_else(|| reject("index starts before transfer"))?;
+            op.record_offset = local as u16;
         }
-        let physical = spans[0].physical_offset;
-        let clusters = (within + size as u64).div_ceil(u64::from(boot.cluster_bytes));
-        if op.lcns.len() != clusters as usize * WORD_BYTES {
+        let first = (within + displacement) / cluster;
+        let after = (within + displacement + size as u64).div_ceil(cluster);
+        let clusters = (op.lcns.len() / WORD_BYTES) as u64;
+        if within >= cluster || clusters < after || (kind != ReplayTargetKind::Index && clusters != after) {
             return Err(reject("logged LCN coverage mismatch"));
         }
+        let selected = &op.lcns[first as usize * WORD_BYTES..after as usize * WORD_BYTES];
+        if !undo && selected.chunks_exact(WORD_BYTES).all(|lcn| lcn == [0; WORD_BYTES]) {
+            return Ok(());
+        }
+        let logical = logical + displacement;
+        let spans = stream_spans(volume, disk, boot, &mft, &file, open, logical, size as u64, targets, target_images)?;
         for c in 0..clusters {
-            let byte = c.saturating_mul(u64::from(boot.cluster_bytes)).saturating_sub(within);
-            let span = spans
-                .iter()
-                .find(|s| byte >= s.source_offset && byte < s.source_offset + s.length)
-                .ok_or_else(|| reject("incomplete metadata transfer"))?;
-            let mapped = (span.physical_offset + byte - span.source_offset) / u64::from(boot.cluster_bytes);
-            if u64_at(op.lcns, c as usize * WORD_BYTES)? != mapped {
+            let logged = u64_at(op.lcns, c as usize * WORD_BYTES)?;
+            let mapped = if (first..after).contains(&c) {
+                let byte = (c * cluster).saturating_sub(within + displacement);
+                let span = spans
+                    .iter()
+                    .find(|s| byte >= s.source_offset && byte < s.source_offset + s.length)
+                    .ok_or_else(|| reject("incomplete metadata transfer"))?;
+                (span.physical_offset + byte - span.source_offset) / cluster
+            } else {
+                // Neighbouring clusters may already be clean or discarded.
+                // Verify every surviving mapping without publishing their bytes.
+                if !undo && logged == 0 {
+                    continue;
+                }
+                let at = op.target_vcn.checked_add(c).and_then(|vcn| vcn.checked_mul(cluster))
+                    .ok_or_else(|| reject("logged cluster offset overflow"))?;
+                let neighbour = stream_spans(volume, disk, boot, &mft, &file, open, at, 1, targets, target_images)?;
+                neighbour.first().ok_or_else(|| reject("missing logged cluster"))?.physical_offset / cluster
+            };
+            if logged != mapped {
                 return Err(reject("logged LCN disagrees with stream mapping"));
             }
         }
+        let physical = spans.first().ok_or_else(|| reject("missing physical target"))?.physical_offset;
         let key = (physical, size);
         if targets.get(key)?.is_none() {
             let mut before = vec![0; size];
@@ -3713,6 +3746,21 @@ pub(super) mod replay {
         let mut target = targets.get(key)?.ok_or_else(|| reject("missing target descriptor"))?;
         execute(&mut target, target_images, op, undo, lsn)?;
         targets.replace(key, &target)?;
+        Ok(())
+    }
+
+    // The final bitmap byte can mix addressable clusters and padding. A raw
+    // sector image may include the padding but cannot allocate or free it.
+    fn check_bitmap_padding(first_byte: u64, units: u64, before: &[u8], after: &[u8]) -> io::Result<()> {
+        let tail = units / BITMAP_BITS_PER_BYTE;
+        let skip = tail.saturating_sub(first_byte).min(after.len() as u64) as usize;
+        for (index, (&old, &new)) in before.iter().zip(after).enumerate().skip(skip) {
+            let byte = first_byte + index as u64;
+            let valid = if byte == tail { units % BITMAP_BITS_PER_BYTE } else { 0 };
+            if (old ^ new) & (u8::MAX << valid) != 0 {
+                return Err(reject("volume bitmap update changes padding outside addressable clusters"));
+            }
+        }
         Ok(())
     }
 
@@ -3974,7 +4022,18 @@ pub(super) mod replay {
                             t.state.verify_sector(sector);
                         }
                     }
-                    bytes[lo - i * cluster..hi - i * cluster].copy_from_slice(&data[lo - start..hi - start]);
+                    let dest = &mut bytes[lo - i * cluster..hi - i * cluster];
+                    let value = &data[lo - start..hi - start];
+                    if owner == system_record::BITMAP && open.kind == ATTR_DATA {
+                        let units = boot.total_sectors / u64::from(boot.sectors_per_cluster);
+                        let byte = offset.checked_add(lo as u64).ok_or_else(|| reject("bitmap offset overflow"))?;
+                        check_bitmap_padding(byte, units, dest, value)?;
+                        if op.redo_code == op.undo_code && op.redo.len() == op.undo.len() {
+                            let inverse = if undo { op.redo } else { op.undo };
+                            check_bitmap_padding(byte, units, &inverse[lo - start..hi - start], value)?;
+                        }
+                    }
+                    dest.copy_from_slice(value);
                 }
                 operation::SET_BITMAP_BITS | operation::CLEAR_BITMAP_BITS => {
                     let first =
@@ -6804,9 +6863,8 @@ pub(super) mod log_resize {
 
     const MIN_LOG_BYTES: u64 = 2 * MIB;
     const LOG_SIZE_ALIGNMENT_BYTES: u64 = KIB;
-    const SUPPORTED_NTFS_VERSION: (u8, u8) = (3, 1);
     use ntfs_rs::volume_info::VOLUME_RESIZE_LOG_FILE;
-    const VOLUME_FLAGS_OFFSET: usize = 10;
+    use ntfs_rs::volume_info::{SUPPORTED_NTFS_VERSION, VOLUME_FLAGS_OFFSET};
     const VOLUME_FLAGS_END: usize = VOLUME_FLAGS_OFFSET + std::mem::size_of::<u16>();
 
     pub(crate) fn validate_size(word: u64) -> io::Result<()> {
@@ -7057,11 +7115,7 @@ pub(super) mod log_resize {
         let current = checker::inspect_logfile_size(Image::open(source)?, boot)?;
         let bytes = request.target(boot, current.data_bytes);
         if (probe.info.major_version, probe.info.minor_version) != SUPPORTED_NTFS_VERSION
-            || probe.info.flags
-                & !(VOLUME_RESIZE_LOG_FILE
-                    | ntfs_rs::volume_info::VOLUME_NO_SHORT_NAMES
-                    | ntfs_rs::volume_info::VOLUME_MODIFIED_BY_CHECK)
-                != 0
+            || !ntfs_rs::volume_info::flags_allow_writes(probe.info.flags & !VOLUME_RESIZE_LOG_FILE)
         {
             return Err(reject("log resizing requires clean NTFS 3.1"));
         }
@@ -8204,6 +8258,7 @@ pub(super) mod semantic {
     pub(crate) const QUOTA_LIMIT_OFFSET: usize = 32;
     pub(crate) const QUOTA_OUT_OF_DATE: u32 = 0x200;
     const QUOTA_TRACKING_ENABLED: u32 = 1;
+    const QUOTA_TRACKING_POLICY: u32 = 0x70;
     const QUOTA_DEFAULT_LIMITS: u32 = 1;
     const QUOTA_LEGACY_REVISION: u32 = 1;
     pub(crate) const SI_LEGACY_BYTES: usize = 48;
@@ -8379,12 +8434,18 @@ pub(super) mod semantic {
         source: &Path,
         boot: ntfs_rs::boot::BootSector,
         patches: &mut RepairPlan,
+        nt4_mount: bool,
     ) -> io::Result<()> {
-        while quota_repair_pass(source, boot, patches)? {}
+        while quota_repair_pass(source, boot, patches, nt4_mount)? {}
         Ok(())
     }
 
-    fn quota_repair_pass(source: &Path, boot: ntfs_rs::boot::BootSector, patches: &mut RepairPlan) -> io::Result<bool> {
+    fn quota_repair_pass(
+        source: &Path,
+        boot: ntfs_rs::boot::BootSector,
+        patches: &mut RepairPlan,
+        nt4_mount: bool,
+    ) -> io::Result<bool> {
         let mut volume = PlannedImage::volume(source, patches, boot)?;
         let zero = checker::consistency::mft_image(&mut volume)?;
         let mft = MftRecord::from_decoded(&zero)?;
@@ -8519,6 +8580,7 @@ pub(super) mod semantic {
         let original_q: Vec<_> = q_rows.iter().map(|row| leaf(row)).collect::<io::Result<_>>()?;
         let mut wanted_q: Vec<_> =
             controls.iter().map(|(id, value)| view_entry(&id.to_le_bytes(), value)).collect::<io::Result<_>>()?;
+        rescan |= nt4_mount && u32_at(&controls[&QUOTA_DEFAULT_ID], QUOTA_FLAGS_OFFSET)? & QUOTA_TRACKING_POLICY != 0;
         rescan |= o_dirty || q_damaged || original_q != wanted_q;
         if rescan {
             let value = controls.get_mut(&QUOTA_DEFAULT_ID).unwrap();
@@ -11471,8 +11533,7 @@ pub(super) mod completion {
     use ntfs_rs::mft::system_record;
     use ntfs_rs::resident_writer::{WriteIo, Writer};
 
-    const SUPPORTED_NTFS_VERSION: (u8, u8) = (3, 1);
-    const VOLUME_FLAGS_OFFSET: usize = 10;
+    use ntfs_rs::volume_info::{SUPPORTED_NTFS_VERSION, VOLUME_FLAGS_OFFSET};
     const VOLUME_FLAGS_BYTES: u64 = std::mem::size_of::<u16>() as u64;
     // The historical guard refuses the field and the byte preceding a USA tail.
     const FLAGS_TAIL_GUARD_BYTES: usize = 3;
@@ -11543,9 +11604,17 @@ pub(super) mod completion {
         Ok(())
     }
 
-    // Locate both words through checked mapping and fixups. Only the dirty bit can
-    // change; persistent settings survive recovery and unknown flags remain blockers.
+    // Locate both words through checked mappings and fixups. Preserve persistent settings.
     fn clean_flags(source: &Path, changes: &RepairPlan, boot: BootSector) -> io::Result<Vec<Patch>> {
+        volume_flag_patches(source, changes, boot, ntfs_rs::volume_info::flags_after_check)
+    }
+
+    pub(crate) fn volume_flag_patches(
+        source: &Path,
+        changes: &RepairPlan,
+        boot: BootSector,
+        settle: fn(u16) -> u16,
+    ) -> io::Result<Vec<Patch>> {
         let mut volume = Volume::new(PlannedImage::open(source, changes)?, boot)?;
         let zero = checker::consistency::mft_image(&mut volume)?;
         let mft = MftRecord::from_decoded(&zero)?;
@@ -11562,7 +11631,7 @@ pub(super) mod completion {
             return Err(reject("volume flags overlap a protected sector tail"));
         }
         let before = info.flags.to_le_bytes().to_vec();
-        let after = ntfs_rs::volume_info::flags_after_check(info.flags).to_le_bytes().to_vec();
+        let after = settle(info.flags).to_le_bytes().to_vec();
         let mut flags = Vec::new();
         plan_nonresident_overwrite(
             mft.stream(ATTR_DATA, &[])?,
@@ -11586,8 +11655,7 @@ pub(super) mod completion {
         let mirror_at = mirror_attr.record_offset() + mirror_attr.resident_value_offset()? + VOLUME_FLAGS_OFFSET;
         if mirror_at != at
             || (mirror_info.major_version, mirror_info.minor_version) != SUPPORTED_NTFS_VERSION
-            || ntfs_rs::volume_info::flags_after_check(mirror_info.flags)
-                != ntfs_rs::volume_info::flags_after_check(info.flags)
+            || settle(mirror_info.flags) != settle(info.flags)
         {
             return Err(reject("recovered primary and mirror volume settings disagree"));
         }
@@ -11614,7 +11682,9 @@ pub(super) mod completion {
                 audit.errors, audit.complete,
             )));
         }
-        let mut scratch = vec![0; ntfs_rs::resident_writer::SCRATCH_BYTES];
+        // Use the mount adapter's workspace: a root with an attribute list
+        // needs room to assemble its index during the final admission check.
+        let mut scratch = vec![0; ntfs_rs::resident_writer::METADATA_SCRATCH_BYTES];
         let mut image = PlannedImage { image: PlannedImage::open(source, changes)?, patches: flags };
         let mut reason = None;
         Writer::prepare_with_diagnostics(&mut image, boot, &mut scratch, |message| reason = Some(message)).map_err(

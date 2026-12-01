@@ -133,7 +133,7 @@ together and their directory layout. Update both when merging or moving code.
 
 ## Current state
 
-Current package and kernel-module version: **0.7.8**. The kernel module is `slate-ntfs.ko`, loaded as `slate_ntfs`; before 0.7.1 it was `ntfs_rs`. The filesystem type stays `ntfsrs`. Both names register that type, so the package and `mount.ntfs` unload a loaded `ntfs_rs` before loading `slate_ntfs`, and the package deletes leftover `ntfs_rs.ko` builds.
+Current package and kernel-module version: **0.7.9**. The kernel module is `slate-ntfs.ko`, loaded as `slate_ntfs`; before 0.7.1 it was `ntfs_rs`. The filesystem type stays `ntfsrs`. Both names register that type, so the package and `mount.ntfs` unload a loaded `ntfs_rs` before loading `slate_ntfs`, and the package deletes leftover `ntfs_rs.ko` builds.
 
 BitLocker metadata parsing and protector unlock run in userspace. `ntfs-mount` builds a dm-crypt mapping for XTS, CBC or CBC-plus-diffuser sectors and a dm-linear view for the relocated NTFS boot region and reserved FVE areas, then mounts that view with the ordinary NTFS kernel driver. Fully encrypted idle volumes may be written; volumes still converting mount read-only. Direct `bitlocker_key=` mounts and the kernel AES bridge are removed. TPM-only unlock and BitLocker creation/removal remain open. Retained synthetic-image mounts and the Ubuntu 22.04 module build pass; real Windows BitLocker image, crash and interoperability validation remain open.
 
@@ -182,7 +182,7 @@ protected in either policy.
 
 The VFS implements mkdir/rmdir, reparse symlinks, Linux special files, temporary files, replacement/exchange/whiteout rename, durable orphans, buffered writes and shared writable mmap. Timestamp persistence, FIEMAP, copy/splice, export handles, leases, cross-view notifications, freeze, bidirectional read-only/writable remount and full-sync shutdown are wired.
 
-The current source adds split DATA and external directory-index assembly/publication, resident and nonresident attribute lists, and nonresident reparse storage for symlink targets up to 4096 bytes. Admitted 1 KiB or 4 KiB MFT records remain on disk; a bounded 16 KiB logical image is used only in scratch. Family publication shares the existing transaction engine. Fallocate supports ordinary/KEEP_SIZE allocation, PUNCH_HOLE with KEEP_SIZE, ZERO_RANGE with optional KEEP_SIZE, aligned COLLAPSE_RANGE and INSERT_RANGE, and UNSHARE_RANGE with optional KEEP_SIZE. Parent resolution for exported handles includes extension records; A Rust-backed index scan supplies exportfs name lookup without opening directories.
+The current source adds split DATA and external directory-index assembly/publication, resident and nonresident attribute lists, and nonresident reparse storage for symlink targets up to 4096 bytes. Admitted 1 KiB or 4 KiB MFT records remain on disk; ordinary record edits use a 16 KiB scratch image. The file table has a separate map sized from its attribute list. Family publication shares the existing transaction engine. Fallocate supports ordinary/KEEP_SIZE allocation, PUNCH_HOLE with KEEP_SIZE, ZERO_RANGE with optional KEEP_SIZE, aligned COLLAPSE_RANGE and INSERT_RANGE, and UNSHARE_RANGE with optional KEEP_SIZE. Parent resolution for exported handles includes extension records; A Rust-backed index scan supplies exportfs name lookup without opening directories.
 
 The writer reaches every journal page through a map of the journal's pieces on the device (`LogMap`), so a journal Windows left fragmented, as it does after growing one on a full volume, is written, wrapped and recovered like a contiguous one. The pieces live in storage the mount lends for the session, sized for as many mapping pairs as the journal's file record can hold, so the map has no limit of its own; only a journal with a hole is refused. A journal may be as large as its format allows, just under 4 GiB (`MAX_LOG_BYTES`), which is also the largest size Windows accepts; the one-time erase of a journal last used by Windows is written in spans of up to 1 MiB. Windows itself declines to grow a journal into free space fragmented below about a megabyte per run.
 
@@ -202,7 +202,7 @@ Full path-based cross-view fanotify routing uses the companion patch for the 6.1
 
 The core, tools, utility library and module build against Mint 22.3/22.1/21.3 kernel headers (6.14/6.8/5.15) and Debian 13/12/11 headers (6.12/6.1/5.10). Header probes select supported writeback, time and freeze APIs. The matching 6.18.33.2 WSL module has mounted and passed retained Ubuntu root boot, suspend and hibernate checks; the distribution builds are compile checks only. ARM64 userspace, freestanding Rust and the complete module cross-build against Ubuntu 6.14 ARM64 4 KiB and 64 KiB page headers pass; ARM64 runtime mount and boot remain unvalidated. Earlier VFS crash results and performance measurements do not validate every subsequent update. Network NFS remains untested.
 
-Bounds remain explicit: 16 records per mounted transaction, 16 KiB logical record/list buffers and bounded log/bitmap/index arenas. A hard link loads only the records it changes (`load_namespace_family`) and puts the new name in the base record, the newest extension record holding names, or a new one, so a file keeps thousands of names; readers that do not need every name use the name-free projections (`resolve_record_attributes`, `resolve_record_streams`), and record validation checks attribute IDs past its 128-entry stack table by rescanning. Offline `$BadClus` runs spool to disk, but replacement descriptors and rebuilt family lists still grow in RAM; each encoded mapping segment must fit an MFT record, and extension publication needs free MFT slots. The mounted driver reads and writes a split `$MFT` whose extension records lie in the range record 0 maps by itself; it still refuses compression and per-file EFS encryption; full-volume BitLocker is handled below the NTFS parser. Offline mapping and physical relocation cover the validated cases described above. Capacity exhaustion fails the operation. In-place data writes and punch-hole edge zeroing can tear or survive an interrupted metadata operation; user data is not journaled. New layout publication, sparse-range transitions, native Windows replay and physical power loss require validation before use on valuable volumes.
+Ordinary mounted transactions use bounded record slots, 16 KiB logical record images and bounded log, bitmap and index buffers. A hard link loads only the records it changes (`load_namespace_family`) and puts the new name in the base record, the newest extension record holding names, or a new one, so a file keeps thousands of names; readers that do not need every name use the name-free projections (`resolve_record_attributes`, `resolve_record_streams`), and record validation checks attribute IDs past its 128-entry stack table by rescanning. Offline `$BadClus` runs spool to disk, but replacement descriptors and rebuilt family lists still grow in RAM; each encoded mapping segment must fit an MFT record, and extension publication needs free MFT slots. The mounted driver reads and writes a split `$MFT` whose extension records are reachable through earlier segments; it still refuses compression and per-file EFS encryption; full-volume BitLocker is handled below the NTFS parser. Offline mapping and physical relocation cover the validated cases described above. Capacity exhaustion fails the operation. In-place data writes and punch-hole edge zeroing can tear or survive an interrupted metadata operation; user data is not journaled. New layout publication, sparse-range transitions, native Windows replay and physical power loss require validation before use on valuable volumes.
 
 Offline DATA recovery shares one authenticated archive classifier for copy and
 in-place publication. In-place recovery claims an unmounted device exclusively,
@@ -327,7 +327,7 @@ later DATA segment is read through the segments before it and appended, so an
 extension record may lie anywhere those segments reach, not only among the
 records 16 to 23 that NTFS reserves for them. The family is then checked
 through the chained map. The attribute list may be resident or not and up to
-8 KiB long; the assembled map holds 16 KiB.
+8 KiB long. Its entry count and the physical record size bound the decoded map.
 Legacy records without a physical identity field are bound to a known mapped
 slot by rereading and comparing that record. Complete list references, sequence
 numbers and base references still prove family ownership; USA words never
@@ -343,12 +343,14 @@ formatter left them blank. Once those are taken, a segment goes to the first
 free record that the segments before it map, and the list moves from record 0
 to clusters of its own when it outgrows the room kept there. The mount's kept
 copy of the map is voided explicitly after such a change (`drop_table`), since
-those records lie outside the range whose writes void it. The writer reads the table through the same kept map, so an operation on a table in hundreds of segments does not chain them again. A map that fills
-its 16 records or 16 KiB ends growth with a lack of space. Automatic growth adds an
+those records lie outside the range whose writes void it. The writer reads the table through the same kept map, so an operation on a table in hundreds of segments does not chain them again. When a split table grows, the transaction edits the stream sizes and final mapping segment. A full tail gets a new reachable extension. Earlier segments keep their physical identities. Automatic growth adds an
 eighth of the table (at most 16 MiB) beyond the request, first directly behind
 the final extent, then anywhere, then in smaller steps, and leaves the data
-allocation cursor where it was, so file data does not settle behind the new
-extent. Each growth writes the table's records home with a checkpoint, and the
+allocation cursor where it was. An eighth of the volume, starting at the MFT
+and shifted back if it reaches the end of the volume, is preferred for table growth.
+File and directory streams use free clusters outside the zone first, including
+shorter runs on fragmented volumes. Either allocation can use other space
+under pressure. The zone is an allocation policy and consumes no bitmap bits. Each growth writes the table's records home with a checkpoint, and the
 kernel adapter starts a growth from a shallow frame before create, link and
 rename. Should no record have room for another extent, the writer gathers the
 table's final extents into one extent.
@@ -375,12 +377,38 @@ reclaim, the writer runs its unmount sequence: checkpoint, clean volume flag,
 clean restart pages. An unplugged idle volume therefore needs no recovery. The
 kernel adapter resumes the session, with the mount sequence that marks the
 volume dirty again, before any operation that may change it. Background
-writeback of an access time alone does not wake a parked session. Volume flags:
-a completed full check clears the check requests 0x0020, 0x0100, 0x0200 and
-0x4000 with the dirty bit; 0x0080 and the informational 0x8000 are preserved
-and allow writes; 0x0004, 0x0008 and unknown bits are refused. The work
-requests 0x0002 and 0x0010 block writes until `ntfs-chkdsk --repair` answers
-them. For 0x0010 the structural repair retires the change journal's records
+writeback of an access time alone does not wake a parked session.
+
+<a id="volume-flags"></a>
+The volume flags are a little-endian word at byte 10 of the resident
+`$VOLUME_INFORMATION` value in MFT record 3. Run `ntfs-chkdsk --recovery-status DEVICE`
+to see the hexadecimal word and the names of all set bits. More than one can be set.
+
+| Bit | Meaning | Slate write policy on NTFS 3.1 |
+| --- | --- | --- |
+| `0x0001` | Volume dirty | Requires recovery or a completed check. |
+| `0x0002` | Resize `$LogFile` | Blocks writes until the resize request is handled. |
+| `0x0004` | Upgrade requested at mount | Preserve on 3.1. Older filesystem versions require a separate upgrade. |
+| `0x0008` | Windows NT 4.0 mounted the volume | Full offline repair reconciles object IDs and quotas, restarts existing change-journal history, then clears the marker. |
+| `0x0010` | USN change-journal deletion underway | Blocks writes until deletion completes. |
+| `0x0020` | Object-ID index needs repair | Requires a passing full check. |
+| `0x0040` | Filesystem corruption caused a Windows crash | Full offline repair checks indexes and directory cycles before clearing the marker. |
+| `0x0080` | Short filename creation and filename tunneling disabled | Preserve. |
+| `0x0100` | Full check required | Requires a passing full check. |
+| `0x0200` | Offline spot repair requested | Handle queued work or complete a full check. |
+| `0x0400` | Windows transactional NTFS (TxF) disabled | Preserve. |
+| `0x0800` | Windows volume scrubbing disabled | Preserve. |
+| `0x1000` | Creation of Windows corruption logs suppressed | Preserve across writes and repairs. Existing log streams can still be serviced. |
+| `0x2000` | Windows storage heat collection disabled | Preserve. |
+| `0x4000` | Windows check-session marker | Requires a passing full check. |
+| `0x8000` | Volume modified by CHKDSK | Preserve for Windows. |
+
+With `0x0008` or `0x0040`, run `ntfs-chkdsk --repair` offline. Even a quick repair
+checks the full indexes and directory cycles before clearing those bits. For
+`0x0008`, an existing change journal receives a new ID. Its lowest valid USN
+advances to the old end rounded up to the larger of 8 KiB and one cluster.
+
+For 0x0010 the structural repair retires the change journal's records
 and zeroes every file's journal sequence number; the directory and allocation
 phases then drop its `$Extend` entry and free its clusters. For 0x0002 the
 journal keeps its size when that lies between 2 MiB and 4 GiB and the stream is
@@ -811,6 +839,7 @@ src/
 │   ├── mft_growth.rs           Grow $MFT data and bitmap through transactions
 │   ├── record_edit.rs          Edit/merge logical attributes and sparse mapping pairs
 │   ├── replay.rs               Shared log-window and metadata replay primitives
+│   ├── change_journal.rs       Publish file USNs, change reasons and tracked byte extents
 │   ├── resident_writer.rs      Writer session, journal initialization, and clean finish
 │   ├── stream_writer.rs        Writes, append windows, resizing and sparse fallocate ranges
 │   ├── tx.rs                   Assemble/pack record families and stage multi-structure transactions

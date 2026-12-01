@@ -14,10 +14,14 @@ the mounted VFS paths below compile for Ubuntu 22.04/5.15 and WSL 6.18 but need
 runtime, crash and Windows validation. In-place user-data overwrites and partial
 punch-hole edge zeroing can tear.
 
+Run `ntfs-chkdsk --recovery-status DEVICE` to see the active volume flags. The
+[volume flag table](ARCHITECTURE.md#volume-flags) lists all 16 bits and their effect on writable mounts.
+
 | Feature | Implemented in source | Remaining |
 | --- | --- | --- |
 | Directories / attribute lists | mkdir/rmdir, checked resident and nonresident lists, external index attributes, family assembly and journaled publication. Parent lookup validates all filename parent references through the same resolver. | Bounded record/list/index capacity; runtime and crash validation of external layouts. |
-| Timestamps / stat | Creation/birth time, mtime, ctime and atime at 100 ns precision; statx birth-time mask, allocated blocks and compression/encryption attributes. Explicit time changes and writeback persist through Rust. Alternate-view accesses update canonical atime; truncate, link removal and rename update times. | Runtime persistence/concurrency validation of this merge; complete Windows USN policy. |
+| NTFS change journal | Writes on an active `$UsnJrnl` append file, directory, link, security and EA change reasons. Last close combines outstanding reasons. Volumes with modified-range tracking also receive chunk-aligned V4 extents. The existing journal ID is preserved. | Invalid or unknown journal formats require read-only access or offline inspection. |
+| Timestamps / stat | Creation/birth time, mtime, ctime and atime at 100 ns precision; statx birth-time mask, allocated blocks and compression/encryption attributes. Explicit time changes and writeback persist through Rust. Alternate-view accesses update canonical atime; truncate, link removal and rename update times. | Runtime persistence and concurrency validation of this merge. |
 | Locking / leases | POSIX, flock and OFD operations share canonical files. F_SETLEASE is wired; shared open/write accounting gates leases and opens/truncate/fallocate break conflicting leases across cached views. | Runtime race and lease-break validation; network NFS. |
 | Notifications | Cached inode and directory projections receive namespace, data and attribute notifications. The companion WSL patch routes path/range events and permission denials across live mounted views, reconstructing uncached paths below each receiving root. Namespace events carry the actual child identity. Self events do not notify parents as child events. | Companion WSL patch required for cross-view mount/path events, including permissions; runtime concurrency and namespace teardown validation pending. |
 | Symlinks | Resident/nonresident reparse storage, creation and target resolution, including targets up to 4096 bytes. | Windows interoperability and crash validation of nonresident storage. |
@@ -77,7 +81,9 @@ uninitialized-log layout and is not the production path. Windows 11 leaves a
 - Creation/deletion and rename support splitting multi-level directory indexes.
 - File/directory rename across directories, case-only rename, index splits,
   root push-down/collapse, destination replacement and `RENAME_EXCHANGE`. A
-  replaced last-link destination is orphaned atomically with the move.
+  replaced last-link destination is orphaned atomically with the move. The ancestry
+  check follows parent filenames across MFT extension records and rejects
+  moves into the directory’s own subtree.
 - Journaled MFT bitmap/data growth and recovery through MFT extension mappings.
 - Native descriptor xattr and chown, SDS dedupe/append, SII/SDH updates and
   immediate RCU descriptor-cache publication; explicit native security/restore/
@@ -158,7 +164,7 @@ establish live GIO behavior or all compressed-reclamation crash boundaries.
 - Richer inherited policy, audit/MIC enforcement and security
   policies beyond the supported attribute-family capacity. Unsupported policy
   is refused, not discarded.
-- Complete USN policy, broader geometries, read-only -> writable remount and
+- Broader geometries, read-only -> writable remount and
   in-place repair. rw->ro clean shutdown is implemented. Writeback still needs a wider memory-pressure and
   crash-interruption matrix.
 - Transactional hibernation discard and complete recovery integration before

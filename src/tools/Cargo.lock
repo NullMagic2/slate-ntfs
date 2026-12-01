@@ -19,11 +19,11 @@ dependencies = [
 
 [[package]]
 name = "slate-ntfs"
-version = "0.7.8"
+version = "0.7.9"
 
 [[package]]
 name = "slate-ntfs-tools"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "libc",
  "memmap2",

@@ -18,7 +18,7 @@ use ntfs_rs::mft::{
 };
 use ntfs_rs::replay::{record_action, RecordAction};
 use ntfs_rs::volume::{ReadAt, Volume};
-use ntfs_rs::volume_info::{flags_allow_writes, VolumeInfo};
+use ntfs_rs::volume_info::{flags_allow_writes, VolumeInfo, SUPPORTED_NTFS_VERSION};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -164,6 +164,7 @@ pub(crate) fn find_ascii_child<R: ReadAt>(
 #[derive(Debug)]
 pub struct CheckReport {
     pub volume_flags: u16,
+    pub volume_version: (u8, u8),
     pub volume_serial: u64,
     pub log_state: &'static str,
     pub hibernated: bool,
@@ -199,6 +200,7 @@ impl CheckReport {
     /// hibernation prerequisites remain separate from structural findings.
     pub fn write_ready(&self) -> bool {
         self.audit.passed()
+            && self.volume_version == SUPPORTED_NTFS_VERSION
             && flags_allow_writes(self.volume_flags)
             && !self.hibernated
             && matches!(self.log_state, "uninitialized" | "no-active-clients" | "checked-volume" | "empty-checkpoint")
@@ -275,6 +277,7 @@ pub fn check_device_with_progress(
     };
     let report = CheckReport {
         volume_flags: probe.info.flags,
+        volume_version: (probe.info.major_version, probe.info.minor_version),
         volume_serial: probe.boot.serial_number,
         log_state,
         hibernated: ntfs_rs::hibernation::write_gate(recovery.hibernation, false)

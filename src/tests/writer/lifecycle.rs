@@ -8,6 +8,7 @@ use ntfs_rs::{
     boot::BootSector,
     resident_writer::{WriteIo, Writer, METADATA_SCRATCH_BYTES},
     volume::ReadAt,
+    volume_info::{self, VOLUME_IS_DIRTY, VOLUME_NO_SHORT_NAMES},
     Error, Result,
 };
 use std::{
@@ -15,6 +16,8 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
 };
 
+#[path = "change_journal.rs"]
+mod change_journal;
 #[path = "checked_markers.rs"]
 mod checked_markers;
 #[path = "compressed_completion.rs"]
@@ -1393,13 +1396,21 @@ fn offline_check_request_failure_poisoning_preserves_dirty_shutdown() {
 
 #[test]
 fn persistent_settings_survive_writes_and_clean_shutdown() {
-    for flags in [0x0080_u16, 0x8080] {
+    for flags in [
+        volume_info::VOLUME_UPGRADE_ON_MOUNT,
+        VOLUME_NO_SHORT_NAMES,
+        volume_info::VOLUME_TXF_DISABLED,
+        volume_info::VOLUME_SCRUB_DISABLED,
+        volume_info::VOLUME_NO_CORRUPTION_LOG,
+        volume_info::VOLUME_HEAT_DISABLED,
+        volume_info::VOLUME_MODIFIED_BY_CHECK,
+        volume_info::WRITABLE_VOLUME_FLAGS,
+    ] {
         persistent_flags_survive(flags);
     }
 }
 
-/// The short-name setting, and the informational marker Windows leaves after
-/// a check, are preserved across the dirty and clean transitions of a session.
+/// Exercise dirty and clean transitions with Windows settings in both volume records.
 fn persistent_flags_survive(flags: u16) {
     let source = std::env::var("SLATE_LIFECYCLE_SOURCE").unwrap();
     let (mut image, path, boot) = open_copy(&source, "persistent-flags");
@@ -1410,7 +1421,7 @@ fn persistent_flags_survive(flags: u16) {
     assert_eq!(image.writes, before, "admission must not write");
     writer.attach_batch(Box::leak(vec![0; BATCH_BYTES].into_boxed_slice())).unwrap();
     writer.initialize(&mut image, &mut scratch).unwrap();
-    assert_volume_flags(&mut image, boot, flags | 1);
+    assert_volume_flags(&mut image, boot, flags | VOLUME_IS_DIRTY);
     let mut sd = [0; 20];
     sd[0] = 1;
     sd[2..4].copy_from_slice(&0x8004_u16.to_le_bytes());
@@ -1429,10 +1440,12 @@ fn persistent_flags_survive(flags: u16) {
 fn dirty_repair_unknown_flags_and_unsupported_versions_still_block_admission() {
     let source = std::env::var("SLATE_LIFECYCLE_SOURCE").unwrap();
     let (mut image, path, boot) = open_copy(&source, "rejected-flags");
-    // Bit 7 is the short-name setting and bit 15 the informational check marker.
-    let mut states: Vec<_> =
-        (0..16).filter(|bit| !matches!(bit, 7 | 15)).map(|bit| ((1 << bit) | 0x0080, (3, 1))).collect();
-    states.extend([(0x0080, (3, 0)), (0x0080, (4, 1))]);
+    let mut states: Vec<_> = volume_info::VOLUME_FLAG_NAMES
+        .iter()
+        .filter(|(flag, _)| flag & volume_info::WRITABLE_VOLUME_FLAGS == 0)
+        .map(|(flag, _)| (flag | VOLUME_NO_SHORT_NAMES, (3, 1)))
+        .collect();
+    states.extend([(volume_info::VOLUME_UPGRADE_ON_MOUNT, (3, 0)), (VOLUME_NO_SHORT_NAMES, (4, 1))]);
     let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
     for (flags, version) in states {
         set_volume_state(&mut image, boot, flags, version);
@@ -1444,7 +1457,11 @@ fn dirty_repair_unknown_flags_and_unsupported_versions_still_block_admission() {
         assert_eq!(error, Error::Unsupported);
         let expected = match (flags, version) {
             (_, (3, 0) | (4, 1)) => "unsupported NTFS version:",
-            (0x0081, _) => "volume is dirty:",
+            (word, _) if word & volume_info::MOUNT_REPAIR_FLAGS != 0 => "full offline repair required:",
+            (word, _) if word & VOLUME_IS_DIRTY != 0 => "volume is dirty:",
+            (word, _) if word & (volume_info::CHECK_REQUEST_FLAGS | volume_info::WORK_REQUEST_FLAGS) != 0 => {
+                "pending volume work:"
+            }
             _ => "unsupported volume flags:",
         };
         assert!(reason.unwrap().starts_with(expected));
@@ -2158,6 +2175,144 @@ fn split_file_table_is_admitted_and_grows() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// A split table may have more physical members and mapping bytes than an
+/// ordinary file transaction can hold. Earlier segments retain their owners.
+#[test]
+#[ignore = "requires SLATE_WIDE_TABLE_SOURCE with a full, fragmented final map segment"]
+fn grows_wide_table_without_rewriting_earlier_extensions() {
+    let source = std::env::var("SLATE_WIDE_TABLE_SOURCE").unwrap();
+    let (mut image, path, boot) = open_copy(&source, "wide-table");
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    let (owners, _) = table_extensions(&mut image, boot);
+    let (before, records) = table_map(&mut image, boot);
+    assert!(owners.len() > ntfs_rs::tx::MAX_RECORDS);
+    let old_prefix = |image: &mut Image| {
+        let mut table = vec![0; ntfs_rs::volume::mft_space_bytes(record_of(boot))];
+        let mut volume = ntfs_rs::volume::Volume::new(image, boot).unwrap();
+        let mft = volume.load_mft(&mut table).unwrap();
+        assert!(
+            mft.stream(ntfs_rs::mft::ATTR_DATA, &[]).unwrap().data_runs().unwrap().len() > ntfs_rs::tx::RECORD_IMAGE
+        );
+        let mut raw = vec![0; record_of(boot)];
+        volume.read_mft_record(&mft, owners[0], &mut raw).unwrap();
+        raw
+    };
+    let prefix = old_prefix(&mut image);
+    let mut writer = start(&mut image, boot, &mut scratch);
+    let total = writer.extend_mft(&mut image, growth_step(boot), &mut scratch).unwrap();
+    assert!(total > records);
+    writer.finish(&mut image, &mut scratch).unwrap();
+    assert_eq!(prefix, old_prefix(&mut image));
+    let (after, actual) = table_map(&mut image, boot);
+    assert_eq!(total, actual);
+    assert!(after.starts_with(&before));
+    assert!(table_extensions(&mut image, boot).0.len() > owners.len());
+    let mut writer = start(&mut image, boot, &mut scratch);
+    let root = (5_u64 << 48) | 5;
+    writer.file_lifecycle(&mut image, root, "wide-table-growth", None, &NULL_DACL, 0, &mut scratch).unwrap();
+    writer.finish(&mut image, &mut scratch).unwrap();
+    drop(image);
+    if std::env::var_os("SLATE_KEEP_IMAGE").is_some() {
+        eprintln!("kept {}", path.display());
+    } else {
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// Exercise both sides of the MFT zone with real files on a nearly full volume.
+#[test]
+#[ignore = "set SLATE_ZONE_SOURCE to a freshly formatted small NTFS image"]
+fn mft_zone_is_available_to_files_and_table_under_pressure() {
+    use ntfs_rs::mft::{system_record, ATTR_DATA};
+    use std::collections::BTreeSet;
+
+    let source = std::env::var("SLATE_ZONE_SOURCE").unwrap();
+    let (mut image, path, boot) = open_copy(&source, "mft-zone");
+    let cluster = cluster_of(boot);
+    let limit = boot.total_sectors / u64::from(boot.sectors_per_cluster);
+    let length = limit / 8;
+    let start_lcn = boot.mft_lcn.min(limit - length).max(1);
+    let zone = start_lcn..start_lcn + length;
+    let table_clusters = |image: &mut Image| -> BTreeSet<u64> {
+        table_map(image, boot).0.into_iter().flat_map(|r| r.lcn.unwrap()..r.lcn.unwrap() + r.len).collect()
+    };
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    let mut writer = start(&mut image, boot, &mut scratch);
+    let root = (5_u64 << 48) | system_record::ROOT;
+    let hole = writer.file_lifecycle(&mut image, root, "outside", None, &NULL_DACL, 0, &mut scratch).unwrap();
+    let data = writer.file_lifecycle(&mut image, root, "pressure", None, &NULL_DACL, 0, &mut scratch).unwrap();
+    let step = growth_step(boot);
+    let hole_bytes = 2 * step * u64::from(boot.record_bytes);
+    writer.fallocate(&mut image, hole, 0, hole_bytes, 0, &mut scratch).unwrap();
+    writer.checkpoint(&mut image, &mut scratch).unwrap();
+    let outside = hard_links::owned_storage(&mut image, boot, hole).1;
+    assert!(!outside.is_empty() && outside.iter().all(|n| !zone.contains(n)));
+
+    let before = table_clusters(&mut image);
+    writer.extend_mft(&mut image, step, &mut scratch).unwrap();
+    let inside = table_clusters(&mut image);
+    assert!(inside.len() > before.len() && inside.difference(&before).all(|n| zone.contains(n)));
+
+    let bits = hard_links::bitmap(&mut image, boot, system_record::BITMAP, ATTR_DATA);
+    let free = (1..limit).filter(|&n| !hard_links::allocated(&bits, n));
+    let outside_count = free.clone().filter(|n| !zone.contains(n)).count() as u64;
+    let available = free.count() as u64;
+    writer.fallocate(&mut image, data, 0, outside_count * cluster, 0, &mut scratch).unwrap();
+    writer.checkpoint(&mut image, &mut scratch).unwrap();
+    let allocated = hard_links::owned_storage(&mut image, boot, data).1;
+    assert_eq!(allocated.len() as u64, outside_count);
+    assert!(allocated.iter().all(|n| !zone.contains(n)));
+
+    // Leave just one cluster free. A later table growth needs a larger extent.
+    let spill = (available - outside_count - 1) * cluster;
+    writer.fallocate(&mut image, data, outside_count * cluster, spill, 0, &mut scratch).unwrap();
+    writer.checkpoint(&mut image, &mut scratch).unwrap();
+    let allocated = hard_links::owned_storage(&mut image, boot, data).1;
+    assert_eq!(allocated.iter().filter(|n| zone.contains(n)).count() as u64, spill / cluster);
+    let full_bitmap = hard_links::bitmap(&mut image, boot, system_record::BITMAP, ATTR_DATA);
+    assert_eq!(writer.extend_mft(&mut image, step, &mut scratch), Err(Error::NoSpace));
+    assert_eq!(table_clusters(&mut image), inside);
+    assert_eq!(hard_links::bitmap(&mut image, boot, system_record::BITMAP, ATTR_DATA), full_bitmap);
+    writer.remove_node(&mut image, root, "outside", hole, false, &mut scratch).unwrap();
+    writer.finish(&mut image, &mut scratch).unwrap();
+    let mut writer = start(&mut image, boot, &mut scratch);
+    writer.extend_mft(&mut image, step, &mut scratch).unwrap();
+    let final_map = table_clusters(&mut image);
+    assert!(final_map.len() > inside.len() && final_map.difference(&inside).all(|n| outside.contains(n)));
+    writer.finish(&mut image, &mut scratch).unwrap();
+    drop(image);
+    if std::env::var_os("SLATE_KEEP_IMAGE").is_some() {
+        eprintln!("kept {}", path.display());
+    } else {
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// A staging failure must leave the old split table reachable on disk.
+#[test]
+#[ignore = "requires SLATE_WIDE_TABLE_SOURCE: a clean table with a full final segment"]
+fn failed_wide_table_growth_preserves_the_published_map() {
+    let source = std::env::var("SLATE_WIDE_TABLE_SOURCE").unwrap();
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    for fail_flush in [false, true] {
+        let (mut image, path, boot) = open_copy(&source, "wide-table-io-failure");
+        let before = table_map(&mut image, boot);
+        let owners = table_extensions(&mut image, boot);
+        let mut writer = start(&mut image, boot, &mut scratch);
+        if fail_flush {
+            image.fail_flush = Some(image.flushes + 1);
+        } else {
+            image.fail_write = Some(image.writes + 1);
+        }
+        assert_eq!(writer.extend_mft(&mut image, growth_step(boot), &mut scratch), Err(Error::Io));
+        image.held.clear();
+        assert_eq!(before, table_map(&mut image, boot));
+        assert_eq!(owners, table_extensions(&mut image, boot));
+        drop(image);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 /// A journal Windows left in several pieces, or made larger than its
 /// default, is admitted and used across the boundaries between pieces:
 /// enough changes to wrap the whole journal.
@@ -2314,19 +2469,18 @@ fn file_table_map_outgrows_the_reserved_extension_records() {
     let mut writer = start(&mut image, boot, &mut scratch);
     const MOST_GROWTHS: usize = 8000;
     let mut growths = 0;
-    let refusal = loop {
+    while growths < MOST_GROWTHS {
         match writer.extend_mft(&mut image, growth_step(boot), &mut scratch) {
-            Ok(_) if growths < MOST_GROWTHS => growths += 1,
-            Ok(_) => panic!("the map never filled"),
-            Err(error) => break error,
+            Ok(_) => growths += 1,
+            Err(Error::NoSpace) => break,
+            Err(error) => panic!("growth {growths} failed: {error:?}"),
         }
-    };
-    assert_eq!(refusal, ntfs_rs::Error::NoSpace, "after {growths} growths");
+    }
     let root = (5_u64 << 48) | 5;
     let mut descriptor = [0_u8; 20];
     descriptor[0] = 1;
     descriptor[2..4].copy_from_slice(&0x8004_u16.to_le_bytes());
-    writer.file_lifecycle(&mut image, root, "after-refusal", None, &descriptor, 0, &mut scratch).unwrap();
+    writer.file_lifecycle(&mut image, root, "after-growth", None, &descriptor, 0, &mut scratch).unwrap();
     writer.finish(&mut image, &mut scratch).unwrap();
     let (holders, list_bytes) = table_extensions(&mut image, boot);
     let beyond = holders.iter().filter(|number| **number >= 24).count();

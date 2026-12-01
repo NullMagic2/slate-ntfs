@@ -8,6 +8,7 @@
 
 use super::allocation::{SectorBudget, BITMAP_PATCHES, CLUSTERS_PER_BITMAP_SECTOR};
 use super::bytes::{self, u16_at, u64_at};
+use super::change_journal as usn;
 use super::ea::{self, Builder, Edit};
 use super::index_tree::{directory_entry, reparse_entry, IndexKind, Tree, T_NEW};
 use super::mft::{attribute_layout as af, MftRecord};
@@ -406,6 +407,9 @@ impl Writer {
                 return Err(Error::Unsupported);
             }
         }
+        if !temporary {
+            self.named_change(tx, volume, file, parent, &utf[..name_len], usn::CREATE | usn::CLOSE)?;
+        }
         Ok(reference)
     }
 
@@ -511,6 +515,19 @@ impl Writer {
             directory_entry(reference, &value[..len], tx.temp_mut(T_NEW))?;
             tx.tree_delete(volume, tree, T_NEW)?;
         }
+        // Use the directory entry's stored spelling even on case-insensitive lookup.
+        let stored = record_edit::resident_value(tx.record(name_slot), at)?;
+        let len = stored.len() - super::filename::HEADER_BYTES;
+        value[..len].copy_from_slice(&stored[super::filename::HEADER_BYTES..]);
+        let reason = if last { usn::DELETE } else { usn::HARD_LINK };
+        self.named_change(tx, volume, file, parent, &value[..len], reason | usn::CLOSE)?;
+        // Updating legacy standard information can move the filename attribute.
+        let (name_slot, at, partner) = if self.has_change_journal() {
+            let (slot, offset) = tx.name_location(file, parent, name, !self.linux_compatibility)?;
+            (slot, offset, tx.name_partner(file, slot, offset)?)
+        } else {
+            (name_slot, at, partner)
+        };
         // Remove the attributes, later offset first so the other stays valid.
         if let Some((slot, offset)) = partner {
             if slot == name_slot && offset > at {
@@ -944,6 +961,15 @@ impl Writer {
         directory_entry(reference, &value[..n], tx.temp_mut(T_NEW))?;
         tx.tree_insert(&mut volume, &tree, T_NEW)?;
         tx.tree_check(&tree)?;
+        let reason = if named { usn::HARD_LINK } else { usn::CREATE };
+        self.named_change(
+            &mut tx,
+            &mut volume,
+            file,
+            parent,
+            &value[super::filename::HEADER_BYTES..n],
+            reason | usn::CLOSE,
+        )?;
         drop(volume);
         tx.commit(self, io, journal)
     }

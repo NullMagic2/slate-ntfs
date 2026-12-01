@@ -84,7 +84,7 @@ Prefixes: --json for a read-only full check; --progress for check and offline re
 
 const CAPABILITIES: &str = concat!(
     "{",
-    "\"version\":\"0.7.8\"",
+    "\"version\":\"0.7.9\"",
     ",\"check_json\":true",
     ",\"full_finding_report\":true",
     ",\"full_api_findings\":true",
@@ -1141,6 +1141,12 @@ fn inspect(
     println!("hibernation_state={}", hibernation_label(recovery.hibernation));
     match mode {
         "--recovery-status" => {
+            let names: Vec<_> = ntfs_rs::volume_info::VOLUME_FLAG_NAMES
+                .iter()
+                .filter_map(|(mask, name)| (probe.info.flags & mask != 0).then_some(*name))
+                .collect();
+            println!("volume_flags=0x{:04x}", probe.info.flags);
+            println!("volume_flag_names={}", names.join(","));
             println!("dirty={dirty}");
             return;
         }

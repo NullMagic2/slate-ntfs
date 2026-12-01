@@ -55,7 +55,7 @@ def fixture(path, code, committed, persisted, mft_bits=False, bad=None):
             else: final[bit//8] |= 1 << (bit%8)
         lo, hi = first//8, (first+count+7)//8
         if code == 8:
-            payload = operation(8, 64, final[lo:hi], initial[lo:hi], attr_off=lo, lcn=bitmap_lcn)
+            payload = operation(8, 64, final[lo:hi], initial[lo:hi], record_off=lo, lcn=bitmap_lcn)
             put(payload, 2, 8, 2)
         else:
             interval = struct.pack('<II', first, count)
@@ -66,7 +66,7 @@ def fixture(path, code, committed, persisted, mft_bits=False, bad=None):
         if bad == 'undo': payload[u(payload, 8, 2)] ^= 1
         if bad == 'target': put(payload, 12, 104, 2)
         if bad == 'padding':
-            payload=operation(8,64,bytes([before[-1]^0x80]),before[-1:],attr_off=data_size-1,lcn=bitmap_lcn)
+            payload=operation(8,64,bytes([before[-1]^0x80]),before[-1:],record_off=data_size-1,lcn=bitmap_lcn)
             put(payload,2,8,2)
         if bad == 'alias':
             at=a+u(owner,a+32,2); n,m=owner[at]&15,owner[at]>>4
@@ -110,7 +110,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='slate-bitmap-replay-') as tmp:
         d = pathlib.Path(tmp); base = d/'base.img'
         with base.open('wb') as f: f.truncate(64*1024*1024)
-        run(ROOT/'ntfs_utils/target/release/ntfs-format', '--yes', '--quick', base)
+        formatter = os.environ.get('SLATE_NTFS_FORMATTER', ROOT / 'ntfs_utils/target/release/ntfs-format')
+        run(formatter, '--yes', '--quick', base)
         for mft_bits in (False, True):
             for code in (8, 0x15, 0x16):
                 for committed in (False, True):
@@ -120,11 +121,16 @@ def main():
                         original = digest(source)
                         plan = run(CHECKER, '--validate-replay', source)
                         assert b'replay_supported=1' in plan.stdout
-                        for boundary in (None, 1, 2, 3, 4, 5):
-                            output = d/'output.img'; output.unlink(missing_ok=True)
-                            env = dict(os.environ)
-                            if boundary: env['SLATE_NTFS_TEST_STOP_AFTER_FLUSH'] = str(boundary)
-                            run(CHECKER, '--replay-to', source, output, ok=not boundary, env=env)
+                        output = d / 'output.img'
+                        output.unlink(missing_ok=True)
+                        replay = run(CHECKER, '--replay-to', source, output)
+                        count = next(int(line.partition(b'=')[2]) for line in replay.stdout.splitlines()
+                                     if line.startswith(b'durable_boundaries='))
+                        for boundary in range(count + 1):
+                            if boundary:
+                                output.unlink()
+                                env = dict(os.environ, SLATE_NTFS_TEST_STOP_AFTER_FLUSH=str(boundary))
+                                run(CHECKER, '--replay-to', source, output, ok=False, env=env)
                             resumed = d/'resumed.img'; resumed.unlink(missing_ok=True)
                             run(CHECKER, '--replay-to', output, resumed)
                             with resumed.open('rb') as f: f.seek(at); assert f.read(len(expected)) == expected

@@ -21,9 +21,10 @@ use format::{Error, Result};
 
 type ReadCallback = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> c_int;
 const BUFFER_BYTES: usize = 65_536;
-const SCRATCH_BYTES: usize = 3 * BUFFER_BYTES;
-const LOOKUP_SCRATCH_BYTES: usize = 6 * BUFFER_BYTES + format::volume::FAMILY_SCRATCH_BYTES;
-const SECURITY_SCRATCH_BYTES: usize = 8 * BUFFER_BYTES + format::volume::FAMILY_SCRATCH_BYTES;
+const TABLE_WORKSPACE: usize = mft_space_bytes(format::boot::MAX_WRITER_RECORD_BYTES);
+const SCRATCH_BYTES: usize = 3 * BUFFER_BYTES + TABLE_WORKSPACE;
+const LOOKUP_SCRATCH_BYTES: usize = 6 * BUFFER_BYTES + format::volume::FAMILY_SCRATCH_BYTES + TABLE_WORKSPACE;
+const SECURITY_SCRATCH_BYTES: usize = 8 * BUFFER_BYTES + format::volume::FAMILY_SCRATCH_BYTES + TABLE_WORKSPACE;
 
 /// Keep direct kernel mounts consistent with the userspace desktop default.
 #[no_mangle]
@@ -60,7 +61,8 @@ pub struct NodeInfo {
 }
 
 /// Scratch for EA and link reads: three records plus one complete EA stream.
-const EA_SCRATCH_BYTES: usize = 3 * BUFFER_BYTES + format::ea::MAX_STREAM + format::volume::FAMILY_SCRATCH_BYTES;
+const EA_SCRATCH_BYTES: usize =
+    3 * BUFFER_BYTES + format::ea::MAX_STREAM + format::volume::FAMILY_SCRATCH_BYTES + TABLE_WORKSPACE;
 
 /// A listed name: bytes, length, file reference, ordinal and the entry's
 /// Linux file type (S_IFMT bits) as far as the index alone tells it, else 0.
@@ -109,7 +111,7 @@ pub unsafe extern "C" fn ntfs_rs_space(
     let action = (|| {
         let boot = BootSector::parse(unsafe { core::slice::from_raw_parts(boot, 512) })?;
         let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, 4 * BUFFER_BYTES) };
-        let (zero, rest) = scratch.split_at_mut(boot.record_bytes as usize);
+        let (zero, rest) = scratch.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
         let (bitmap, rest) = rest.split_at_mut(boot.record_bytes as usize);
         let (extension, chunk) = rest.split_at_mut(boot.record_bytes as usize);
         let mut volume = Volume::new(Device { context, callback }, boot)?;
@@ -145,12 +147,11 @@ pub unsafe extern "C" fn ntfs_rs_volume_identity(
         let out = unsafe { core::slice::from_raw_parts_mut(label, 256) };
         out.fill(0);
         let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, EA_SCRATCH_BYTES) };
-        let (zero, rest) = scratch.split_at_mut(boot.record_bytes as usize);
+        let (zero, rest) = scratch.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
         let (raw, rest) = rest.split_at_mut(boot.record_bytes as usize);
         let (resolved, rest) = rest.split_at_mut(format::tx::RECORD_IMAGE);
         let mut volume = Volume::new(Device { context, callback }, boot)?;
-        volume.read_mft_zero(zero)?;
-        let mft = MftRecord::parse(zero, boot.bytes_per_sector)?;
+        let mft = volume.load_mft(zero)?;
         volume.read_mft_record(&mft, 3, raw)?;
         let record = MftRecord::parse(raw, boot.bytes_per_sector)?;
         volume.resolve_record(&mft, &record, resolved, rest)?;
@@ -213,12 +214,11 @@ pub unsafe extern "C" fn ntfs_rs_trim_free(
             return Ok(());
         }
         let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, EA_SCRATCH_BYTES) };
-        let (zero, rest) = scratch.split_at_mut(boot.record_bytes as usize);
+        let (zero, rest) = scratch.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
         let (raw, rest) = rest.split_at_mut(boot.record_bytes as usize);
         let (family, rest) = rest.split_at_mut(format::tx::RECORD_IMAGE);
         let mut volume = Volume::new(Device { context, callback: read }, boot)?;
-        volume.read_mft_zero(zero)?;
-        let mft = MftRecord::parse(zero, boot.bytes_per_sector)?;
+        let mft = volume.load_mft(zero)?;
         volume.read_mft_record(&mft, 6, raw)?;
         let record = MftRecord::parse(raw, boot.bytes_per_sector)?;
         volume.resolve_record(&mft, &record, family, rest)?;
@@ -357,7 +357,7 @@ fn node_info(
 ) -> Result<NodeInfo> {
     let boot = BootSector::parse(boot_bytes)?;
     let mut volume = Volume::new(Device { context, callback }, boot)?;
-    let (mft_space, rest) = scratch.split_at_mut(BUFFER_BYTES);
+    let (mft_space, rest) = scratch.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
     let (record_space, extension_space) = rest.split_at_mut(BUFFER_BYTES);
     let mft = volume.load_mft(mft_space)?;
     let (record_bytes, resolved) = record_space.split_at_mut(boot.record_bytes as usize);
@@ -505,48 +505,6 @@ fn node_info(
     })
 }
 
-/// Resolve one directory parent using the shared full-family validator.
-fn directory_parent(
-    volume: &mut Volume<Device>,
-    mft: &MftRecord<'_>,
-    reference: u64,
-    scratch: &mut [u8],
-) -> Result<u64> {
-    let number = reference_number(reference);
-    let n = volume.boot.record_bytes as usize;
-    let needed = n + 2 * format::tx::RECORD_IMAGE + n;
-    if scratch.len() < needed {
-        return Err(Error::Truncated);
-    }
-    let (raw, rest) = scratch.split_at_mut(n);
-    let (resolved, work) = rest.split_at_mut(format::tx::RECORD_IMAGE);
-    volume.read_mft_record(mft, number, raw)?;
-    let record = MftRecord::parse(raw, volume.boot.bytes_per_sector)?;
-    if record.flags()? & 3 != 3
-        || (reference_sequence(reference) != 0 && record.sequence_number()? != reference_sequence(reference))
-    {
-        return Err(Error::InvalidRecord);
-    }
-    if number == 5 {
-        return file_reference(number, record.sequence_number()?);
-    }
-    volume.resolve_record(mft, &record, resolved, work)?;
-    let record = MftRecord::from_decoded(resolved)?;
-    let mut parent = None;
-    for a in record.attributes() {
-        let a = a?;
-        if a.kind != 0x30 {
-            continue;
-        }
-        let candidate = format::bytes::u64_at(a.resident_value()?, 0)?;
-        if parent.is_some_and(|old| old != candidate) {
-            return Err(Error::InvalidAttributeList);
-        }
-        parent = Some(candidate);
-    }
-    parent.ok_or(Error::InvalidRecord)
-}
-
 /// Walk checked parent references to the root with a bounded cycle guard.
 fn directory_depth(
     volume: &mut Volume<Device>,
@@ -559,7 +517,7 @@ fn directory_depth(
         if number == 5 {
             return Ok(depth);
         }
-        let next = directory_parent(volume, mft, directory, scratch)?;
+        let next = volume.directory_parent(mft, directory, scratch)?;
         if reference_number(next) == number {
             return Err(Error::InvalidRecord);
         }
@@ -580,7 +538,7 @@ fn read_link(
     let boot = BootSector::parse(boot_bytes)?;
     let record_size = boot.record_bytes as usize;
     let mut volume = Volume::new(Device { context, callback }, boot)?;
-    let (mft_space, rest) = scratch.split_at_mut(BUFFER_BYTES);
+    let (mft_space, rest) = scratch.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
     let (record_space, rest) = rest.split_at_mut(BUFFER_BYTES);
     let mft = volume.load_mft(mft_space)?;
     let (record_bytes, resolved) = record_space.split_at_mut(record_size);
@@ -613,7 +571,7 @@ fn read_eas<'a>(
     let boot = BootSector::parse(boot_bytes)?;
     let record_size = boot.record_bytes as usize;
     let mut volume = Volume::new(Device { context, callback }, boot)?;
-    let (mft_space, rest) = scratch.split_at_mut(BUFFER_BYTES);
+    let (mft_space, rest) = scratch.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
     let (record_space, rest) = rest.split_at_mut(BUFFER_BYTES);
     let (_, stream) = rest.split_at_mut(BUFFER_BYTES);
     let mft = volume.load_mft(mft_space)?;
@@ -765,7 +723,7 @@ pub unsafe extern "C" fn ntfs_rs_read_upcase(
     let result = (|| {
         let boot = BootSector::parse(boot)?;
         let mut volume = Volume::new(Device { context, callback }, boot)?;
-        let (mft_space, rest) = space.split_at_mut(BUFFER_BYTES);
+        let (mft_space, rest) = space.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
         let (record_space, work) = rest.split_at_mut(BUFFER_BYTES);
         let mft = volume.load_mft(mft_space)?;
         load_upcase(&mut volume, &mft, record_space, work, output)?;
@@ -946,7 +904,7 @@ fn load_security<'a>(
 ) -> Result<&'a [u8]> {
     let boot = BootSector::parse(boot_bytes)?;
     let mut volume = Volume::new(Device { context, callback }, boot)?;
-    let (mft_space, rest) = scratch.split_at_mut(BUFFER_BYTES);
+    let (mft_space, rest) = scratch.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
     let (file_space, rest) = rest.split_at_mut(BUFFER_BYTES);
     let (secure_space, rest) = rest.split_at_mut(BUFFER_BYTES);
     let (index_space, rest) = rest.split_at_mut(BUFFER_BYTES + format::volume::FAMILY_SCRATCH_BYTES);
@@ -1409,6 +1367,11 @@ pub unsafe extern "C" fn ntfs_rs_hidden_names(
 }
 
 #[no_mangle]
+pub extern "C" fn ntfs_rs_probe_scratch_size() -> usize {
+    SCRATCH_BYTES
+}
+
+#[no_mangle]
 pub extern "C" fn ntfs_rs_ea_scratch_size() -> usize {
     EA_SCRATCH_BYTES
 }
@@ -1540,10 +1503,10 @@ pub unsafe extern "C" fn ntfs_rs_parent(
     let action = || -> Result<u64> {
         let boot = BootSector::parse(unsafe { core::slice::from_raw_parts(boot, 512) })?;
         let space = unsafe { core::slice::from_raw_parts_mut(scratch, EA_SCRATCH_BYTES) };
-        let (zero, rest) = space.split_at_mut(BUFFER_BYTES);
+        let (zero, rest) = space.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
         let mut volume = Volume::new(Device { context, callback }, boot)?;
         let mft = volume.load_mft(zero)?;
-        directory_parent(&mut volume, &mft, reference, rest)
+        volume.directory_parent(&mft, reference, rest)
     };
     match action() {
         Ok(parent) => {

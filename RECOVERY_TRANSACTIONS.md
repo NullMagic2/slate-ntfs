@@ -735,8 +735,10 @@ a slot reused by a fresh chain, as committed intent: it is redone where pages
 are still dirty and never undone. Records Windows starts exactly at
 `next_record_offset` and spills into the next page are read through that
 page's last LSN. MFT and index bitmap bits that Windows set ahead of a logged
-extension are bounded by the logged transfer. A cleanly shut down journal is
-treated as having nothing to apply.
+extension are bounded by the logged transfer. Directory replay locates the affected index block
+within that transfer, checks surviving cluster mappings, and updates only that
+block. A raw volume bitmap update must preserve bits past the last addressable
+cluster. A cleanly shut down journal is treated as having nothing to apply.
 
 Journal completion also finishes interrupted Slate deletions. When replay's
 complete audit finds only unreachable records, the planner stages the core

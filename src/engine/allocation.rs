@@ -316,10 +316,28 @@ pub fn find_free_run_planned<R: ReadAt>(
     cursor: u64,
     scratch: &mut [u8],
 ) -> Result<u64> {
-    if count == 0 || count > limit || scratch.len() < 512 {
+    find_free_run_in(volume, attr, plan, blocked, count, 1..limit, hint, cursor, false, scratch).map(|(start, _)| start)
+}
+
+/// Search only this physical range. A hint or cursor wrap cannot cross its boundaries.
+pub(crate) fn find_free_run_in<R: ReadAt>(
+    volume: &mut Volume<R>,
+    attr: Attribute<'_>,
+    plan: &BitmapPlan<'_>,
+    blocked: &[(u64, u64)],
+    count: u64,
+    range: core::ops::Range<u64>,
+    hint: Option<u64>,
+    cursor: u64,
+    allow_short: bool,
+    scratch: &mut [u8],
+) -> Result<(u64, u64)> {
+    let limit = range.end;
+    let minimum = if allow_short { 1 } else { count };
+    if count == 0 || minimum > limit.saturating_sub(range.start) || scratch.len() < BITMAP_SECTOR_BYTES as usize {
         return Err(Error::NoSpace);
     }
-    if let Some(start) = hint.filter(|h| *h > 0 && h.checked_add(count).is_some_and(|e| e <= limit)) {
+    if let Some(start) = hint.filter(|h| *h >= range.start && h.checked_add(count).is_some_and(|e| e <= limit)) {
         let mut free = true;
         let mut loaded = u64::MAX;
         for bit in start..start + count {
@@ -336,13 +354,17 @@ pub fn find_free_run_planned<R: ReadAt>(
             }
         }
         if free {
-            return Ok(start);
+            return Ok((start, count));
         }
     }
-    let cursor = cursor.clamp(1, limit);
+    let cursor = cursor.clamp(range.start, limit);
     // The second pass overlaps by count - 1 so a free run crossing the
     // cursor is still found. Never join the physical end to cluster zero.
-    for (from, end) in [(cursor, limit), (1, cursor.saturating_add(count - 1).min(limit))] {
+    let mut best = (0, 0);
+    for (from, end) in [(cursor, limit), (range.start, cursor.saturating_add(count - 1).min(limit))] {
+        if end - from < minimum {
+            continue;
+        }
         let mut consecutive = 0;
         for sector in from / 4096..end.div_ceil(4096) {
             read_sector(volume, attr, sector * 512, &mut scratch[..512])?;
@@ -361,7 +383,10 @@ pub fn find_free_run_planned<R: ReadAt>(
                     if byte & (1 << within) == 0 {
                         consecutive += 1;
                         if consecutive == count {
-                            return Ok(bit + 1 - count);
+                            return Ok((bit + 1 - count, count));
+                        }
+                        if allow_short && consecutive > best.1 {
+                            best = (bit + 1 - consecutive, consecutive);
                         }
                     } else {
                         consecutive = 0;
@@ -370,7 +395,11 @@ pub fn find_free_run_planned<R: ReadAt>(
             }
         }
     }
-    Err(Error::NoSpace)
+    if best.1 != 0 {
+        Ok(best)
+    } else {
+        Err(Error::NoSpace)
+    }
 }
 
 /// Largest leading set of runs whose shared mapping-pair encoding and

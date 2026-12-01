@@ -308,6 +308,15 @@ fn root_insert_delete_and_child_pointer() {
         let op = operation(12, 13, 56, 56, &e, &[]);
         execute(&mut b, &op, false, false);
         assert_eq!(&b[112..112 + e.len()], e);
+        const UPDATE_FILENAME_ROOT: u16 = 19;
+        const DUPLICATE_INFO_BYTES: usize = 56;
+        let old = b.clone();
+        let update = operation(UPDATE_FILENAME_ROOT, UPDATE_FILENAME_ROOT, 56, 56,
+                               &[0x31; DUPLICATE_INFO_BYTES], &[0; DUPLICATE_INFO_BYTES]);
+        execute(&mut b, &update, false, false);
+        assert_eq!(&b[136..136 + DUPLICATE_INFO_BYTES], &[0x31; DUPLICATE_INFO_BYTES]);
+        execute(&mut b, &update, true, false);
+        assert_eq!(b, old);
         if child {
             execute(&mut b, &operation(17, 0, 56, 56, &9u64.to_le_bytes(), &[]), false, false);
             assert_eq!(u64_at(&b, 112 + e.len() - 8).unwrap(), 9);
@@ -415,6 +424,12 @@ fn relative_index_deltas_use_declared_data_offset() {
     root[32 + e.len()..].copy_from_slice(&entry(false, true));
     let mut record = file(&[resident(0x90, 1, &root)]);
     let original = record.clone();
+    let replace = operation(opcodes::UPDATE_RECORD_DATA_ROOT, opcodes::UPDATE_RECORD_DATA_ROOT,
+                            56, 56, b"view", &(u32::MAX - 2).to_le_bytes());
+    execute(&mut record, &replace, false, false);
+    assert_eq!(&record[152..156], b"view");
+    execute(&mut record, &replace, true, false);
+    assert_eq!(record, original);
     let delta = operation(35, 35, 56, 56, &5u32.to_le_bytes(), &(-5i32).to_le_bytes());
     execute(&mut record, &delta, false, false);
     assert_eq!(u32_at(&record, 152).unwrap(), 2);

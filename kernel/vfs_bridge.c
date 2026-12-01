@@ -80,10 +80,8 @@
 #define NTFS_RS_METADATA_READAHEAD_PAGES 16UL
 #define NTFS_RS_SCRATCH_POOL 8
 #define NTFS_RS_UPCASE_BYTES (2U * 65536U)
-/* The decoded map of a split file table; an unsplit one is a single record. */
-#define NTFS_RS_TABLE_BYTES (16U * 1024U)
 #define NTFS_RS_KEPT_DESCRIPTORS 4096
-#define NTFS_RS_SCRATCH_BYTES (3U * NTFS_RS_BUFFER_BYTES)
+#define NTFS_RS_SCRATCH_BYTES ntfs_rs_probe_scratch_size()
 #define NTFS_RS_LOOKUP_BYTES ntfs_rs_lookup_scratch_size()
 #define NTFS_RS_SECURITY_BYTES ntfs_rs_security_scratch_size()
 #define NTFS_RS_MAX_GROUPS 64U
@@ -94,7 +92,7 @@
 #define NTFS_RS_BATCH_BYTES (1U << 19)
 /* One preallocation step under the volume lock: the engine's own piece. */
 #define NTFS_RS_ALLOCATE_STEP_BYTES (64LL << 20)
-#define NTFS_RS_SESSION_SCRATCH ((2U << 20) + 0x20000U + 2U * 4096U)
+#define NTFS_RS_SESSION_SCRATCH ntfs_rs_writer_security_scratch_size()
 /* B-tree/rename transactions; descriptor changes use a size reported by Rust. */
 #define NTFS_RS_MAX_DESCRIPTOR 0x20000U
 /* Largest EA value (NTFS entries have 16-bit value lengths). */
@@ -275,6 +273,7 @@ int ntfs_rs_write_data_at(void *, u64, const unsigned char *, size_t);
 /* NTFS interpretation belongs to ntfs_parser.rs and writer.rs. */
 extern u32 ntfs_rs_default_visibility(void);
 extern u32 ntfs_rs_visibility_bits(bool hidden, bool system, bool metadata);
+extern size_t ntfs_rs_probe_scratch_size(void);
 extern int ntfs_rs_probe(const unsigned char *data, size_t length, void *context,
 			 ntfs_rs_read_t read_at, unsigned char *scratch, size_t scratch_length);
 extern int ntfs_rs_stat(const unsigned char *data, size_t length, void *context,
@@ -328,6 +327,7 @@ extern int ntfs_rs_check_security(const unsigned char *, size_t, const void *, u
 extern size_t ntfs_rs_writer_size(void);
 extern size_t ntfs_rs_writer_hold_capacity(void);
 extern size_t ntfs_rs_journal_map_bytes(void);
+extern int ntfs_rs_writer_has_usn(const void *);
 extern int ntfs_rs_writer_init(void *, const unsigned char *, void *, ntfs_rs_read_t,
 			       ntfs_rs_write_t, ntfs_rs_flush_t, unsigned char *, unsigned char *, u64 *, int);
 extern size_t ntfs_rs_writer_pending(const void *);
@@ -422,6 +422,7 @@ struct ntfs_rs_inode {
 	u64 created;    /* NTFS creation time, reported as statx birth time. */
 	struct rcu_head rcu;
 	atomic_t open_files;
+    u32 usn_reasons; /* Canonical inode, serialized by io_lock. */
 	/* Canonical only: a writable open or a resize may have left allocation
 	 * past the end of the file for the last close to give back. */
 	atomic_t trim_due;
@@ -520,6 +521,9 @@ struct ntfs_rs_super {
 	struct ntfs_rs_scan_snapshot *scan_snapshot; /* Protected by io_lock. */
 	bool write_failed;
 	bool writer_ready;
+    bool usn_active;
+    struct ntfs_rs_usn_span *usn_ranges;
+    size_t usn_capacity;
 	/* The first device mount's view (1 Linux, 2 NTFS), and whether the volume
 	 * has since become reachable through another one. Until then no peer of
 	 * an inode can be watched, and nothing needs telling about a change. */
@@ -537,6 +541,7 @@ struct ntfs_rs_super {
 	spinlock_t table_lock;
 	unsigned char *table;
 	size_t table_bytes;
+	size_t table_capacity;
 	u64 table_start, table_end;
 	atomic64_t table_epoch;
 	/* The last $Bitmap count for statfs: its values, table_epoch, time, and
@@ -680,6 +685,15 @@ static u64 ntfs_rs_from_ts(struct timespec64 ts)
 	return (u64)seconds * 10000000ULL + (u64)ts.tv_nsec / 100;
 }
 
+u64 ntfs_rs_change_time(void);
+u64 ntfs_rs_change_time(void)
+{
+    struct timespec64 now;
+
+    ktime_get_real_ts64(&now);
+    return ntfs_rs_from_ts(now);
+}
+
 #define NTFS_RS_LINUX_FLAGS (FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL)
 static void ntfs_rs_apply_linux_flags(struct inode *inode)
 {
@@ -755,6 +769,56 @@ static int ntfs_rs_inode_matches(struct inode *inode, void *data)
 	return inode->i_ino == (key->reference & NTFS_RS_RECORD_MASK) &&
 		inode->i_generation == key->reference >> 48 &&
 		ntfs_rs_native(inode) == key->native && ntfs_rs_limits(inode) == key->limits;
+}
+
+/* The writer grows this array only when disjoint ranges of open files need it.
+ * Its contents and lifetime are protected by the volume transaction lock. */
+struct ntfs_rs_usn_span { u64 reference, start, end; };
+
+void *ntfs_rs_change_ranges(void *context, size_t need);
+void *ntfs_rs_change_ranges(void *context, size_t need)
+{
+    struct ntfs_rs_super *state = ((struct super_block *)context)->s_fs_info;
+    struct ntfs_rs_usn_span *rows;
+    size_t capacity;
+
+    if (need <= state->usn_capacity)
+        return state->usn_ranges;
+    if (check_mul_overflow(need, (size_t)2, &capacity))
+        return NULL;
+    rows = kvcalloc(capacity, sizeof(*rows), GFP_NOFS);
+    if (!rows)
+        return NULL;
+    if (state->usn_capacity)
+        memcpy(rows, state->usn_ranges, state->usn_capacity * sizeof(*rows));
+    kvfree(state->usn_ranges);
+    state->usn_ranges = rows;
+    state->usn_capacity = capacity;
+    return rows;
+}
+
+/* Last close and namespace changes share io_lock. RCU keeps immutable inode
+ * identity and its private allocation alive while inspecting the open count. */
+bool ntfs_rs_change_status(void *context, u64 reference, bool update, u32 *reasons);
+bool ntfs_rs_change_status(void *context, u64 reference, bool update, u32 *reasons)
+{
+    struct ntfs_rs_key key = { reference, false, 0 };
+    struct ntfs_rs_inode *private;
+    struct inode *inode;
+    bool open = false;
+
+    rcu_read_lock();
+    inode = find_inode_rcu(context, ntfs_rs_hash(&key), ntfs_rs_inode_matches, &key);
+    private = inode ? READ_ONCE(inode->i_private) : NULL;
+    if (private) {
+        open = atomic_read(&private->open_files) != 0;
+        if (update)
+            private->usn_reasons = *reasons;
+        else
+            *reasons = private->usn_reasons;
+    }
+    rcu_read_unlock();
+    return open;
 }
 
 /* Return a referenced cached projection (policy 0 is the canonical inode). */
@@ -1054,7 +1118,7 @@ size_t ntfs_rs_table_copy(void *context, unsigned char *output, size_t capacity)
 	struct ntfs_rs_super *state = ((struct super_block *)context)->s_fs_info;
 	size_t length;
 
-	if (!state || !state->table || !READ_ONCE(state->table_bytes))
+	if (!state || !READ_ONCE(state->table_bytes))
 		return 0;
 	spin_lock(&state->table_lock);
 	length = state->table_bytes <= capacity ? state->table_bytes : 0;
@@ -1083,17 +1147,28 @@ void ntfs_rs_table_store(void *context, const unsigned char *table, size_t lengt
 {
 	struct ntfs_rs_super *state = ((struct super_block *)context)->s_fs_info;
 
-	if (!state || !state->table || !length || length > NTFS_RS_TABLE_BYTES)
-		return;
-	spin_lock(&state->table_lock);
-	/* Decoded across a metadata change: possibly from both sides of it. */
-	if (atomic64_read(&state->table_epoch) == epoch) {
-		memcpy(state->table, table, length);
-		state->table_start = start;
-		state->table_end = end;
-		state->table_bytes = length;
-	}
-	spin_unlock(&state->table_lock);
+    unsigned char *replacement = NULL;
+
+    if (!state || !length)
+        return;
+    if (length > READ_ONCE(state->table_capacity)) {
+        replacement = kvmalloc(length, GFP_NOFS);
+        if (!replacement)
+            return;
+    }
+    spin_lock(&state->table_lock);
+    if (atomic64_read(&state->table_epoch) == epoch) {
+        if (length > state->table_capacity) {
+            swap(state->table, replacement);
+            WRITE_ONCE(state->table_capacity, length);
+        }
+        memcpy(state->table, table, length);
+        state->table_start = start;
+        state->table_end = end;
+        state->table_bytes = length;
+    }
+    spin_unlock(&state->table_lock);
+    kvfree(replacement);
 }
 
 int ntfs_rs_hold_at(void *context, u64 offset, const unsigned char *data,
@@ -4648,7 +4723,7 @@ static int ntfs_rs_open(struct inode *inode, struct file *file)
 }
 
 extern int ntfs_rs_writer_trim(void *, void *, ntfs_rs_read_t, ntfs_rs_write_t,
-                              ntfs_rs_flush_t, unsigned char *, u64);
+                              ntfs_rs_flush_t, unsigned char *, u64, bool);
 
 static int ntfs_rs_release(struct inode *inode, struct file *file)
 {
@@ -4666,15 +4741,24 @@ static int ntfs_rs_release(struct inode *inode, struct file *file)
         /* Most closes end a read: only a file that may hold allocation past
          * its end needs the volume lock, which every other operation on the
          * volume would otherwise wait behind. */
+        bool serialize_close = READ_ONCE(state->usn_active);
+        bool close_usn;
+        if (serialize_close)
+            down_write(&state->io_lock);
+        close_usn = serialize_close && ntfs_rs_shared(inode)->usn_reasons;
         if (!atomic_dec_and_test(&ntfs_rs_shared(inode)->open_files) ||
-            !atomic_xchg(&ntfs_rs_shared(inode)->trim_due, 0))
+            !(atomic_xchg(&ntfs_rs_shared(inode)->trim_due, 0) || close_usn)) {
+            if (serialize_close)
+                up_write(&state->io_lock);
             return 0;
-        down_write(&state->io_lock);
+        }
+        if (!serialize_close)
+            down_write(&state->io_lock);
         ntfs_rs_make_room(state);
         atomic_set(&ntfs_rs_shared(inode)->blocks_known, 0);
         if (inode->i_nlink && state->writer_ready && !state->write_failed) {
             int error = ntfs_rs_writer_trim(state->writer, NTFS_RS_IO(inode->i_sb),
-                state->op_scratch, inode->i_ino | ((u64)inode->i_generation << 48));
+                state->op_scratch, inode->i_ino | ((u64)inode->i_generation << 48), close_usn);
             if (error) {
                 ntfs_rs_poison(state, __func__);
                 mapping_set_error(inode->i_mapping, error);
@@ -6300,8 +6384,7 @@ static int ntfs_rs_start_writer(struct super_block *sb)
         state->held = kvzalloc(sizeof(*state->held) * state->held_capacity, GFP_KERNEL);
     }
     if (!state->writer) state->writer = kzalloc(ntfs_rs_writer_size(), GFP_KERNEL);
-    if (!state->op_scratch || !state->batch_arena || !state->journal_map || !state->held || !state->writer ||
-        ntfs_rs_writer_security_scratch_size() > NTFS_RS_SESSION_SCRATCH) {
+    if (!state->op_scratch || !state->batch_arena || !state->journal_map || !state->held || !state->writer) {
         result = -ENOMEM;
         goto out;
     }
@@ -6316,6 +6399,7 @@ static int ntfs_rs_start_writer(struct super_block *sb)
     result = ntfs_rs_writer_reclaim_orphans(state->writer, NTFS_RS_IO(sb),
         state->op_scratch, &reclaimed);
     if (result) { ntfs_rs_poison(state, __func__); goto out; }
+    state->usn_active = ntfs_rs_writer_has_usn(state->writer);
     state->writer_ready = true;
     state->sb = sb;
     INIT_DELAYED_WORK(&state->drain_work, ntfs_rs_drain_work);
@@ -6365,7 +6449,6 @@ static int ntfs_rs_fill_super(struct super_block *sb, struct fs_context *fc)
 	spin_lock_init(&state->table_lock);
 	mutex_init(&state->space_lock);
 	xa_init(&state->descriptors);
-	state->table = kvmalloc(NTFS_RS_TABLE_BYTES, GFP_KERNEL);
 	INIT_LIST_HEAD(&state->reclaim_list);
     atomic_set(&state->orphan_count, 0);
     xa_init_flags(&state->visibility, XA_FLAGS_ALLOC);
@@ -6866,6 +6949,7 @@ static void ntfs_rs_kill_super(struct super_block *sb)
 		kvfree(state->held);
 		kvfree(state->batch_arena);
 		kvfree(state->journal_map);
+        kvfree(state->usn_ranges);
 		kvfree(state->op_scratch);
 		kvfree(state->upcase);
 		kvfree(state->table);
@@ -6916,6 +7000,6 @@ static const struct kernel_param_ops ntfs_rs_core_hash_ops = {
 module_param_cb(core_hash, &ntfs_rs_core_hash_ops, &ntfs_rs_core_hash, 0444);
 MODULE_PARM_DESC(core_hash, "Read-only fingerprint of the compiled Rust NTFS core");
 MODULE_LICENSE("Dual MIT/GPL");
-MODULE_VERSION("0.7.8");
+MODULE_VERSION("0.7.9");
 MODULE_ALIAS_FS("ntfsrs");
 MODULE_DESCRIPTION("slate-ntfs Rust filesystem with experimental journaled writes, B-tree renames and native ACL updates");

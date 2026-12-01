@@ -659,6 +659,8 @@ fn mft_bitmap_reconstruction_survives_every_journal_boundary() {
 #[test]
 #[ignore = "requires SLATE_NTFS_TEST_WINDOWS_CLEAN_IMAGE, a retained clean Windows volume"]
 fn dirty_only_volume_journal_preserves_settings_and_legacy_resume() {
+    use ntfs_rs::volume_info::{VOLUME_FLAGS_OFFSET, VOLUME_IS_DIRTY, WRITABLE_VOLUME_FLAGS};
+    const DIRTY_SETTINGS: u16 = WRITABLE_VOLUME_FLAGS | VOLUME_IS_DIRTY;
     let source = std::path::PathBuf::from(std::env::var_os("SLATE_NTFS_TEST_WINDOWS_CLEAN_IMAGE").unwrap());
     let original = std::fs::read(&source).unwrap();
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -680,7 +682,8 @@ fn dirty_only_volume_journal_preserves_settings_and_legacy_resume() {
             ntfs_rs::volume_info::ATTR_VOLUME_INFORMATION,
             &[],
             &mut |value| {
-                value[10..12].copy_from_slice(&0x81_u16.to_le_bytes());
+                value[VOLUME_FLAGS_OFFSET..VOLUME_FLAGS_OFFSET + size_of::<u16>()]
+                    .copy_from_slice(&DIRTY_SETTINGS.to_le_bytes());
                 Ok(())
             },
             &mut edits,
@@ -699,7 +702,7 @@ fn dirty_only_volume_journal_preserves_settings_and_legacy_resume() {
     let dirty = std::fs::read(&image).unwrap();
     let report = checker::check_device(&image, Default::default(), None).unwrap();
     assert_eq!(report.log_state, "empty-checkpoint");
-    assert_eq!(report.volume_flags, 0x81);
+    assert_eq!(report.volume_flags, DIRTY_SETTINGS);
     assert!(structural_repair_plan(&image, &mut |_| {}, PlanInputs::default()).unwrap().is_empty());
     mft_publication_journal_boundaries(&image);
 
@@ -726,13 +729,13 @@ fn dirty_only_volume_journal_preserves_settings_and_legacy_resume() {
     assert_eq!(records[2].physical, records[1].physical);
     assert_eq!(records[3].physical, records[0].physical);
     for index in 0..2 {
-        assert_eq!(records[index].before, 0x81_u16.to_le_bytes());
-        assert_eq!(records[index].after, 0x81_u16.to_le_bytes());
-        assert_eq!(records[index + 2].after, 0x80_u16.to_le_bytes());
+        assert_eq!(records[index].before, DIRTY_SETTINGS.to_le_bytes());
+        assert_eq!(records[index].after, DIRTY_SETTINGS.to_le_bytes());
+        assert_eq!(records[index + 2].after, WRITABLE_VOLUME_FLAGS.to_le_bytes());
     }
     drop(reader);
     for index in 2..4 {
-        stored[offsets[index]..offsets[index] + 2].copy_from_slice(&0x81_u16.to_le_bytes());
+        stored[offsets[index]..offsets[index] + 2].copy_from_slice(&DIRTY_SETTINGS.to_le_bytes());
     }
     let trailer = stored.len() - 8;
     let checksum = repair_checksum(0, &stored[..trailer]).to_le_bytes();
@@ -740,15 +743,72 @@ fn dirty_only_volume_journal_preserves_settings_and_legacy_resume() {
     std::fs::write(&journal, stored).unwrap();
     apply_in_place_journal(open(&image), &journal, true, None, InPlaceOperation::Repair, None, &mut |_| {}).unwrap();
     assert_eq!(std::fs::read(&image).unwrap(), dirty);
-    assert_eq!(checker::check_device(&image, Default::default(), None).unwrap().volume_flags, 0x81);
+    assert_eq!(checker::check_device(&image, Default::default(), None).unwrap().volume_flags, DIRTY_SETTINGS);
     let current = directory.join("current.journal");
     apply_in_place_journal(open(&image), &current, false, None, InPlaceOperation::Repair, None, &mut |_| {}).unwrap();
     let report = checker::check_device(&image, Default::default(), None).unwrap();
-    assert_eq!(report.volume_flags, 0x80);
+    assert_eq!(report.volume_flags, WRITABLE_VOLUME_FLAGS);
     assert_eq!(report.log_state, "empty-checkpoint");
     assert!(report.passed() && report.write_ready());
     assert!(checker::consistency::audit(&image, boot, Default::default()).unwrap().passed());
     assert_eq!(std::fs::read(&source).unwrap(), original);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[ignore = "requires SLATE_NTFS_TEST_NT4_IMAGE with a populated change journal and the NT4 mount marker"]
+fn interrupted_nt4_repair_publishes_one_journal_generation() {
+    let source = std::path::PathBuf::from(std::env::var_os("SLATE_NTFS_TEST_NT4_IMAGE").unwrap());
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("slate-nt4-repair-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let image = directory.join("volume.img");
+    let journal = directory.join("repair.journal");
+    std::fs::copy(&source, &image).unwrap();
+    let original = checker::probe(&source).unwrap().info.flags;
+    assert_ne!(original & VOLUME_MOUNTED_ON_NT4, 0);
+    let history = |path: &Path| {
+        let mut volume = checker::open_volume(path).unwrap();
+        let zero = checker::consistency::mft_image(&mut volume).unwrap();
+        let mft = MftRecord::from_decoded(&zero).unwrap();
+        let number = extend_metadata_file(&mut volume, &mft, "$UsnJrnl").unwrap().unwrap();
+        let family = RepairFamily::load(&mut volume, &mft, number).unwrap();
+        let record = MftRecord::from_decoded(&family.logical).unwrap();
+        let mut config = [0; USN_MAX_BYTES];
+        volume.read_attribute(record.stream(ATTR_DATA, USN_MAX_NAME).unwrap(), 0, &mut config).unwrap();
+        let stream = record.stream(ATTR_DATA, USN_J_NAME).unwrap();
+        (u64_at(&config, USN_ID_OFFSET).unwrap(), u64_at(&config, USN_LOW_OFFSET).unwrap(), stream.data_size().unwrap())
+    };
+    let before = history(&image);
+    let open = || OpenOptions::new().read(true).write(true).open(&image).unwrap();
+    let options = RepairOptions {
+        index_audit: checker::consistency::AuditOptions {
+            index_check: checker::consistency::IndexCheck::Quick,
+            skip_directory_cycles: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let operation = InPlaceOperation::RepairWithOptions(options);
+    let error = apply_in_place_journal(open(), &journal, false, None, operation, Some(1), &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("injected"), "{error}");
+    let count = u64_at(&std::fs::read(&journal).unwrap(), 32).unwrap();
+    // Interrupt again just after the mirror publishes its final word.
+    let error = apply_in_place_journal(open(), &journal, true, None, operation, Some(count), &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("injected"), "{error}");
+    assert_ne!(checker::probe(&image).unwrap().info.flags & VOLUME_MOUNTED_ON_NT4, 0);
+    let applied = history(&image);
+    assert_ne!(applied.0, before.0);
+    let alignment = USN_RESTART_ALIGNMENT.max(u64::from(checker::probe(&source).unwrap().boot.cluster_bytes));
+    assert_eq!(applied.1, before.2.next_multiple_of(alignment));
+    assert_eq!(applied.2, applied.1);
+    apply_in_place_journal(open(), &journal, true, None, operation, None, &mut |_| {}).unwrap();
+    assert_eq!(history(&image), applied);
+    assert_eq!(history(&source), before);
+    let info = checker::probe(&image).unwrap().info;
+    assert_eq!(info.flags, ntfs_rs::volume_info::flags_after_repair(flags_after_mount_repair(original)));
+    assert!(info.supports_writes());
     std::fs::remove_dir_all(directory).unwrap();
 }
 

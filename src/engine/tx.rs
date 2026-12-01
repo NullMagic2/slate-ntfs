@@ -5,7 +5,7 @@
 //! or OS resources. Commit validates all images before the shared journal
 //! publishes them; an earlier error cannot change the volume.
 
-use super::allocation::{find_free_run_planned, BitmapPlan, BITMAP_PLAN_BYTES, BITMAP_SLOT};
+use super::allocation::{find_free_run_in, BitmapPlan, BITMAP_PLAN_BYTES, BITMAP_SLOT};
 use super::attrlist::ListEntry;
 use super::batch::{Ranges, QUARANTINE};
 use super::boot::BootSector;
@@ -76,6 +76,8 @@ pub(crate) const N_FREED: u8 = 8;
 pub(crate) const N_ROOT: u8 = 16;
 
 pub struct Tx<'s> {
+    pub(crate) range_edits: super::change_journal::RangeEdits,
+    pub(crate) change_journal: Option<super::change_journal::Journal>,
     pub(crate) linux_compatibility: bool,
     pub(crate) boot: BootSector,
     pub(crate) records: &'s mut [u8],
@@ -85,6 +87,7 @@ pub struct Tx<'s> {
     pub(crate) temp: &'s mut [u8],
     pub(crate) io_buf: &'s mut [u8],
     pub(crate) mft_zero: &'s mut [u8],
+    pub(crate) mft_edit: &'s mut [u8],
     pub(crate) bitmap_record: &'s mut [u8],
     pub(crate) upcase: &'s mut [u8],
     pub(crate) upcase_loaded: bool,
@@ -151,10 +154,9 @@ impl<'s> Tx<'s> {
         records.fill(0);
         nodes[..].chunks_exact_mut(NODE_SLOT).for_each(|n| n[..NODE_HEAD].fill(0));
         // The map of the whole table, also when it is split across records.
-        let mft_zero = {
-            let range = volume.locate_mft(mft_space)?;
-            &mut mft_space[range]
-        };
+        let range = volume.locate_mft(mft_space)?;
+        let (decoded, mft_edit) = mft_space.split_at_mut(range.end);
+        let mft_zero = &mut decoded[range];
         let mft = MftRecord::from_decoded(mft_zero)?;
         unnamed(&mft, ATTR_DATA)?;
         volume.read_mft_record(&mft, 6, bitmap_record)?;
@@ -163,6 +165,8 @@ impl<'s> Tx<'s> {
         let total_clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
         Ok((
             Self {
+                change_journal: writer.change_journal,
+                range_edits: Default::default(),
                 linux_compatibility: writer.linux_compatibility,
                 boot,
                 records,
@@ -172,6 +176,7 @@ impl<'s> Tx<'s> {
                 temp,
                 io_buf,
                 mft_zero,
+                mft_edit,
                 bitmap_record,
                 upcase,
                 upcase_loaded: false,
@@ -268,6 +273,9 @@ impl<'s> Tx<'s> {
     /// reference carries one (non-zero upper 16 bits).
     pub fn load_record<R: ReadAt>(&mut self, volume: &mut Volume<R>, reference: u64) -> Result<usize> {
         let number = reference_number(reference);
+        if self.change_journal.is_some_and(|j| reference_number(j.reference) == number) {
+            return Err(Error::NotPermitted);
+        }
         let mut free = None;
         for i in 0..MAX_RECORDS {
             let slot = self.rec_slot(i);
@@ -723,7 +731,7 @@ impl<'s> Tx<'s> {
     // Kernel stacks are small: this frame must end before the commit descends
     // into the journal and the block layer.
     #[inline(never)]
-    fn allocate_table_extension<R: ReadAt>(&mut self, volume: &mut Volume<R>, reach: u64) -> Result<usize> {
+    pub(crate) fn allocate_table_extension<R: ReadAt>(&mut self, volume: &mut Volume<R>, reach: u64) -> Result<usize> {
         let end = self.record_limit()?.min(reach);
         let record_bytes = self.record_bytes();
         let mut number = super::mft_growth::FIRST_TABLE_EXTENSION;
@@ -973,17 +981,34 @@ impl<'s> Tx<'s> {
         if bitmap.nonresident {
             return self.mft_bits.change(volume, bitmap, number, 1, on, bitmap.data_size()? * 8);
         }
-        let zero = self.load_family(volume, self.mft_reference()?)?;
-        let at = record_edit::require(self.record(zero), ATTR_BITMAP, &[])?;
-        let offset = record_edit::resident_value_offset(self.record(zero), at)?;
-        let value = record_edit::resident_value(self.record(zero), at)?;
+        let zero = self.load_record(volume, self.mft_reference()?)?;
+        let record = MftRecord::from_decoded(self.record(zero))?;
+        let split = record.physical_attribute(super::mft::ATTR_ATTRIBUTE_LIST, &[])?.is_some();
+        let slot = if split {
+            let owner = self.table_stream_owners(volume, zero, ATTR_BITMAP)?.head.file_reference;
+            self.rec_slot_mut(zero)[FAMILY_STATE] = FAMILY_PACKED;
+            self.load_record(volume, owner)?
+        } else {
+            zero
+        };
+        let record = MftRecord::from_decoded(self.record(slot))?;
+        let current = record.physical_attribute(ATTR_BITMAP, &[])?.ok_or(Error::InvalidAttributeList)?;
+        if current.nonresident {
+            // Growth staged the resident bitmap in new clusters in this transaction.
+            let data = &self.records[slot * REC_SLOT + REC_HEAD + MAX_RECORD..(slot + 1) * REC_SLOT];
+            let bitmap = MftRecord::from_decoded(data)?.attribute_at(current.record_offset())?;
+            return self.mft_bits.change(volume, bitmap, number, 1, on, bitmap.data_size()? * 8);
+        }
+        let at = current.record_offset();
+        let offset = record_edit::resident_value_offset(self.record(slot), at)?;
+        let value = record_edit::resident_value(self.record(slot), at)?;
         let byte = usize::try_from(number / 8).map_err(|_| Error::Overflow)?;
         let old = *value.get(byte).ok_or(Error::InvalidRecord)?;
         let mask = 1 << (number % 8);
         if (old & mask != 0) == on {
             return Err(Error::InvalidRecord);
         }
-        self.record_mut(zero)[offset + byte] = if on { old | mask } else { old & !mask };
+        self.record_mut(slot)[offset + byte] = if on { old | mask } else { old & !mask };
         Ok(())
     }
 
@@ -1021,33 +1046,105 @@ impl<'s> Tx<'s> {
         Ok(false)
     }
 
-    /// Reserve count contiguous free clusters in the pending $Bitmap.
+    /// Allocation preference only: every unclaimed cluster remains free in $Bitmap.
+    fn mft_zone(&self) -> core::ops::Range<u64> {
+        const MFT_ZONE_DIVISOR: u64 = 8;
+        let length = self.total_clusters / MFT_ZONE_DIVISOR;
+        let start = self.boot.mft_lcn.min(self.total_clusters - length).max(1);
+        start..start + length
+    }
+
+    /// Ordinary data and other metadata use the space outside the table zone first.
     pub fn allocate_clusters<R: ReadAt>(
         &mut self,
         volume: &mut Volume<R>,
         count: u64,
         hint: Option<u64>,
     ) -> Result<u64> {
+        self.allocate_data_run(volume, count, hint, false).map(|(start, _)| start)
+    }
+
+    /// Splittable streams can take shorter runs outside the zone before using it.
+    pub(crate) fn allocate_data_run<R: ReadAt>(
+        &mut self,
+        volume: &mut Volume<R>,
+        count: u64,
+        hint: Option<u64>,
+        allow_short: bool,
+    ) -> Result<(u64, u64)> {
+        let zone = self.mft_zone();
+        let mut outside = [1..zone.start, zone.end..self.total_clusters];
+        if hint.unwrap_or(self.next_cluster) >= zone.start {
+            outside.swap(0, 1);
+        }
+        let (start, length) = match self.reserve_run(volume, count, hint, &outside, allow_short) {
+            // Include the boundaries so an otherwise usable contiguous run cannot be lost.
+            Err(Error::NoSpace) => self.reserve_run(volume, count, hint, &[1..self.total_clusters], allow_short)?,
+            result => result?,
+        };
+        self.next_cluster = start + length;
+        Ok((start, length))
+    }
+
+    /// Table growth has first choice of its zone. Keep the file-data cursor in place.
+    pub(super) fn allocate_table_clusters<R: ReadAt>(
+        &mut self,
+        volume: &mut Volume<R>,
+        count: u64,
+        hint: Option<u64>,
+        adjacent: bool,
+    ) -> Result<u64> {
+        if adjacent {
+            let start = hint.filter(|&n| n > 0).ok_or(Error::NoSpace)?;
+            let end = start.checked_add(count).filter(|&n| n <= self.total_clusters).ok_or(Error::NoSpace)?;
+            return self.reserve_run(volume, count, None, &[start..end], false).map(|(lcn, _)| lcn);
+        }
+        self.reserve_run(volume, count, hint, &[self.mft_zone(), 1..self.total_clusters], false).map(|(lcn, _)| lcn)
+    }
+
+    fn reserve_run<R: ReadAt>(
+        &mut self,
+        volume: &mut Volume<R>,
+        count: u64,
+        hint: Option<u64>,
+        ranges: &[core::ops::Range<u64>],
+        allow_short: bool,
+    ) -> Result<(u64, u64)> {
         let record = MftRecord::from_decoded(self.bitmap_record)?;
         let attr = unnamed(&record, ATTR_DATA)?;
-        let lcn = find_free_run_planned(
-            volume,
-            attr,
-            &self.clusters,
-            self.blocked.as_slice(),
-            count,
-            self.total_clusters,
-            hint,
-            self.next_cluster,
-            self.io_buf,
-        )?;
-        // A corrupt bitmap must never let a stream alias protected metadata.
-        if self.protected_overlap(lcn, count)? {
+        let mut best = (0, 0);
+        for range in ranges {
+            let found = match find_free_run_in(
+                volume,
+                attr,
+                &self.clusters,
+                self.blocked.as_slice(),
+                count,
+                range.clone(),
+                hint,
+                self.next_cluster,
+                allow_short,
+                self.io_buf,
+            ) {
+                Err(Error::NoSpace) => continue,
+                result => result?,
+            };
+            if found.1 > best.1 {
+                best = found;
+            }
+            if best.1 == count {
+                break;
+            }
+        }
+        let (start, length) = best;
+        if length == 0 {
+            return Err(Error::NoSpace);
+        }
+        if self.protected_overlap(start, length)? {
             return Err(Error::InvalidRunlist);
         }
-        self.clusters.change(volume, attr, lcn, count, true, self.total_clusters)?;
-        self.next_cluster = lcn + count;
-        Ok(lcn)
+        self.clusters.change(volume, attr, start, length, true, self.total_clusters)?;
+        Ok(best)
     }
 
     /// Reserve clusters for a metadata stream without moving the cursor that
@@ -1184,6 +1281,7 @@ impl<'s> Tx<'s> {
             aux_owner,
             freed,
             freed_overflow,
+            range_edits,
             next_record,
             next_cluster,
             ..
@@ -1303,6 +1401,7 @@ impl<'s> Tx<'s> {
             }
         }
         writer.commit_metadata(io, &mut patches[..count], journal)?;
+        range_edits.commit(writer, io).inspect_err(|_| writer.failed = true)?;
         // Forget trim ownership only after deletion is accepted; a rejected
         // delete must retain its file's preallocation for close/unmount.
         for p in &patches[..count] {

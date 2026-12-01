@@ -7,6 +7,9 @@
 #[path = "../ntfs_parser.rs"]
 mod kernel_adapter;
 
+// The embedded core tests use the same crate-root paths as the standalone library.
+use kernel_adapter::format::{bytes, index_tree, sha256};
+
 // The probe-only host test links the Rust adapter without the C VFS bridge.
 #[no_mangle]
 pub extern "C" fn ntfs_rs_hold_at(
@@ -81,7 +84,7 @@ fn ffi_probe_reads_an_ntfs_image() {
     let mut file = File::open(path).unwrap();
     let mut boot = [0_u8; 512];
     file.read_exact(&mut boot).unwrap();
-    let mut scratch = vec![0_u8; 3 * 65_536];
+    let mut scratch = vec![0_u8; kernel_adapter::ntfs_rs_probe_scratch_size()];
     // SAFETY: Pointers refer to live, non-overlapping buffers and the File
     // remains live until the synchronous probe completes.
     let status = unsafe {
@@ -316,6 +319,26 @@ fn mapped_extents_match_read_file() {
 }
 
 #[no_mangle]
+pub extern "C" fn ntfs_rs_change_ranges(_context: *mut std::ffi::c_void, _count: usize) -> *mut std::ffi::c_void {
+    std::ptr::null_mut()
+}
+
+#[no_mangle]
+pub extern "C" fn ntfs_rs_change_status(
+    _context: *mut std::ffi::c_void,
+    _reference: u64,
+    _update: bool,
+    _reasons: *mut u32,
+) -> bool {
+    false
+}
+
+#[no_mangle]
+pub extern "C" fn ntfs_rs_change_time() -> u64 {
+    1
+}
+
+#[no_mangle]
 pub extern "C" fn ntfs_rs_mount_refusal(_context: *mut std::ffi::c_void, _reason: *const u8, _length: usize) {}
 
 /// Engine I/O over a test image copy. Pending metadata images stay in memory
@@ -399,8 +422,8 @@ unsafe extern "C" fn collect_name(
 /// entry; resuming by ordinal skipped as many entries as had been deleted.
 #[test]
 fn listing_resumes_after_deleted_names() {
-    use kernel_adapter::format::{batch::BATCH_BYTES, boot::BootSector, file_lifecycle::NodeKind};
     use kernel_adapter::format::resident_writer::{Writer, METADATA_SCRATCH_BYTES};
+    use kernel_adapter::format::{batch::BATCH_BYTES, boot::BootSector, file_lifecycle::NodeKind};
     const ENTRIES: usize = 300;
     const BATCH: usize = 16;
     let Some(source) = std::env::var_os("SLATE_LIFECYCLE_SOURCE") else {
@@ -428,13 +451,14 @@ fn listing_resumes_after_deleted_names() {
     }
     writer.checkpoint(&mut image, &mut scratch).unwrap();
 
-    let mut listing = vec![0_u8; 6 * 65_536];
+    let mut listing = vec![0_u8; kernel_adapter::ntfs_rs_lookup_scratch_size()];
     let mut cursor: Option<Vec<u8>> = None;
     let mut seen = std::collections::BTreeSet::new();
     loop {
         let mut batch = ListingBatch { limit: BATCH, entries: Vec::new() };
         let (resume, resume_length) = cursor.as_ref().map_or((std::ptr::null(), 0), |name| (name.as_ptr(), name.len()));
-        let scratch_length = if resume_length == 0 { 3 * 65_536 } else { listing.len() };
+        let scratch_length =
+            if resume_length == 0 { kernel_adapter::ntfs_rs_probe_scratch_size() } else { listing.len() };
         // SAFETY: Live, non-overlapping buffers; the File and batch outlive the call.
         let status = unsafe {
             kernel_adapter::ntfs_rs_readdir(

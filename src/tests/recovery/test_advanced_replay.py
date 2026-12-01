@@ -136,6 +136,115 @@ def run_case(d,base,name,specs,expected,**kwargs):
     again=d/(name+'-again.img');run(CHECKER,'--replay-to',out,again);assert digest(out)==digest(again)
     print('PASS',name,count,'durable boundaries',flush=True)
 
+INDEX_BLOCK_BYTES = 4096
+INDEX_CLUSTER_BYTES = 2 * INDEX_BLOCK_BYTES
+ROOT_RECORD = 5
+INDEX_ALLOCATION = 0xa0
+OPEN_ATTRIBUTE = 28
+UPDATE_FILENAME_ALLOCATION = 20
+UPDATE_NONRESIDENT_VALUE = 8
+DELETE_DIRTY_CLUSTERS = 10
+INDEX_HEADER_OFFSET = 24
+DUPLICATED_INFO_OFFSET = 24
+DUPLICATED_INFO_BYTES = 56
+FIXTURE_FILE_COUNT = 140
+
+
+def displaced_index_cases(directory):
+    # Format an index with two independent INDX blocks per cluster. Growing
+    # the root also puts the index root in an extension record on this image.
+    base = directory / 'displaced-base.img'
+    with base.open('wb') as image:
+        image.truncate(64 * 1024 * 1024)
+    run('mkfs.ntfs', '-F', '-Q', '-c', str(INDEX_CLUSTER_BYTES), base)
+    data = directory / 'index-file'
+    data.write_bytes(b'index fixture')
+    for number in range(FIXTURE_FILE_COUNT):
+        run('ntfscp', '-f', base, data, f'/sample-index-{number}.txt')
+    layout = geometry(base)
+    with base.open('rb') as image:
+        image.seek(layout['mft'] + ROOT_RECORD * layout['size'])
+        root = decode(image.read(layout['size']))
+        attribute = next(offset for offset, kind in attrs(root) if kind == INDEX_ALLOCATION)
+        pair = attribute + u(root, attribute + 32, 2)
+        physical = []
+        lcn = 0
+        while len(physical) < 2:
+            count_width = root[pair] & 15
+            delta_width = root[pair] >> 4
+            assert count_width and delta_width
+            count = u(root, pair + 1, count_width)
+            delta = pair + 1 + count_width
+            lcn += int.from_bytes(root[delta:delta + delta_width], 'little', signed=True)
+            physical.extend(range(lcn, lcn + min(count, 2 - len(physical))))
+            pair = delta + delta_width
+        first_lcn, next_lcn = physical
+        image.seek(first_lcn * INDEX_CLUSTER_BYTES)
+        neighbour = image.read(INDEX_BLOCK_BYTES)
+        block = decode(image.read(INDEX_BLOCK_BYTES))
+        image.seek(next_lcn * INDEX_CLUSTER_BYTES)
+        trailing = image.read(INDEX_CLUSTER_BYTES)
+    assert block[:4] == b'INDX' and neighbour[:4] == b'INDX'
+    entry = INDEX_HEADER_OFFSET + u(block, INDEX_HEADER_OFFSET, 4)
+    assert u(block, entry + 10, 2) >= DUPLICATED_INFO_BYTES + 8
+    field = entry + DUPLICATED_INFO_OFFSET
+    original = bytes(block[field:field + DUPLICATED_INFO_BYTES])
+    changed = bytes([original[0] ^ 1]) + original[1:]
+    handle = (u(root, 16, 2) << 48) | ROOT_RECORD
+    open_index = op(OPEN_ATTRIBUTE, target=24, redo=opened(layout, handle, INDEX_ALLOCATION, INDEX_BLOCK_BYTES),
+                    undo='$I30'.encode('utf-16le'), undo_code=0)
+    for case in ('committed', 'unfinished', 'interior', 'multi-cluster', 'retired-neighbour', 'retired-target',
+                 'stale-lcn', 'stale-trailing-lcn', 'misaligned'):
+        source = directory / f'displaced-{case}.img'
+        shutil.copyfile(base, source)
+        redo, undo = original, changed
+        if case in ('unfinished', 'retired-target'):
+            redo, undo = changed, original
+        else:
+            preimage = bytearray(block)
+            preimage[field:field + DUPLICATED_INFO_BYTES] = changed
+            with source.open('r+b') as image:
+                image.seek(first_lcn * INDEX_CLUSTER_BYTES + INDEX_BLOCK_BYTES)
+                image.write(protect(preimage))
+        interior = case == 'interior'
+        record_offset = INDEX_BLOCK_BYTES + (field if interior else int(case == 'misaligned'))
+        lcns = [first_lcn + int(case == 'stale-lcn')]
+        if case in ('multi-cluster', 'retired-neighbour', 'retired-target', 'stale-trailing-lcn'):
+            lcns.append(next_lcn + int(case == 'stale-trailing-lcn'))
+        edit = op(UPDATE_NONRESIDENT_VALUE if interior else UPDATE_FILENAME_ALLOCATION, target=24,
+                  record_off=record_offset, attr_off=0 if interior else entry,
+                  lcns=lcns, redo=redo, undo=undo)
+        history = [(checkpoint(), 0, -1, -1, 2), (open_index, 24, -1, -1, 1), (edit, 24, 1, 1, 1)]
+        if case in ('retired-neighbour', 'retired-target'):
+            retired = next_lcn if case == 'retired-neighbour' else first_lcn
+            ranges = struct.pack('<QQ', retired, 1)
+            history.append((op(DELETE_DIRTY_CLUSTERS, redo=ranges, undo_code=0), 24, 2, 2, 1))
+        if case != 'unfinished':
+            previous = len(history) - 1
+            history.append((op(COMMIT_TRANSACTION, undo_code=0), 24, previous, previous, 1))
+        write_log(source, layout, history)
+        before = digest(source)
+        if case in ('misaligned', 'stale-lcn', 'stale-trailing-lcn'):
+            result = run(CHECKER, '--validate-replay', source, ok=False)
+            assert b'replay_supported=0' in result.stderr
+        else:
+            result = run(CHECKER, '--validate-replay-completion', source)
+            assert b'complete_audit=passed candidate_write_admission=accepted' in result.stdout
+            output = directory / f'displaced-{case}-replayed.img'
+            run(CHECKER, '--replay-to', source, output)
+            with output.open('rb') as image:
+                image.seek(first_lcn * INDEX_CLUSTER_BYTES)
+                assert image.read(INDEX_BLOCK_BYTES) == neighbour
+                recovered = decode(image.read(INDEX_BLOCK_BYTES))
+                assert recovered[field:field + DUPLICATED_INFO_BYTES] == original
+                image.seek(next_lcn * INDEX_CLUSTER_BYTES)
+                assert image.read(INDEX_CLUSTER_BYTES) == trailing
+            output.unlink()
+        assert digest(source) == before
+        source.unlink()
+        print('PASS displaced index', case, flush=True)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='slate-advanced-replay-') as tmp:
         d=pathlib.Path(tmp);base=d/'base.img'
@@ -241,6 +350,7 @@ def main():
             run_case(d, base, f'checkpoint-prepared-v{version}',
                      lambda g: nonempty(g, prepared=True, commit=False), b'CCCC',
                      version=version, checkpoint=6, tables=True)
+        displaced_index_cases(d)
     print('Advanced replay fixture suite passed.',flush=True)
 
 if __name__=='__main__':main()

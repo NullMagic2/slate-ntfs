@@ -19,6 +19,7 @@
 static const size_t test_files = 256;
 static const size_t payload_bytes = 64;
 static const size_t witness_bytes = 8192;
+static const size_t stat_block_bytes = 512;
 static const size_t free_space_divisor = 2;
 static const uid_t test_uid = 1000;
 static const gid_t test_gid = 1000;
@@ -38,6 +39,14 @@ static void witness(int root, const char *name, unsigned char expected)
         return;
     }
     check(fd >= 0, "open-witness");
+    struct stat st;
+    struct statvfs space;
+    check(fstat(fd, &st) == 0 && fstatvfs(fd, &space) == 0, "stat-witness");
+    check(st.st_size == (off_t)witness_bytes && space.f_frsize >= stat_block_bytes, "witness-geometry");
+    /* The fixture writes this nonresident stream without holes or preallocation. */
+    size_t clusters = (witness_bytes + space.f_frsize - 1) / space.f_frsize;
+    blkcnt_t blocks = (blkcnt_t)(clusters * (space.f_frsize / stat_block_bytes));
+    check(st.st_blocks == blocks, "witness-allocated-blocks");
     unsigned char *bytes = malloc(witness_bytes);
     check(bytes != NULL, "allocate-witness");
     check(read(fd, bytes, witness_bytes) == (ssize_t)witness_bytes, "read-witness");

@@ -8,6 +8,7 @@
 //! and barriers.
 
 use super::bytes::{u16_at, u32_at};
+use super::change_journal as usn;
 use super::mft::{reference_number, reference_sequence};
 use super::mft::{Attribute, MftRecord, ATTR_DATA};
 use super::record_edit as edit;
@@ -24,7 +25,7 @@ const STEP_BYTES: u64 = 64 * 1024 * 1024;
 /// A contiguous allocation can start partway through its first bitmap sector.
 const PARTIAL_BITMAP_SECTORS: usize = 1;
 /// Bytes one write may allocate before the file is grown separately.
-const GROW_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const GROW_BYTES: u64 = 2 * 1024 * 1024;
 /// Smallest append window, and the file size from which appends get one.
 const WINDOW_BYTES: u64 = 64 * 1024;
 
@@ -442,6 +443,18 @@ impl Writer {
         let block = &mut rest[..CHUNK];
         let cluster = tx.cluster_bytes();
         let slot = tx.load_family(&mut volume, reference)?;
+        if self.has_change_journal() && mode == 3 {
+            let data = unnamed(&MftRecord::from_decoded(tx.record(slot))?, ATTR_DATA)?;
+            if data.nonresident {
+                let init = data.initialized_size()?;
+                let first_end = offset.next_multiple_of(cluster).min(end);
+                self.copy_change_range(&mut tx, &mut volume, slot, offset, first_end.min(init), block)?;
+                let last_start = end / cluster * cluster;
+                if last_start >= first_end {
+                    self.copy_change_range(&mut tx, &mut volume, slot, last_start.max(offset), end.min(init), block)?;
+                }
+            }
+        }
         image.copy_from_slice(tx.record(slot));
         let record = MftRecord::from_decoded(image)?;
         if record.flags()? != 1 {
@@ -554,8 +567,8 @@ impl Writer {
                     let mut done = 0;
                     while done < count {
                         let mut n = (count - done).min(budget(step_bytes(cluster), cluster));
-                        let new_lcn = loop {
-                            match tx.allocate_clusters(&mut volume, n, None) {
+                        let (new_lcn, n) = loop {
+                            match tx.allocate_data_run(&mut volume, n, None, true) {
                                 Err(Error::NoSpace) if n > 1 => n = n.div_ceil(2),
                                 other => break other?,
                             }
@@ -656,6 +669,16 @@ impl Writer {
             value + 32,
             if sparse { flags | super::std_info::SPARSE } else { flags & !super::std_info::SPARSE },
         )?;
+        let reason = if new_size < size {
+            usn::TRUNCATE
+        } else if new_size > size {
+            usn::EXTEND
+        } else {
+            usn::OVERWRITE
+        };
+        let range_start = if shift { offset } else { offset.min(size) };
+        let range_end = if shift { size.max(new_size) } else { end.min(size.max(new_size)) };
+        self.data_change(&mut tx, &mut volume, slot, reason | usn::CLOSE, size.max(new_size), range_start, range_end)?;
         drop(volume);
         tx.commit(self, io, journal)?;
         for w in &mut self.windows {
@@ -664,6 +687,78 @@ impl Writer {
             }
         }
         Ok(new_size)
+    }
+
+    /// Replacing initialized bytes on a journaled volume must not expose new
+    /// data before its USN is durable. Copy just the affected allocated clusters.
+    fn copy_change_range<I: WriteIo>(
+        &mut self,
+        tx: &mut Tx<'_>,
+        volume: &mut Volume<&mut I>,
+        slot: usize,
+        start: u64,
+        end: u64,
+        block: &mut [u8],
+    ) -> Result<()> {
+        if start >= end {
+            return Ok(());
+        }
+        let workspace = core::mem::take(&mut tx.family);
+        let result = (|| {
+            let image = &mut workspace[..super::tx::RECORD_IMAGE];
+            image.copy_from_slice(tx.record(slot));
+            let record = MftRecord::from_decoded(image)?;
+            let stream = unnamed(&record, ATTR_DATA)?;
+            let at = stream.record_offset();
+            let cluster = tx.cluster_bytes();
+            let first = start / cluster;
+            let after = end.div_ceil(cluster);
+            let initialized = stream.initialized_size()?;
+            let allocated = stream.allocated_size()?;
+            let size = stream.data_size()?;
+            edit::truncate_runs(tx.record_mut(slot), at, 0)?;
+            for extent in super::runlist::DataRuns::new(stream.data_runs()?, 0) {
+                let run = extent?;
+                let stop = run.vcn.checked_add(run.len).ok_or(Error::Overflow)?;
+                let from = first.max(run.vcn);
+                let to = after.min(stop);
+                let Some(lcn) = run.lcn.filter(|_| from < to) else {
+                    edit::append_extent(tx.record_mut(slot), at, run.lcn, run.len)?;
+                    continue;
+                };
+                if from > run.vcn {
+                    edit::append_run(tx.record_mut(slot), at, lcn, from - run.vcn)?;
+                }
+                let old_lcn = lcn.checked_add(from - run.vcn).ok_or(Error::Overflow)?;
+                if tx.protected_overlap(old_lcn, to - from)? {
+                    return Err(Error::InvalidRunlist);
+                }
+                for vcn in from..to {
+                    let new = tx.allocate_clusters(volume, 1, None)?;
+                    let logical = vcn.checked_mul(cluster).ok_or(Error::Overflow)?;
+                    let mut copied = 0;
+                    while copied < cluster {
+                        let len = (cluster - copied).min(block.len() as u64) as usize;
+                        let data = &mut block[..len];
+                        data.fill(0);
+                        let present = initialized.saturating_sub(logical + copied).min(len as u64) as usize;
+                        if present > 0 {
+                            volume.read_attribute(stream, logical + copied, &mut data[..present])?;
+                        }
+                        stage(self, &mut **volume.reader_mut(), &[(new * cluster + copied, data)], true)?;
+                        copied += len as u64;
+                    }
+                    edit::append_run(tx.record_mut(slot), at, new, 1)?;
+                }
+                tx.free_clusters(volume, old_lcn, to - from)?;
+                if stop > to {
+                    edit::append_run(tx.record_mut(slot), at, lcn + (to - run.vcn), stop - to)?;
+                }
+            }
+            edit::set_sizes(tx.record_mut(slot), at, allocated, size, initialized)
+        })();
+        tx.family = workspace;
+        result
     }
 
     /// Return unused append-window clusters without changing the file length.
@@ -749,6 +844,7 @@ impl Writer {
                     saved[offset as usize..offset as usize + data.len()].copy_from_slice(data);
                 }
                 edit::set_resident_value(tx.record_mut(slot), at, &saved[..n])?;
+                self.record_stream_change(&mut tx, &mut volume, slot, &op, length, need)?;
                 drop(volume);
                 tx.commit(self, io, journal)?;
                 return Ok(Step::Done);
@@ -783,8 +879,12 @@ impl Writer {
                     edit::truncate_runs(tx.record_mut(slot), at, next)?;
                 }
                 let alloc = next * cluster;
+                let previous_size = size;
                 let size = if last { to } else { size.min(alloc) };
                 edit::set_sizes(tx.record_mut(slot), at, alloc, size, init.min(size))?;
+                if size < previous_size {
+                    self.record_stream_change(&mut tx, &mut volume, slot, &op, previous_size, size)?;
+                }
                 drop(volume);
                 tx.commit(self, io, journal)?;
                 return Ok(if last { Step::Done } else { Step::Grow(to) });
@@ -828,6 +928,13 @@ impl Writer {
             edit::set_sizes(tx.record_mut(slot), at, alloc, size, init)?;
             size
         };
+        if self.has_change_journal() && converted == 0 {
+            if let Op::Write(offset, data) = op {
+                let stop = (offset + data.len() as u64).min(init);
+                self.copy_change_range(&mut tx, &mut volume, slot, offset, stop, chunk)?;
+            }
+        }
+        self.record_stream_change(&mut tx, &mut volume, slot, &op, size, new_size)?;
         drop(volume);
 
         let record = MftRecord::from_decoded(tx.record(slot))?;
@@ -862,7 +969,7 @@ impl Writer {
             // reader returns zero, so it needs no zeroes on disk.
             put(self, io, attr, offset, data, init, chunk, !in_place)?;
         }
-        if !in_place {
+        if !in_place || self.change_journal.is_some() {
             tx.commit(self, io, journal)?;
         }
         if window_end > end {
@@ -873,6 +980,45 @@ impl Writer {
             Op::Allocate(to, _) if allocation < to => Step::Grow(to),
             _ => Step::Done,
         })
+    }
+}
+
+impl Writer {
+    fn record_stream_change<I: WriteIo>(
+        &mut self,
+        tx: &mut Tx<'_>,
+        volume: &mut Volume<&mut I>,
+        slot: usize,
+        op: &Op<'_>,
+        old_size: u64,
+        new_size: u64,
+    ) -> Result<()> {
+        if !self.has_change_journal() {
+            return Ok(());
+        }
+        let mut reason = if new_size > old_size {
+            usn::EXTEND
+        } else if new_size < old_size {
+            usn::TRUNCATE
+        } else {
+            0
+        };
+        let (from, to) = if let Op::Write(offset, bytes) = op {
+            if !bytes.is_empty() && *offset < old_size {
+                reason |= usn::OVERWRITE;
+            }
+            ((*offset).min(old_size), offset.checked_add(bytes.len() as u64).ok_or(Error::Overflow)?)
+        } else {
+            (new_size.min(old_size), new_size.max(old_size))
+        };
+        if reason == 0 {
+            return Ok(());
+        }
+        let tracked_size = match op {
+            Op::Resize(requested) => old_size.max(*requested),
+            _ => new_size.max(old_size),
+        };
+        self.data_change(tx, volume, slot, reason | usn::CLOSE, tracked_size, from, to)
     }
 }
 
@@ -890,8 +1036,8 @@ fn extend<R: ReadAt>(
     while got < want {
         let hint = edit::last_run_end(tx.record(slot), at)?;
         let mut n = want - got;
-        let lcn = loop {
-            match tx.allocate_clusters(volume, n, hint) {
+        let (lcn, n) = loop {
+            match tx.allocate_data_run(volume, n, hint, true) {
                 Err(Error::NoSpace) if got >= required => return Ok(got),
                 Err(Error::NoSpace) if n > 1 => n = n.div_ceil(2),
                 other => break other?,

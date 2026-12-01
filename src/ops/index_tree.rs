@@ -574,20 +574,18 @@ impl<'s> Tx<'s> {
         hint: Option<u64>,
         runs: &mut [Extent],
     ) -> Result<usize> {
-        match self.allocate_clusters(volume, count, hint) {
-            Ok(lcn) => {
-                runs[0] = Extent { vcn: 0, len: count, lcn: Some(lcn) };
-                Ok(1)
+        let mut vcn = 0;
+        let mut next = hint;
+        for (index, run) in runs.iter_mut().enumerate() {
+            let (lcn, length) = self.allocate_data_run(volume, count - vcn, next, true)?;
+            *run = Extent { vcn, len: length, lcn: Some(lcn) };
+            vcn += length;
+            if vcn == count {
+                return Ok(index + 1);
             }
-            Err(Error::NoSpace) if count <= runs.len() as u64 => {
-                for (index, run) in runs.iter_mut().take(count as usize).enumerate() {
-                    let lcn = self.allocate_clusters(volume, 1, None)?;
-                    *run = Extent { vcn: index as u64, len: 1, lcn: Some(lcn) };
-                }
-                Ok(count as usize)
-            }
-            Err(error) => Err(error),
+            next = Some(lcn + length);
         }
+        Err(Error::NoSpace)
     }
 
     /// Allocate and format a new index block, creating or growing

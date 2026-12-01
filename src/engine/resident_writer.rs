@@ -12,15 +12,20 @@ use super::metadata_tx::read_target;
 use super::mft::{Attribute, MftRecord, ATTR_BITMAP, ATTR_DATA};
 use super::upcase::{UpcaseTable, UPCASE_BYTES};
 use super::volume::{ReadAt, Volume};
-use super::volume_info::{VolumeInfo, VOLUME_FULL_CHECK_REQUIRED, VOLUME_IS_DIRTY};
+use super::volume_info::{
+    VolumeInfo, MOUNT_REPAIR_FLAGS, SUPPORTED_NTFS_VERSION, VOLUME_FLAGS_OFFSET, VOLUME_FULL_CHECK_REQUIRED,
+    VOLUME_IS_DIRTY,
+};
 use super::write_plan::{map_metadata, plan_nonresident_overwrite, METADATA_MAP_BYTES};
 use super::{Error, Result};
 
-pub const SCRATCH_BYTES: usize = 262144;
+const TABLE_WORKSPACE: usize = super::volume::mft_space_bytes(super::boot::MAX_WRITER_RECORD_BYTES);
+pub const SCRATCH_BYTES: usize = 262144 + TABLE_WORKSPACE;
 /// Scratch for B-tree, security-descriptor and MFT-growth transactions.
-pub const METADATA_SCRATCH_BYTES: usize = 2 << 20;
+pub const METADATA_SCRATCH_BYTES: usize = (2 << 20) + TABLE_WORKSPACE;
 /// Bytes read at once while scanning the journal or the file table.
 pub(super) const SCAN_SPAN_BYTES: usize = 64 * 1024;
+pub(super) const MAX_WRITABLE_RECORDS: u64 = 1_048_576;
 pub const MAX_WRITE: usize = 1 << 20;
 /// $VOLUME_NAME: up to 128 UTF-16 code units (Windows shows at most 32).
 pub const ATTR_VOLUME_NAME: u32 = 0x60;
@@ -35,6 +40,33 @@ pub trait WriteIo: ReadAt {
         self.write_at(offset, data)
     }
     fn flush(&mut self) -> Result<()>;
+    /// Storage for tracked ranges of live handles, retained across serialized I/O callbacks.
+    fn change_ranges(&mut self, count: usize) -> Result<&mut [super::change_journal::ChangedRange]> {
+        if count == 0 {
+            Ok(&mut [])
+        } else {
+            Err(Error::Unsupported)
+        }
+    }
+
+    /// File-backed tools perform single operations. The VFS tracks live handles.
+    fn change_status(&self, _reference: u64) -> (bool, u32) {
+        (false, 0)
+    }
+
+    /// Publish the handle's reason mask only after its metadata transaction succeeds.
+    fn set_change_reasons(&mut self, _reference: u64, _reasons: u32) {}
+
+    /// NTFS time for change-journal events. Freestanding adapters supply their clock.
+    fn change_time(&self) -> Result<u64> {
+        #[cfg(any(test, feature = "std"))]
+        {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| Error::Io)?;
+            return Ok(super::std_info::from_unix(now.as_secs() as i64, now.subsec_nanos()));
+        }
+        #[cfg(not(any(test, feature = "std")))]
+        Err(Error::Unsupported)
+    }
     /// Make data visible to readers without scheduling it for writeback;
     /// the journal owns the eventual write. first: the region was not held
     /// before. Adapters without a cache just write.
@@ -46,6 +78,8 @@ pub trait WriteIo: ReadAt {
 }
 
 pub struct Writer {
+    pub(super) range_count: usize,
+    pub(super) change_journal: Option<super::change_journal::Journal>,
     pub(super) linux_compatibility: bool,
     pub(super) boot: BootSector,
     pub(super) log: LogMap,
@@ -142,6 +176,8 @@ impl Writer {
     /// A writer admitted to nothing: the value storage holds before
     /// `prepare_in` fills it. Every operation on it fails.
     pub const BLANK: Self = Self {
+        change_journal: None,
+        range_count: 0,
         linux_compatibility: false,
         boot: BootSector {
             bytes_per_sector: 0,
@@ -211,12 +247,16 @@ impl Writer {
         let record = MftRecord::parse(raw, 512)?;
         let info = VolumeInfo::from_record(&record)?;
         if !info.supports_writes() {
-            let reason = if (info.major_version, info.minor_version) != (3, 1) {
+            let reason = if (info.major_version, info.minor_version) != SUPPORTED_NTFS_VERSION {
                 "unsupported NTFS version: writable admission requires NTFS 3.1"
+            } else if info.has_unsupported_flags() {
+                "unsupported volume flags: see ntfs-chkdsk --recovery-status for the active flags"
+            } else if info.flags & MOUNT_REPAIR_FLAGS != 0 {
+                "full offline repair required: run ntfs-chkdsk --repair before mounting for writes"
             } else if info.is_dirty() {
                 "volume is dirty: offline journal recovery is required before writable admission"
             } else {
-                "unsupported volume flags: writable admission accepts only the supported short-name setting on a clean volume"
+                "pending volume work: inspect the check and work requests with ntfs-chkdsk --recovery-status"
             };
             rejection(reason);
             return Err(Error::Unsupported);
@@ -341,7 +381,7 @@ impl Writer {
         // Audit allocated MFT records and derive a generation above all live
         // record LSNs, not just the first file selected by a caller.
         let records = mft_data.initialized_size()? / record_span;
-        if records > 1_048_576 || mft_bitmap.data_size()? * 8 < records {
+        if records > MAX_WRITABLE_RECORDS || mft_bitmap.data_size()? * 8 < records {
             rejection("MFT exceeds the writer audit limit or has an insufficient allocation bitmap");
             return Err(Error::Unsupported);
         }
@@ -373,17 +413,24 @@ impl Writer {
             }
             Ok(())
         })?;
-        // $Extend must contain no change journal: USN updates are not implemented.
-        volume.read_mft_record(&mft, 11, raw)?;
+        let mut journal_reference = None;
+        volume.read_mft_record(&mft, super::mft::system_record::EXTEND, raw)?;
         let extend = MftRecord::parse(raw, 512)?;
         volume.visit_directory(&extend, directory_work, |entry| {
             let name = super::index::FileName { namespace: 1, utf16le: entry.name.utf16le };
-            if table.matches(name, &[36, 85, 115, 110, 74, 114, 110, 108]) {
-                rejection("USN journal present: writable USN updates are not supported");
-                return Err(Error::Unsupported);
+            if table.matches(name, super::change_journal::FILE_NAME)
+                && journal_reference.replace(entry.file_reference).is_some()
+            {
+                return Err(Error::InvalidIndex);
             }
             Ok(())
         })?;
+        let change_journal = journal_reference
+            .map(|reference| {
+                super::change_journal::Journal::open(&mut volume, &mft, reference, raw, directory_work)
+                    .inspect_err(|_| rejection("invalid or unsupported USN change journal"))
+            })
+            .transpose()?;
         drop(volume);
         // Validate the mirror against exact original bytes before initialization.
         for number in 0..boot.mirrored_bytes() / record_span {
@@ -418,6 +465,8 @@ impl Writer {
         self.volume_map_bytes = volume_map_bytes;
         self.mirror = mirror_base + VOLUME_RECORD * record_span;
         self.volume_flags = info.flags;
+        self.change_journal = change_journal;
+        self.range_count = 0;
         self.current_lsn = first_lsn;
         self.checkpoint_lsn = first_lsn;
         self.open_attribute_count = 0;
@@ -523,7 +572,7 @@ impl Writer {
             return Err(Error::Unsupported);
         }
         let attr = unnamed(&record, 0x70)?;
-        let offset = attr.record_offset() + attr.resident_value_offset()? + 10;
+        let offset = attr.record_offset() + attr.resident_value_offset()? + VOLUME_FLAGS_OFFSET;
         after.copy_from_slice(before);
         after[offset..offset + 2].copy_from_slice(&new.to_le_bytes());
         Volume::new(&mut *io, self.boot)?.read_mft_zero(&mut journal[..record_bytes])?;

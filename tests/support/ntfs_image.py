@@ -69,15 +69,19 @@ def first_extent(b, off):
     assert b[cursor+1+n+m] == 0, 'fixture expects one physical extent'
     return lcn, length
 
-def operation(code, target=0, redo=b'', undo=b'', record_off=0, attr_off=0, vcn=0, cluster_off=0, lcn=None):
-    start = 40
+def operation(code, target=0, redo=b'', undo=b'', record_off=0, attr_off=0, vcn=0, cluster_off=0, lcn=None, lcns=()):
+    if lcn is not None:
+        assert not lcns
+        lcns = (lcn,)
+    start = 32 + max(1, len(lcns)) * 8
     undo_start = (start + len(redo) + 7) & ~7
     b = bytearray((undo_start + len(undo) + 7) & ~7)
     struct.pack_into('<8H', b, 0, code, 7 if code == 7 else 0,
-                     start, len(redo), undo_start, len(undo), target, int(lcn is not None))
+                     start, len(redo), undo_start, len(undo), target, len(lcns))
     struct.pack_into('<3H', b, 16, record_off, attr_off, cluster_off)
     put(b, 24, vcn, 8)
-    if lcn is not None: put(b, 32, lcn, 8)
+    for index, physical in enumerate(lcns):
+        put(b, 32 + index * 8, physical, 8)
     b[start:start+len(redo)] = redo
     b[undo_start:undo_start+len(undo)] = undo
     return b

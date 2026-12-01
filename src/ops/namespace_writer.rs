@@ -5,6 +5,7 @@
 //! and every allocation change commit together through the shared Tx engine.
 
 use super::bytes::{u16_at, u64_at};
+use super::change_journal as usn;
 use super::filename::{POSIX, WIN32, WIN32_AND_DOS};
 use super::index_tree::{directory_entry, IndexKind, Tree, T_NEW};
 use super::mft::{reference_number, reference_sequence};
@@ -333,6 +334,12 @@ impl Writer {
             directory_entry(r, &key[..len], tx.temp_mut(T_NEW))?;
             tx.tree_insert(&mut volume, &old_tree, T_NEW)?;
         }
+        self.named_change(&mut tx, &mut volume, file, old_parent, &value[66..old_len], usn::OLD_NAME)?;
+        self.named_change(&mut tx, &mut volume, file, new_parent, name_units, usn::NEW_NAME | usn::CLOSE)?;
+        if let (true, Some(slot)) = (exchange, other_slot) {
+            self.named_change(&mut tx, &mut volume, slot, new_parent, &other_value[66..other_len], usn::OLD_NAME)?;
+            self.named_change(&mut tx, &mut volume, slot, old_parent, &value[66..old_len], usn::NEW_NAME | usn::CLOSE)?;
+        }
         tx.tree_check(&old_tree)?;
         tx.tree_check(&new_tree)?;
         if let RenameTarget::Whiteout { descriptor, timestamp, eas, .. } = target {
@@ -453,39 +460,28 @@ fn check_ancestry<R: ReadAt>(
 ) -> Result<()> {
     let mft = MftRecord::from_decoded(tx.mft_zero())?;
     let mut ancestor = new_parent;
-    for _ in 0..1024 {
+    // Keep one checkpoint at power-of-two intervals. Cycles are detected
+    // with constant scratch and each ancestor is read only once on a valid path.
+    let mut checkpoint = ancestor;
+    for step in 1_u64.. {
         let id = reference_number(ancestor);
         if id == number {
             return Err(Error::InvalidIndex);
         }
-        let raw = &mut buffer[..tx.record_bytes()];
-        volume.read_mft_record(&mft, id, raw)?;
-        let dir = MftRecord::parse(raw, 512)?;
-        if dir.flags()? != 3 || u64::from(dir.sequence_number()?) != ancestor >> 48 {
+        if reference_sequence(ancestor) == 0 {
             return Err(Error::InvalidRecord);
         }
-        if id == 5 {
+        let next = volume.directory_parent(&mft, ancestor, buffer)?;
+        if id == super::mft::system_record::ROOT {
             return Ok(());
         }
-        let mut parent = None;
-        for attr in dir.attributes() {
-            let attr = attr?;
-            if attr.kind == 0x20 {
-                return Err(Error::Unsupported);
-            }
-            if attr.kind == FILE_NAME {
-                let p = u64_at(attr.resident_value()?, 0)?;
-                if parent.is_some_and(|old| old != p) {
-                    return Err(Error::InvalidIndex);
-                }
-                parent = Some(p);
-            }
-        }
-        let next = parent.ok_or(Error::InvalidIndex)?;
-        if next == ancestor {
+        if next == checkpoint {
             return Err(Error::InvalidIndex);
+        }
+        if step.is_power_of_two() {
+            checkpoint = next;
         }
         ancestor = next;
     }
-    Err(Error::Unsupported)
+    Err(Error::InvalidIndex)
 }
