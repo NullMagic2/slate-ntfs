@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "slate-ntfs"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "des",
  "md-5",

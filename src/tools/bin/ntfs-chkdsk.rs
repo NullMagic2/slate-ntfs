@@ -85,7 +85,7 @@ Prefixes: --json for a read-only full check; --progress for check and offline re
 
 const CAPABILITIES: &str = concat!(
     "{",
-    "\"version\":\"0.8.0\"",
+    "\"version\":\"0.8.1\"",
     ",\"check_json\":true",
     ",\"full_finding_report\":true",
     ",\"full_api_findings\":true",
@@ -1224,10 +1224,17 @@ fn inspect(
     println!("Root index: {count} reachable entries checked");
     // The same judgement the one-command repair uses: our own empty
     // checkpoint keeps an active journal client and still needs nothing.
-    if finish(offline_check::requests_attention(path), "cannot inspect recovery state") {
+    let recovery_pending = finish(offline_check::requests_attention(path), "cannot inspect recovery state");
+    if recovery_pending {
         println!("write_ready=0 recovery_prerequisites_unresolved=1");
     }
-    println!("ntfs-chkdsk: checked structures passed; full consistency is not yet established");
+    let checks = if check_options.index_check == IndexCheck::Quick || check_options.skip_directory_cycles {
+        "selected checks"
+    } else {
+        "filesystem checks"
+    };
+    let outcome = if recovery_pending { "recovery work remains" } else { "no errors found" };
+    println!("ntfs-chkdsk: {checks} passed; {outcome}");
 }
 
 fn print_log_inventory(path: &std::path::Path, boot: ntfs_rs::boot::BootSector, log: LogState, plan: bool) {

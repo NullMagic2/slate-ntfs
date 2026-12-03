@@ -7243,6 +7243,6 @@ MODULE_PARM_DESC(core_hash, "Read-only fingerprint of the compiled Rust NTFS cor
 MODULE_SOFTDEP("pre: pkcs8_key_parser");
 #endif
 MODULE_LICENSE("Dual MIT/GPL");
-MODULE_VERSION("0.8.0");
+MODULE_VERSION("0.8.1");
 MODULE_ALIAS_FS("ntfsrs");
 MODULE_DESCRIPTION("slate-ntfs Rust filesystem with experimental journaled writes, B-tree renames and native ACL updates");

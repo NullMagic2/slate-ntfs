@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "slate-ntfs"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "des",
  "md-5",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "slate-ntfs-tools"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
  "memmap2",
