@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Module: checker_filename_cache_tests
-Purpose: Preserve valid stale name caches while repairing genuine corruption.
+Purpose: Validate cache diagnostics and repair of stale directory summaries.
 Created: 2026-10-02
 Architecture: Independent image encoders exercise the shared checker and
     structural planner through the CLI; copy repairs never modify the source.
@@ -159,13 +159,17 @@ def main():
             shutil.copyfile(base, stale)
             alter_caches(stale, names, indexes)
             expected = digest(stale)
-            run(CHECKER, "--check", stale)
-            empty_plan(stale)
-            empty_plan(stale, quick=True)
+            audit = run(CHECKER, "--check", stale)
+            if indexes:
+                assert b"finding=index-duplicate-information " in audit.stdout
             assert digest(stale) == expected, "read-only scan changed source"
             copied = work / "copied.img"
             run(CHECKER, "--repair-to", stale, copied)
-            assert digest(copied) == expected, "clean copy rewrote filename caches"
+            verified = run(CHECKER, "--check", copied)
+            assert b"finding=index-duplicate-information " not in verified.stdout
+            empty_plan(copied)
+            empty_plan(copied, quick=True)
+            assert digest(stale) == expected
             copied.unlink()
 
             damaged = work / "damaged.img"
@@ -177,8 +181,9 @@ def main():
             plan = run(CHECKER, "--repair-plan", damaged)
             assert b"ranges=0 " not in plan.stdout
             run(CHECKER, "--repair-to", damaged, copied)
-            run(CHECKER, "--check", copied)
-            assert digest(copied) == expected, "bitmap repair rewrote filename caches"
+            verified = run(CHECKER, "--check", copied)
+            assert b"finding=index-duplicate-information " not in verified.stdout
+            empty_plan(copied)
             assert digest(damaged) == before, "copy repair changed source"
             copied.unlink()
 
@@ -186,7 +191,7 @@ def main():
         audit = run(CHECKER, "--check", stale, ok=False)
         assert b"finding=stale-index-reference" in audit.stdout
     print("Filename cache regressions passed: MFT, index and combined caches; "
-          "full/quick plans; byte-identical copies; genuine allocation repairs; "
+          "correction and idempotence; genuine allocation repairs; "
           "stale index sequence detection and source preservation.")
 
 

@@ -97,6 +97,27 @@ fn informational_summaries_are_corrected_and_unrelated_damage_refuses() {
                 })
                 .unwrap();
             assert!(summaries > 0);
+            // Ordinary structural repair must also refresh a directory whose only
+            // finding is a stale listing. Materialize the prior replay in a private file.
+            let mut stale = checker::consistency::scratch_file().unwrap();
+            stale.write_all(&original).unwrap();
+            for patch in changes.iter() {
+                let patch = patch.unwrap();
+                std::os::unix::fs::FileExt::write_all_at(&stale, &patch.after, patch.physical).unwrap();
+            }
+            let stable = crate::linux::fd_path(&stale);
+            let normal = crate::recovery_io::structural_repair_plan(&stable, &mut |_| {}, Default::default()).unwrap();
+            let result = checker::consistency::audit_reader(
+                PlannedImage::open(&stable, &normal).unwrap(),
+                boot,
+                |_, _, _| Ok(()),
+                |_| Ok(()),
+                Default::default(),
+                checker::consistency::INDEX_CACHE_BYTES,
+            )
+            .unwrap();
+            assert!(result.passed());
+            assert!(!result.findings.iter().any(|finding| finding.code == checker::consistency::STALE_DIRECTORY_ENTRY));
             assert_eq!(plan_summaries(&source, boot, &mut changes, &audit).unwrap(), summaries);
             let final_audit = checker::consistency::audit_reader(
                 PlannedImage { image: Image(File::open(&source).unwrap()), patches: &changes },

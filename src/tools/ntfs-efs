@@ -1,0 +1,188 @@
+#!/usr/bin/python3
+"""Transfer EFS files in offline images or unlock mounted files for the current user."""
+# Module: slate_ntfs_tools.ntfs_efs
+# Purpose: Supply a PKCS#12 recipient key to offline or mounted EFS I/O.
+# Created: 2026-12-01
+# Architecture: Offline operations use libntfs_utils and a userspace RSA callback.
+# Mounted applications use an asymmetric key linked into the owner's Linux keyring.
+
+import argparse
+import contextlib
+import ctypes as c
+import getpass
+import os
+from pathlib import Path
+import shutil
+import struct
+import sys
+import tempfile
+import uuid
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.serialization.pkcs12 import load_key_and_certificates
+
+FINGERPRINT_BYTES = 20
+AES_KEY_BYTES = 32
+FEK_HEADER = struct.Struct("<IIII")
+CALG_AES_256 = 0x6610
+CALG_3DES = 0x6603
+CALG_DESX = 0x6604
+EFS_KEY_SIZES = {CALG_AES_256: AES_KEY_BYTES, CALG_3DES: 24, CALG_DESX: 16}
+EFS_OPERATIONS = {"read": 0, "write": 1, "create-stream": 2, "create-file": 3, "create-directory": 4}
+PROCESS_RING, USER_RING = -2, -4
+KEY_VIEW, KEY_WRITE, KEY_SEARCH, KEY_LINK, KEY_SETATTR = 1, 4, 8, 16, 32
+POSSESSOR_SHIFT, OWNER_SHIFT = 24, 16
+UNLOCK = c.CFUNCTYPE(c.c_uint32, c.c_void_p, c.c_void_p, c.c_size_t, c.c_void_p)
+
+
+WRAP = c.CFUNCTYPE(c.c_size_t, c.c_void_p, c.c_void_p, c.c_void_p, c.c_size_t)
+
+
+def credentials(args):
+    bundle = args.key.read_bytes()
+    if args.password_fd is None:
+        try:
+            key, cert, _ = load_key_and_certificates(bundle, None)
+        except ValueError:
+            with open("/dev/tty", "r+") as tty:
+                password = getpass.getpass("PKCS#12 password: ", stream=tty).encode()
+            key, cert, _ = load_key_and_certificates(bundle, password)
+    else:
+        with os.fdopen(os.dup(args.password_fd), "rb") as stream:
+            password = stream.readline().rstrip(b"\r\n")
+        key, cert, _ = load_key_and_certificates(bundle, password)
+    if cert is None or not isinstance(key, rsa.RSAPrivateKey) or not isinstance(cert.public_key(), rsa.RSAPublicKey):
+        raise ValueError("the bundle must contain an RSA private key and its matching certificate")
+    if key.public_key().public_numbers() != cert.public_key().public_numbers():
+        raise ValueError("certificate and private key do not match")
+    return key, cert.fingerprint(hashes.SHA1())
+
+
+def transfer(args, key, fingerprint):
+    @UNLOCK
+    def unwrap(digest, wrapped, length, output):
+        if c.string_at(digest, FINGERPRINT_BYTES) != fingerprint or length != (key.key_size + 7) // 8:
+            return False
+        try:
+            raw = key.decrypt(c.string_at(wrapped, length)[::-1], padding.PKCS1v15())
+        except ValueError:
+            return False
+        if len(raw) < FEK_HEADER.size:
+            return False
+        size, _, algorithm, _ = FEK_HEADER.unpack_from(raw)
+        if size != EFS_KEY_SIZES.get(algorithm) or len(raw) != FEK_HEADER.size + size:
+            return False
+        c.memmove(output, raw[FEK_HEADER.size:], size)
+        return algorithm
+
+    @WRAP
+    def wrap(guid, digest, output, capacity):
+        try:
+            fek = FEK_HEADER.pack(AES_KEY_BYTES, AES_KEY_BYTES, CALG_AES_256, 0) + os.urandom(AES_KEY_BYTES)
+            wrapped = key.public_key().encrypt(fek, padding.PKCS1v15())[::-1]
+            identifier = uuid.uuid4().bytes_le
+        except (ValueError, OSError):
+            return 0
+        if len(wrapped) > capacity:
+            return 0
+        c.memmove(guid, identifier, len(identifier))
+        c.memmove(digest, fingerprint, len(fingerprint))
+        c.memmove(output, wrapped, len(wrapped))
+        return len(wrapped)
+
+    library = c.CDLL("libntfs_utils.so.0")
+    call = library.ntfs_utils_efs_transfer_with_key
+    call.argtypes = [c.c_int, c.c_char_p, c.c_char_p, c.c_int, c.c_uint32, UNLOCK, WRAP, c.c_void_p, c.c_size_t]
+    message = c.create_string_buffer(512)
+    writing = args.command != "read"
+    with contextlib.ExitStack() as stack:
+        source = stack.enter_context(args.image.open("rb"))
+        if not os.path.isfile(source.fileno()):
+            raise ValueError("expected a regular offline NTFS image")
+        image = source
+        if writing:
+            image = stack.enter_context(tempfile.NamedTemporaryFile(dir=args.output_image.parent))
+            shutil.copyfileobj(source, image)
+            image.flush()
+        pipe = sys.stdin.buffer if writing else sys.stdout.buffer
+        name = args.stream.encode("utf-8") if getattr(args, "stream", None) is not None else None
+        rc = call(image.fileno(), os.fsencode(args.path), name, pipe.fileno(), EFS_OPERATIONS[args.command], unwrap, wrap, message, len(message))
+        if rc:
+            raise OSError(message.value.decode() or "EFS transfer failed")
+        if writing:
+            os.fsync(image.fileno())
+            os.link(image.name, args.output_image)
+
+
+def keyring(args):
+    api = c.CDLL("libkeyutils.so.1", use_errno=True)
+
+    def call(name, types, *arguments):
+        func = getattr(api, name)
+        func.argtypes = types
+        func.restype = c.c_long if name != "add_key" else c.c_int
+        if name == "keyctl_search":
+            func.restype = c.c_int
+        result = func(*arguments)
+        if result < 0:
+            code = c.get_errno()
+            raise OSError(code, os.strerror(code), name)
+        return result
+
+    if args.command == "forget-key":
+        fingerprint = bytes.fromhex(args.fingerprint)
+        if len(fingerprint) != FINGERPRINT_BYTES:
+            raise ValueError("expected a SHA-1 certificate fingerprint")
+    else:
+        key, fingerprint = credentials(args)
+    name = ("slate-efs:" + fingerprint.hex()).encode()
+    if args.command == "forget-key":
+        serial = call("keyctl_search", [c.c_int, c.c_char_p, c.c_char_p, c.c_int], USER_RING, b"asymmetric", name, 0)
+        call("keyctl_revoke", [c.c_int], serial)
+        call("keyctl_unlink", [c.c_int, c.c_int], serial, USER_RING)
+        return
+    der = bytearray(key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8,
+                                      serialization.NoEncryption()))
+    buffer = (c.c_ubyte * len(der)).from_buffer(der)
+    try:
+        serial = call("add_key", [c.c_char_p, c.c_char_p, c.c_void_p, c.c_size_t, c.c_int],
+                      b"asymmetric", name, buffer, len(der), PROCESS_RING)
+    finally:
+        c.memset(buffer, 0, len(der))
+    permissions = ((KEY_VIEW | KEY_SEARCH | KEY_LINK | KEY_SETATTR) << POSSESSOR_SHIFT |
+                   (KEY_VIEW | KEY_SEARCH | KEY_WRITE | KEY_SETATTR) << OWNER_SHIFT)
+    call("keyctl_setperm", [c.c_int, c.c_uint32], serial, permissions)
+    call("keyctl_link", [c.c_int, c.c_int], serial, USER_RING)
+    call("add_key", [c.c_char_p, c.c_char_p, c.c_void_p, c.c_size_t, c.c_int],
+         b"user", b"slate-efs-default", fingerprint, len(fingerprint), USER_RING)
+    print(fingerprint.hex())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for action in (*EFS_OPERATIONS, "import-key"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("--key", required=True, type=Path, help="recipient or recovery certificate and private key (.pfx)")
+        cmd.add_argument("--password-fd", type=int, help="read a password line from this descriptor")
+        if action != "import-key":
+            cmd.add_argument("--image", required=True, type=Path, help="offline NTFS image")
+            if action not in ("create-file", "create-directory"):
+                cmd.add_argument("--stream", required=action == "create-stream", help="exact alternate data stream name")
+            cmd.add_argument("path", help="path inside the image")
+        if action in EFS_OPERATIONS and action != "read":
+            cmd.add_argument("--output-image", required=True, type=Path, help="create a new image with the data from stdin")
+    commands.add_parser("forget-key").add_argument("fingerprint")
+    args = parser.parse_args()
+    if args.command in EFS_OPERATIONS:
+        transfer(args, *credentials(args))
+    else:
+        keyring(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        sys.exit(f"ntfs-efs: {error}")

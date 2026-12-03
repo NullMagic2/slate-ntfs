@@ -79,6 +79,20 @@ fn publish_record(image: &mut Image, boot: BootSector, number: u64, bytes: &mut 
     }
 }
 
+// These hand-built layouts address one directory key per created file and edit
+// the index allocation in the base record. Keep that fixture geometry explicit.
+fn use_single_name_layout(image: &mut Image, boot: BootSector) {
+    use ntfs_rs::volume_info::{ATTR_VOLUME_INFORMATION, VOLUME_FLAGS_OFFSET, VOLUME_NO_SHORT_NAMES};
+
+    let mut bytes = raw_record(image, boot, system_record::VOLUME);
+    let record = MftRecord::from_decoded(&bytes).unwrap();
+    let attr = record.local_attribute(ATTR_VOLUME_INFORMATION, &[]).unwrap().unwrap();
+    let at = attr.record_offset() + attr.resident_value_offset().unwrap() + VOLUME_FLAGS_OFFSET;
+    let flags = ntfs_rs::bytes::u16_at(&bytes, at).unwrap() | VOLUME_NO_SHORT_NAMES;
+    ntfs_rs::bytes::p16(&mut bytes, at, flags).unwrap();
+    publish_record(image, boot, system_record::VOLUME, &mut bytes);
+}
+
 fn scatter_attribute(image: &mut Image, boot: BootSector, owner: u64, kind: u32, name: &[u8], vcns: &[u64]) {
     assert!(image.held.is_empty());
     let mut bytes = raw_record(image, boot, owner);
@@ -219,6 +233,7 @@ fn scattered_metadata_deletion(split_journal: bool, split_bootstrap: bool) {
     let (mut image, path, boot) =
         open_copy(&source, if split_journal { "geometry-scattered-journal" } else { "geometry-scattered" });
     assert!(cluster_of(boot) < ntfs_rs::tx::BLOCK as u64);
+    use_single_name_layout(&mut image, boot);
     let root = file_reference(system_record::ROOT, ROOT_SEQUENCE).unwrap();
     let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
     let mut writer = start(&mut image, boot, &mut scratch);
@@ -320,6 +335,7 @@ fn full_volume_deletion_and_scattered_index_allocation() {
     let source = std::env::var("SLATE_LIFECYCLE_SOURCE").expect("Set SLATE_LIFECYCLE_SOURCE to a disposable image");
     let (mut image, path, boot) = open_copy(&source, "geometry-full");
     assert!(cluster_of(boot) < ntfs_rs::tx::BLOCK as u64);
+    use_single_name_layout(&mut image, boot);
     let root = file_reference(system_record::ROOT, ROOT_SEQUENCE).unwrap();
     let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
     let mut writer = start(&mut image, boot, &mut scratch);
@@ -479,6 +495,7 @@ fn imported_large_root_allows_metadata_refresh_and_deletion() {
         for orphan in [false, true] {
             let case = format!("imported-root-{extension}-{orphan}");
             let (mut image, path, boot) = open_copy(&source, &case);
+            use_single_name_layout(&mut image, boot);
             let root = file_reference(system_record::ROOT, ROOT_SEQUENCE).unwrap();
             let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
             let mut writer = start(&mut image, boot, &mut scratch);

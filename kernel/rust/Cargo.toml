@@ -6,7 +6,7 @@
 
 [package]
 name = "slate-ntfs-kernel"
-version = "0.7.9"
+version = "0.8.0"
 edition = "2021"
 license = "MIT OR GPL-2.0-only"
 
@@ -20,3 +20,7 @@ opt-level = 2
 lto = false
 codegen-units = 1
 overflow-checks = true
+
+[dependencies]
+des = { version = "=0.8.1", default-features = false, features = ["zeroize"] }
+md-5 = { version = "=0.10.6", default-features = false, features = ["force-soft"] }

@@ -1,0 +1,53 @@
+{
+  "rows": [
+    "W14",
+    "W22",
+    "W23"
+  ],
+  "date": "2026-12-03",
+  "version": "0.7.9",
+  "linux_mounted_fixture": "passed; complete offline audit errors=0 dirty=0",
+  "windows_read_only_chkdsk_exit": 0,
+  "contents": "SHA-256 matched for all three files, including overwritten and truncated posix.bin",
+  "native_access": "Read and write with token privileges disabled; explicit inherited deny-write control",
+  "owner_group": "Expected mapped owner and group SIDs asserted for posix.bin",
+  "mode_ea": "S_IFREG|0640",
+  "custom_ea": "retained extended attribute",
+  "checks": {
+    "EA_RESULT": {
+      "$LXMOD": "oIEAAA==",
+      "user.slate_validation": "cmV0YWluZWQgZXh0ZW5kZWQgYXR0cmlidXRl"
+    },
+    "ACCESS_RESULT": [
+      {
+        "sha256": "288A9F09FB031AC389C40AB4F9C8729B8002708A5360CD4639FBAFB3E145A2AF",
+        "inherited_rules": 1,
+        "write": 0,
+        "path": "posix.bin",
+        "read": 0,
+        "sddl": "O:S-1-5-21-7-8-9-1000G:S-1-5-21-7-8-9-513D:AI(A;ID;FA;;;WD)"
+      },
+      {
+        "sha256": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
+        "inherited_rules": 2,
+        "write": 5,
+        "path": "deny-write\\inherited.bin",
+        "read": 0,
+        "sddl": "O:BAG:SYD:AI(D;ID;DCLC;;;WD)(A;ID;FA;;;WD)"
+      },
+      {
+        "sha256": "EEE37C3E5C10E16E3559E1F41802095172CF518CD8AFEC8DD4FD881D5CE50C91",
+        "inherited_rules": 1,
+        "write": 0,
+        "path": "allow\\inherited.bin",
+        "read": 0,
+        "sddl": "O:BAG:SYD:AI(A;ID;FA;;;WD)"
+      }
+    ]
+  },
+  "source_image_sha256": "c6c9b299c433b12d92ba74214ac2f7f906fa4d7f64129f43e01d310f47272346",
+  "outside_scope": [
+    "No WSL distribution was used as a consumer of these EAs",
+    "Arbitrary DACL policies beyond the stated controls"
+  ]
+}

@@ -769,7 +769,9 @@ impl<'s> Tx<'s> {
                     }
                     let k = key(w, at)?;
                     if tree.kind == IndexKind::Directory
-                        && !self.linux_compatibility
+                        && (!self.linux_compatibility
+                            || wanted.get(super::filename::NAMESPACE_OFFSET) == Some(&super::filename::DOS)
+                            || k.get(super::filename::NAMESPACE_OFFSET) == Some(&super::filename::DOS))
                         && names_equal_ignoring_case(self.upcase, file_name(wanted)?, file_name(k)?)
                     {
                         path.collision = true;

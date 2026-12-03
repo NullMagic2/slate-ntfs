@@ -313,7 +313,7 @@ impl Writer {
             return Ok(());
         }
         for _ in 0..3 {
-            match self.step(io, reference, Op::Write(offset, data), scratch)? {
+            match self.step(io, reference, &[], Op::Write(offset, data), scratch)? {
                 Step::Done => return Ok(()),
                 Step::Grow(to) => self.resize(io, reference, to, scratch)?,
                 Step::Allocate(offset, length) => {
@@ -333,7 +333,102 @@ impl Writer {
                 w.2 = 0;
             }
         }
-        while let Step::Grow(_) = self.step(io, reference, Op::Resize(size), scratch)? {}
+        while let Step::Grow(_) = self.step(io, reference, &[], Op::Resize(size), scratch)? {}
+        Ok(())
+    }
+
+    /// Add an empty named $DATA to an existing EFS file using its recipient key.
+    pub fn create_efs_stream<I: WriteIo>(
+        &mut self,
+        io: &mut I,
+        reference: u64,
+        name: &[u8],
+        scratch: &mut [u8],
+    ) -> Result<()> {
+        use super::mft::{attribute_layout as af, system_record};
+        if !self.initialized || self.failed {
+            return Err(Error::Io);
+        }
+        if scratch.len() < METADATA_SCRATCH_BYTES || reference_number(reference) < system_record::RESERVED {
+            return Err(Error::Unsupported);
+        }
+        let width = super::upcase::CODE_UNIT_BYTES;
+        if name.is_empty()
+            || name.len() % width != 0
+            || name.len() / width > usize::from(u8::MAX)
+            || super::bytes::units(name).any(|c| [0, b':' as u16, b'/' as u16, b'\\' as u16].contains(&c))
+        {
+            return Err(Error::InvalidAttribute);
+        }
+        let mut volume = Volume::new(&mut *io, self.boot)?;
+        let (mut tx, rest) = Tx::new(self, &mut volume, scratch)?;
+        let (journal, work) = rest.split_at_mut(JOURNAL);
+        let slot = tx.load_family(&mut volume, reference)?;
+        tx.load_upcase(&mut volume)?;
+        let record = MftRecord::from_decoded(tx.record(slot))?;
+        if record.flags()? != 1
+            || record.base_file_reference()? != 0
+            || super::std_info::read(&record)?.attributes & super::std_info::ENCRYPTED == 0
+        {
+            return Err(Error::Unsupported);
+        }
+        for attr in record.attributes() {
+            let attr = attr?;
+            if attr.kind == ATTR_DATA
+                && super::index_tree::names_equal_ignoring_case(tx.upcase, attr.name_utf16le()?, name)
+            {
+                return Err(Error::Exists);
+            }
+        }
+        let data = super::resident_writer::writable_stream(&record, ATTR_DATA, &[])?;
+        super::encoded_stream::read(&mut volume, &record, data, 0, &mut [], work, true)?;
+        let len = edit::build_nonresident(ATTR_DATA, name, &[], 0, 0, 0, work)?;
+        edit::p16(work, af::FLAGS_OFFSET, af::ENCRYPTED)?;
+        let attribute = &work[..len];
+        let at = edit::insertion_offset(tx.record(slot), attribute, Some(tx.upcase))?;
+        edit::insert_at(tx.record_mut(slot), attribute, at)?;
+        self.file_change(&mut tx, &mut volume, slot, usn::STREAM_CHANGE | usn::CLOSE)?;
+        drop(volume);
+        tx.commit(self, io, journal)
+    }
+
+    /// Write the default stream or an existing encrypted named stream. An exact
+    /// UTF-16LE name keeps the target distinct from other streams on the file.
+    pub fn write_stream<I: WriteIo>(
+        &mut self,
+        io: &mut I,
+        reference: u64,
+        name: &[u8],
+        offset: u64,
+        data: &[u8],
+        scratch: &mut [u8],
+    ) -> Result<()> {
+        if name.is_empty() {
+            return self.write(io, reference, offset, data, scratch);
+        }
+        if data.len() > MAX_WRITE {
+            return Err(Error::Unsupported);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.step(io, reference, name, Op::Write(offset, data), scratch)?;
+        Ok(())
+    }
+
+    /// Resize the selected stream without disturbing the default stream's append window.
+    pub fn resize_stream<I: WriteIo>(
+        &mut self,
+        io: &mut I,
+        reference: u64,
+        name: &[u8],
+        size: u64,
+        scratch: &mut [u8],
+    ) -> Result<()> {
+        if name.is_empty() {
+            return self.resize(io, reference, size, scratch);
+        }
+        self.step(io, reference, name, Op::Resize(size), scratch)?;
         Ok(())
     }
 
@@ -347,7 +442,7 @@ impl Writer {
         keep_size: bool,
         scratch: &mut [u8],
     ) -> Result<()> {
-        while let Step::Grow(_) = self.step(io, reference, Op::Allocate(end, keep_size), scratch)? {}
+        while let Step::Grow(_) = self.step(io, reference, &[], Op::Allocate(end, keep_size), scratch)? {}
         for w in &mut self.windows {
             if w.0 == reference {
                 *w = (0, 0, 0);
@@ -443,6 +538,11 @@ impl Writer {
         let block = &mut rest[..CHUNK];
         let cluster = tx.cluster_bytes();
         let slot = tx.load_family(&mut volume, reference)?;
+        let family = MftRecord::from_decoded(tx.record(slot))?;
+        if super::std_info::read(&family)?.attributes & (super::std_info::ENCRYPTED | super::std_info::COMPRESSED) != 0
+            || unnamed(&family, ATTR_DATA)?.flags()? & !super::mft::attribute_layout::SPARSE != 0 {
+            return Err(Error::Unsupported);
+        }
         if self.has_change_journal() && mode == 3 {
             let data = unnamed(&MftRecord::from_decoded(tx.record(slot))?, ATTR_DATA)?;
             if data.nonresident {
@@ -784,7 +884,14 @@ impl Writer {
         Ok(())
     }
 
-    fn step<I: WriteIo>(&mut self, io: &mut I, reference: u64, op: Op<'_>, scratch: &mut [u8]) -> Result<Step> {
+    fn step<I: WriteIo>(
+        &mut self,
+        io: &mut I,
+        reference: u64,
+        name: &[u8],
+        op: Op<'_>,
+        scratch: &mut [u8],
+    ) -> Result<Step> {
         if !self.initialized || self.failed {
             return Err(Error::Io);
         }
@@ -799,15 +906,33 @@ impl Writer {
         let (mut tx, rest) = Tx::new(self, &mut volume, scratch)?;
         let cluster = tx.cluster_bytes();
         let (journal, work) = rest.split_at_mut(JOURNAL);
-        let (saved, chunk) = work.split_at_mut(SAVED);
-        let chunk = chunk.get_mut(..CHUNK).ok_or(Error::Truncated)?;
         let slot = tx.load_family(&mut volume, reference)?;
         let (mut at, resident_len) = {
             let record = MftRecord::from_decoded(tx.record(slot))?;
             if record.flags()? != 1 || record.base_file_reference()? != 0 {
                 return Err(Error::Unsupported);
             }
-            let attr = unnamed(&record, ATTR_DATA)?;
+            let attr = super::resident_writer::writable_stream(&record, ATTR_DATA, name)?;
+            let flags = attr.flags()?;
+            let attributes = super::std_info::read(&record)?.attributes;
+            if !name.is_empty() && attributes & super::std_info::ENCRYPTED == 0 {
+                return Err(Error::Unsupported);
+            }
+            if flags & (super::mft::attribute_layout::COMPRESSED | super::mft::attribute_layout::ENCRYPTED) != 0
+                || attributes & (super::std_info::COMPRESSED | super::std_info::ENCRYPTED) != 0
+            {
+                let old_size = attr.data_size()?;
+                let (offset, input, size) = match &op {
+                    Op::Write(offset, data) => (*offset, *data, end.max(old_size)),
+                    Op::Resize(size) => (0, &[][..], *size),
+                    Op::Allocate(..) => return Err(Error::Unsupported),
+                };
+                super::encoded_stream::change(self, &mut tx, &mut volume, slot, name, offset, input, size, work)?;
+                self.record_stream_change(&mut tx, &mut volume, slot, name, &op, old_size, size)?;
+                drop(volume);
+                tx.commit(self, io, journal)?;
+                return Ok(Step::Done);
+            }
             if attr.flags()? & !0x8000 != 0 {
                 return Err(Error::Unsupported);
             }
@@ -828,6 +953,8 @@ impl Writer {
             (at, len)
         };
 
+        let (saved, chunk) = work.split_at_mut(SAVED);
+        let chunk = chunk.get_mut(..CHUNK).ok_or(Error::Truncated)?;
         let mut converted = 0;
         if let Some(length) = resident_len {
             let rec = tx.record(slot);
@@ -844,7 +971,7 @@ impl Writer {
                     saved[offset as usize..offset as usize + data.len()].copy_from_slice(data);
                 }
                 edit::set_resident_value(tx.record_mut(slot), at, &saved[..n])?;
-                self.record_stream_change(&mut tx, &mut volume, slot, &op, length, need)?;
+                self.record_stream_change(&mut tx, &mut volume, slot, name, &op, length, need)?;
                 drop(volume);
                 tx.commit(self, io, journal)?;
                 return Ok(Step::Done);
@@ -883,7 +1010,7 @@ impl Writer {
                 let size = if last { to } else { size.min(alloc) };
                 edit::set_sizes(tx.record_mut(slot), at, alloc, size, init.min(size))?;
                 if size < previous_size {
-                    self.record_stream_change(&mut tx, &mut volume, slot, &op, previous_size, size)?;
+                    self.record_stream_change(&mut tx, &mut volume, slot, name, &op, previous_size, size)?;
                 }
                 drop(volume);
                 tx.commit(self, io, journal)?;
@@ -934,7 +1061,7 @@ impl Writer {
                 self.copy_change_range(&mut tx, &mut volume, slot, offset, stop, chunk)?;
             }
         }
-        self.record_stream_change(&mut tx, &mut volume, slot, &op, size, new_size)?;
+        self.record_stream_change(&mut tx, &mut volume, slot, name, &op, size, new_size)?;
         drop(volume);
 
         let record = MftRecord::from_decoded(tx.record(slot))?;
@@ -989,6 +1116,7 @@ impl Writer {
         tx: &mut Tx<'_>,
         volume: &mut Volume<&mut I>,
         slot: usize,
+        name: &[u8],
         op: &Op<'_>,
         old_size: u64,
         new_size: u64,
@@ -996,16 +1124,21 @@ impl Writer {
         if !self.has_change_journal() {
             return Ok(());
         }
+        let (extend, truncate, overwrite) = if name.is_empty() {
+            (usn::EXTEND, usn::TRUNCATE, usn::OVERWRITE)
+        } else {
+            (usn::NAMED_EXTEND, usn::NAMED_TRUNCATE, usn::NAMED_OVERWRITE)
+        };
         let mut reason = if new_size > old_size {
-            usn::EXTEND
+            extend
         } else if new_size < old_size {
-            usn::TRUNCATE
+            truncate
         } else {
             0
         };
         let (from, to) = if let Op::Write(offset, bytes) = op {
             if !bytes.is_empty() && *offset < old_size {
-                reason |= usn::OVERWRITE;
+                reason |= overwrite;
             }
             ((*offset).min(old_size), offset.checked_add(bytes.len() as u64).ok_or(Error::Overflow)?)
         } else {
@@ -1013,6 +1146,10 @@ impl Writer {
         };
         if reason == 0 {
             return Ok(());
+        }
+        if !name.is_empty() {
+            // The file's default-stream range tracking cannot identify an alternate stream.
+            return self.file_change(tx, volume, slot, reason | usn::CLOSE);
         }
         let tracked_size = match op {
             Op::Resize(requested) => old_size.max(*requested),

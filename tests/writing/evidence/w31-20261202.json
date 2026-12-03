@@ -1,0 +1,18 @@
+{
+  "row": "W31",
+  "date": "2026-12-02",
+  "implementation_percent": 100,
+  "linux_guest": "Ubuntu kernel 7.0.0-44-generic, private NTFS image copies",
+  "capacity_refusal": {
+    "statvfs_free_clusters_at_refusal": 2,
+    "result": "A write returned ENOSPC. An unrelated metadata update succeeded. Releasing the reserved file allocation made content writes possible, and unmount left dirty=0."
+  },
+  "durability_failure": "An injected flush error reached fsync. Later writes, mkdir and fsync returned EIO. Unmount left dirty=1 with replay required.",
+  "statfs": "The mount allocates the geometry-sized table workspace. Free-space queries during allocation and after releasing it completed.",
+  "host": {
+    "kernel_probe_passed": 193,
+    "kernel_probe_ignored": 4,
+    "metadata_tx_passed": 7
+  },
+  "limits": "The original real-drive EINVAL was not reproduced. The guest capacity case observed a foreground write refusal; the close and idle-bookkeeping paths are covered by focused host tests."
+}

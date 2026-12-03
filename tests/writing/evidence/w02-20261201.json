@@ -1,0 +1,253 @@
+{
+  "matrix": "W02",
+  "date": "2026-12-01",
+  "implementation_scope": "NTFS write geometries admitted by BootSector::writable_geometry, including split metadata and allocation with isolated free clusters. The mount-time file-count limit is W11.",
+  "core_revision": "03fe25b",
+  "mounted_module": "Retained W16-tested module built before the concurrent W09 change-journal edits. W02 geometry code was already present. Current-source geometry regressions ran separately.",
+  "module_sha256": "37a270fabdfdb7f75e63fd3219e947991cd100c5fd53046e5fdf84b36f08e372",
+  "linux_kernel": "7.0.0-43-generic",
+  "windows_build": "10.0.26100.9457",
+  "fixture_directory": "/home/x/Documents/Codex/w02-20261201",
+  "mounted": [
+    {
+      "name": "512",
+      "logical_sector": 512,
+      "cluster": 512,
+      "file_record": 1024,
+      "sha256": "6e0a48524814120d0114601c79fcce140d134376beabbeaeab4bbbd3b6dc4a3c",
+      "source_sha256": "53e9c755ac83258f1ec85e845980f22d4caaec2d4db27064bd5bfed87df5f597",
+      "files_created_and_deleted": 256,
+      "witness_size_and_allocated_blocks_checked": true,
+      "offline_checker_exit": 0
+    },
+    {
+      "name": "1024",
+      "logical_sector": 512,
+      "cluster": 1024,
+      "file_record": 1024,
+      "sha256": "05cdf92e0ceed35a489c2e4c509e1fbb1c065329e19792c92efaeb2b840494e3",
+      "source_sha256": "c07fcfd49168bda6a85b7e80a9309df4d598f4d8f132b96398300e11a634cc9c",
+      "files_created_and_deleted": 256,
+      "witness_size_and_allocated_blocks_checked": true,
+      "offline_checker_exit": 0
+    },
+    {
+      "name": "2048",
+      "logical_sector": 512,
+      "cluster": 2048,
+      "file_record": 1024,
+      "sha256": "3ffd2129e3689da61189a9f373036b2fe3c2ad1f249456429ec1a134b688d3e9",
+      "source_sha256": "c86445923d6d5f1d132c750b572c1bf2811ad43279bbfcc39f2658ca48eb6c39",
+      "files_created_and_deleted": 256,
+      "witness_size_and_allocated_blocks_checked": true,
+      "offline_checker_exit": 0
+    },
+    {
+      "name": "4kn",
+      "logical_sector": 4096,
+      "cluster": 4096,
+      "file_record": 4096,
+      "sha256": "075bd9c5d902a7849b29865731083e92a491e0f7594ddd18553cd416aa28491e",
+      "source_sha256": "21a8e7698715d38c16f143e2d4bcefa50e7c3e9146cae7cb334eb654df6deb99",
+      "files_created_and_deleted": 256,
+      "witness_size_and_allocated_blocks_checked": true,
+      "offline_checker_exit": 0
+    },
+    {
+      "name": "2m",
+      "logical_sector": 512,
+      "cluster": 2097152,
+      "file_record": 1024,
+      "sha256": "70fe4e04e1d60031e171df51ec8231635bd9b31a58dfb19732701bc1df997791",
+      "source_sha256": "1b743215eb035290d7740e655b5af4f0753cab3e3e8abf1b101becdd3541b2cd",
+      "files_created_and_deleted": 256,
+      "witness_size_and_allocated_blocks_checked": true,
+      "offline_checker_exit": 0
+    },
+    {
+      "name": "4kn-small-frs",
+      "logical_sector": 4096,
+      "cluster": 4096,
+      "file_record": 1024,
+      "sha256": "213c6731f93d6d5461457328bcbc647a84592b092e92772643d078ad7929da0f",
+      "source_sha256": "67bf7b6bff91ae0bb9f1982909e173c64112572d52d160d6bbfbb00657c21957",
+      "files_created_and_deleted": 256,
+      "witness_size_and_allocated_blocks_checked": true,
+      "offline_checker_exit": 0
+    },
+    {
+      "name": "512-large-frs",
+      "logical_sector": 512,
+      "cluster": 512,
+      "file_record": 4096,
+      "sha256": "75794ab4697327d3e2d0a10a3544c9473ad8b7e91a305a175f5c213103c10ec3",
+      "source_sha256": "857126af605bc344bb0adcb215561e96219059ea9946fd5221e61cf722458efc",
+      "files_created_and_deleted": 256,
+      "witness_size_and_allocated_blocks_checked": true,
+      "offline_checker_exit": 0
+    },
+    {
+      "name": "64k",
+      "logical_sector": 512,
+      "cluster": 174224571863520493293247799005065324265472,
+      "file_record": 1024,
+      "sha256": "587c405301a073077e2501382ade6a25d941ba312e7d3a9866a6694478830e1b",
+      "source_sha256": "184b04bc3542ec681ac1685e9dda60af68983736c44ae7262056b2bafd036ab2",
+      "files_created_and_deleted": 256,
+      "witness_size_and_allocated_blocks_checked": true,
+      "offline_checker_exit": 0
+    }
+  ],
+  "windows_readonly": [
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/final-512.img",
+      "sha256": "6e0a48524814120d0114601c79fcce140d134376beabbeaeab4bbbd3b6dc4a3c",
+      "exit": 0,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/final-1024.img",
+      "sha256": "05cdf92e0ceed35a489c2e4c509e1fbb1c065329e19792c92efaeb2b840494e3",
+      "exit": 0,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/final-2048.img",
+      "sha256": "3ffd2129e3689da61189a9f373036b2fe3c2ad1f249456429ec1a134b688d3e9",
+      "exit": 0,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/final-4kn.img",
+      "sha256": "075bd9c5d902a7849b29865731083e92a491e0f7594ddd18553cd416aa28491e",
+      "exit": 0,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/final-2m.img",
+      "sha256": "70fe4e04e1d60031e171df51ec8231635bd9b31a58dfb19732701bc1df997791",
+      "exit": 0,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/final-64k.img",
+      "sha256": "587c405301a073077e2501382ade6a25d941ba312e7d3a9866a6694478830e1b",
+      "exit": 0,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/final-4kn-small-frs.img",
+      "sha256": "213c6731f93d6d5461457328bcbc647a84592b092e92772643d078ad7929da0f",
+      "exit": 0,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/final-512-large-frs.img",
+      "sha256": "75794ab4697327d3e2d0a10a3544c9473ad8b7e91a305a175f5c213103c10ec3",
+      "exit": 0,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/current-512-large-frs/scattered-windows-journal-source.img",
+      "sha256": "857126af605bc344bb0adcb215561e96219059ea9946fd5221e61cf722458efc",
+      "exit": 0,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/current-windows-source/scattered-windows-journal-source.img",
+      "sha256": "53e9c755ac83258f1ec85e845980f22d4caaec2d4db27064bd5bfed87df5f597",
+      "exit": 0,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/512-full-volume/full-scattered-source.img",
+      "sha256": "7d1eb647281b5020f69622c9a62c698958877aab7d3631c580897e5042d54521",
+      "exit": 0,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/512-full-volume/full-scattered-result.img",
+      "sha256": "d4f570b2e096592d90127384dfbc2f3ac934cc680449ef1b997eadf2cd5cd81e",
+      "exit": 0,
+      "container_unchanged": true
+    }
+  ],
+  "recovery": [
+    {
+      "fixture": "512",
+      "states": 64,
+      "write_flush_boundaries": 33,
+      "log": "/home/x/Documents/Codex/w02-20261201/512-scattered-journal/crash.log"
+    },
+    {
+      "fixture": "1024",
+      "states": 61,
+      "write_flush_boundaries": 30,
+      "log": "/home/x/Documents/Codex/w02-20261201/1024-scattered-journal/crash.log"
+    },
+    {
+      "fixture": "2048",
+      "states": 58,
+      "write_flush_boundaries": 29,
+      "log": "/home/x/Documents/Codex/w02-20261201/2048-scattered-journal/crash.log"
+    },
+    {
+      "fixture": "512-large-frs",
+      "states": 88,
+      "write_flush_boundaries": 43,
+      "log": "/home/x/Documents/Codex/w02-20261201/crash-eight.log"
+    },
+    {
+      "fixture": "1024",
+      "check": "new directory index and hard link interruption",
+      "summary": "PASS extension names/fresh index: 1466 crash cases; allocation audits passed",
+      "log": "/home/x/Documents/Codex/w02-20261201/1024-create-crash.log"
+    },
+    {
+      "fixture": "2048",
+      "check": "new directory index and hard link interruption",
+      "summary": "PASS extension names/fresh index: 1437 crash cases; allocation audits passed",
+      "log": "/home/x/Documents/Codex/w02-20261201/2048-create-crash.log"
+    }
+  ],
+  "bootstrap_controls": [
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/512-scattered-journal/scattered-journal-source.img",
+      "sha256": "b3dc0ddaea12f34cf4ffcf287da02ac29a1e47cd85d48b899fdb49b17ecf6422",
+      "exit": 3,
+      "source_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/512-keep-zero/scattered-journal-source.img",
+      "sha256": "7552c03d2b6c0560d253b5a2eb366d5f09070386169c499fde9dc0502f14fbfc",
+      "exit": 3,
+      "source_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/512-keep-zero/scattered-journal-result.img",
+      "sha256": "c062425ecb19c9b21335287c790a8ca5e863b20f1f36e915506c888f6985a521",
+      "exit": 3,
+      "source_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/512-keep-system/scattered-journal-source.img",
+      "sha256": "53e9c755ac83258f1ec85e845980f22d4caaec2d4db27064bd5bfed87df5f597",
+      "exit": 0,
+      "source_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/512-keep-system/scattered-journal-result.img",
+      "sha256": "d65dfc8566a0b3a6287c68b311b74334b24c66febc0f3034e1c51fb28b6b53cb",
+      "exit": 0,
+      "source_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w02-20261201/512.img",
+      "sha256": "42ad41b8053bdc6c64771629834073fd3724149a03bef1a7bce73dbc1772cfb7",
+      "exit": 0,
+      "source_unchanged": true
+    }
+  ],
+  "bootstrap_observation": "Windows CHKDSK reported a corrupt MFT before modification when the fixture split the mirrored $Volume record, including with record zero intact. It accepted the source and result with ordinary user records, index blocks and log pages scattered and bootstrap records intact.",
+  "geometry_tests": "src/tests/writer/geometry.rs and kernel/tests/test_geometry_guest.c. The Windows-formatted 4 KiB record spans eight nonadjacent 512-byte clusters. The low-space fixture verifies every free cluster is isolated before index growth."
+}

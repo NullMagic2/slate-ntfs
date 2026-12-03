@@ -97,7 +97,7 @@ def write_check_report(path, output, *, log=None):
 
 _REPAIR_PHASES = ("planning", "scan_mft", "families", "directories", "allocation",
                   "security", "audit", "copy", "replay", "journal", "repair",
-                  "verification", "publication", "complete", "failed")
+                  "verification", "publication", "complete", "failed", "metadata_indexes")
 
 
 class _RepairProgress(ctypes.Structure):

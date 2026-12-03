@@ -1,0 +1,66 @@
+{
+  "row": "W13",
+  "implementation_percent": 100,
+  "date": "2026-12-01",
+  "verification": "match on fixtures",
+  "scope": "Create and delete files and directories.",
+  "root_cause": "The zero-slot regression compared the entire flags word with 0 or 1. The clean Windows fixture contained 0x0080 (short names disabled). The writer preserved it. A separate offline-check assertion made the same assumption.",
+  "change": "Lifecycle tests now compare primary and mirror flags with the original settings, plus only the expected status bits. The zero-slot check independently verifies the MFT allocation bit after success and after a forced flush failure.",
+  "host_tests_each_format": [
+    "zero_free_mft_slots_are_durable_before_allocation",
+    "offline_check_request_survives_parking_and_clean_shutdown",
+    "create_and_delete_on_exclusive_image_copy",
+    "persistent_settings_survive_writes_and_clean_shutdown",
+    "dirty_repair_unknown_flags_and_unsupported_versions_still_block_admission"
+  ],
+  "mounted_linux": "Kernel 7.0.0-44-generic. On each image the mounted driver created files and directories, refused rmdir on a nonempty directory, removed its child and then the directory, unlinked a second file, and created a new file. Directory absence and contents survived a writable remount.",
+  "windows_read_only": [
+    {
+      "format": "windows",
+      "image_sha256": "8de1f8623b8f71ef85392be9dee8331e618986cb9a0ac7183305710a7d458221",
+      "windows_chkdsk_exit": 0,
+      "unchanged": true,
+      "post_delete_listing": [
+        "fresh.txt",
+        "kept-dir/",
+        "kept-dir/survivor.txt"
+      ],
+      "windows_readback": [
+        {
+          "path": "kept-dir/survivor.txt",
+          "bytes": 13,
+          "sha256": "f332abf318d1e1307523f73901d9f706051545512aea4431a4801de845dc5d65"
+        },
+        {
+          "path": "fresh.txt",
+          "bytes": 19,
+          "sha256": "a91daf94fb4698b214cbf73237e151c0969996b8786642ca6434d75a02bd22b0"
+        }
+      ]
+    },
+    {
+      "format": "mkntfs",
+      "image_sha256": "7fdada115b1f62dbe7c5a0a197b8945749369ae26a6e794597ef6b658beeb3fc",
+      "windows_chkdsk_exit": 0,
+      "unchanged": true,
+      "post_delete_listing": [
+        "fresh.txt",
+        "kept-dir/",
+        "kept-dir/survivor.txt"
+      ],
+      "windows_readback": [
+        {
+          "path": "kept-dir/survivor.txt",
+          "bytes": 13,
+          "sha256": "f332abf318d1e1307523f73901d9f706051545512aea4431a4801de845dc5d65"
+        },
+        {
+          "path": "fresh.txt",
+          "bytes": 19,
+          "sha256": "a91daf94fb4698b214cbf73237e151c0969996b8786642ca6434d75a02bd22b0"
+        }
+      ]
+    }
+  ],
+  "logs": "/home/x/Documents/Codex/w13-20261201"
+}

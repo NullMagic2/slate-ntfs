@@ -8,7 +8,7 @@ use super::attrlist::{AttributeList, ListEntry};
 use super::bytes::{u16_at, u64_at};
 use super::filename::{FileNameValue, DOS, WIN32};
 use super::mft::reference_number;
-use super::mft::{attribute_layout as af, Attribute, MftRecord};
+use super::mft::{attribute_layout as af, record_layout, Attribute, MftRecord, ATTR_ATTRIBUTE_LIST};
 use super::record_edit as edit;
 use super::resident_writer::{WriteIo, Writer};
 use super::runlist::Extent;
@@ -18,6 +18,7 @@ use super::tx::{
 };
 use super::upcase::fold_unit;
 use super::volume::{ReadAt, Volume};
+use super::write_plan::plan_nonresident_overwrite;
 use super::{Error, Result};
 
 fn raw_attribute(record: &[u8], kind: u32) -> Result<Option<Attribute<'_>>> {
@@ -560,22 +561,49 @@ impl Tx<'_> {
             } else {
                 let cluster = self.cluster_bytes();
                 let clusters = (used as u64).div_ceil(cluster);
-                let lcn = self.allocate_clusters(volume, clusters, None)?;
-                let (block, attr) = staging.split_at_mut(IO_CHUNK);
-                super::tx::stage_bytes(writer, &mut **volume.reader_mut(), lcn * cluster, &output[..used], block)?;
-                let attr = &mut attr[..record_bytes];
-                let len = edit::build_nonresident(
-                    0x20,
-                    &[],
-                    &[Extent { vcn: 0, len: clusters, lcn: Some(lcn) }],
-                    clusters * cluster,
-                    used as u64,
-                    used as u64,
-                    attr,
-                )?;
-                edit::insert(self.record_mut(base), &attr[..len])?;
-                if !retained {
-                    free_list(self, volume, old)?;
+                match self.allocate_clusters(volume, clusters, None) {
+                    Ok(lcn) => {
+                        let (block, attr) = staging.split_at_mut(IO_CHUNK);
+                        super::tx::stage_bytes(
+                            writer,
+                            &mut **volume.reader_mut(),
+                            lcn * cluster,
+                            &output[..used],
+                            block,
+                        )?;
+                        let attr = &mut attr[..record_bytes];
+                        let len = edit::build_nonresident(
+                            ATTR_ATTRIBUTE_LIST,
+                            &[],
+                            &[Extent { vcn: 0, len: clusters, lcn: Some(lcn) }],
+                            clusters * cluster,
+                            used as u64,
+                            used as u64,
+                            attr,
+                        )?;
+                        edit::insert(self.record_mut(base), &attr[..len])?;
+                        if !retained {
+                            free_list(self, volume, old)?;
+                        }
+                    }
+                    Err(Error::NoSpace)
+                        if !retained
+                            && old.nonresident
+                            && used as u64 <= old.initialized_size()?
+                            && u16_at(self.record(base), record_layout::LINK_COUNT_OFFSET)? == 0
+                            && (**volume.reader_mut()).protects_staged_metadata() =>
+                    {
+                        // External recovery protects this overwrite until the
+                        // new list length and member edits are durable.
+                        let at = edit::insert(self.record_mut(base), old.raw())?;
+                        edit::set_sizes(self.record_mut(base), at, old.allocated_size()?, used as u64, used as u64)?;
+                        plan_nonresident_overwrite(old, writer.boot, 0, used as u64, |span| {
+                            let from = span.source_offset as usize;
+                            let bytes = &output[from..from + span.length as usize];
+                            super::tx::stage(writer, &mut **volume.reader_mut(), &[(span.physical_offset, bytes)], true)
+                        })?;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         } else if !retained {

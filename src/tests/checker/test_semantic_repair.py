@@ -311,6 +311,7 @@ def main():
             'orphan-unicode-extension',
             'orphan-unicode-no-extension',
             'orphan-multiple-files',
+            'orphan-group-name-collision',
             'orphan-multiple-files-quick',
             'orphan-distinct-parents',
             'orphan-out-of-range-parents',
@@ -566,7 +567,7 @@ def main():
                                        if u(a, 0, 4) in (0x90, 0xa0, 0xb0) and name(a) == '$I30']
             elif case.startswith('orphan-'):
                 orphan_labels = ['payload.bin']
-                if case in ('orphan-multiple-files', 'orphan-multiple-files-quick', 'orphan-distinct-parents', 'orphan-out-of-range-parents'):
+                if case in ('orphan-multiple-files', 'orphan-multiple-files-quick', 'orphan-distinct-parents', 'orphan-out-of-range-parents', 'orphan-group-name-collision'):
                     orphan_labels.append('other.bin')
                 for original_label in orphan_labels:
                     b = image.get(files[original_label])
@@ -588,6 +589,7 @@ def main():
                         values.remove(filename)
                         identifier = u(filename, 14, 2)
                         labels = {
+                            'orphan-group-name-collision': 'same.bin',
                             'orphan-long-name': 'a' * 246 + '.txt',
                             'orphan-unicode-extension': '😀' * 125 + '.txt',
                             'orphan-unicode-no-extension': '😀' * 127,
@@ -1491,7 +1493,7 @@ def main():
                 assert run('ntfscat','-f',target,'/payload.bin').stdout==content.read_bytes()
             if not case.startswith('collision-') and case not in (
                 'orphan-multiple-files', 'orphan-multiple-files-quick',
-                'orphan-distinct-parents', 'orphan-out-of-range-parents',
+                'orphan-distinct-parents', 'orphan-out-of-range-parents', 'orphan-group-name-collision',
             ):
                 other_path = '/FoUnD.000' if case == 'orphan-occupied-file' else '/other.bin'
                 assert run('ntfscat', '-f', target, other_path).stdout == content.read_bytes()
@@ -1501,15 +1503,10 @@ def main():
                 assert run('ntfscat','-f',target,'/$LogFile').stdout==log_content
             image=Image(target)
             if case.startswith('mft-resident-bitmap-'):
-                zero = image.get(0)
-                bitmap_at = attr(zero, 0xb0)
-                if 'missing-bits' in case:
-                    assert zero[bitmap_at + 8]
-                    assert run('ntfscat', '-f', '-a', '0xb0', '-i', '0', target).stdout == bitmap_expected
-                else:
-                    assert not zero[bitmap_at + 8]
-                    at = bitmap_at + u(zero, bitmap_at + 20, 2)
-                    assert zero[at:at + u(zero, bitmap_at + 16, 4)] == bitmap_expected
+                # Reconstruction may publish a nonresident bitmap. Verify its
+                # allocation bits independently of their physical storage.
+                repaired = run('ntfscat', '-f', '-a', '0xb0', '-i', '0', target).stdout
+                assert repaired == bitmap_expected
                 if case.startswith('mft-resident-bitmap-known-free'):
                     for free_number in (20, 21):
                         record = image.get(free_number)
@@ -1788,6 +1785,9 @@ def main():
                     after_index = [a for a in attributes(image.get(11))
                                    if u(a, 0, 4) in (0x90, 0xa0, 0xb0) and name(a) == '$I30']
                     assert after_index == unrelated_index
+            elif case == 'orphan-group-name-collision':
+                for recovered in ('/found.000/dir0000.chk/same.bin', '/found.000/00000000file.chk'):
+                    assert run('ntfscat', '-f', target, recovered).stdout == content.read_bytes()
             elif case.startswith('orphan-'):
                 recovery_folder = 'found.001' if case.startswith('orphan-occupied-') else 'found.000'
                 ordered_labels = sorted(orphan_labels, key=lambda label: files[label])
@@ -1837,6 +1837,21 @@ def main():
                 if case == 'orphan-occupied-directory':
                     assert names(image)['FoUnD.000'] == directory
                     assert rows(image.get(directory), '$I30')[1] == []
+            elif case == 'directory-parent-conflict':
+                record = image.get(directory)
+                links = {}
+                for attribute in attributes(record):
+                    if u(attribute, 0, 4) != 0x30:
+                        continue
+                    at = u(attribute, 20, 2)
+                    value = attribute[at:at + u(attribute, 16, 4)]
+                    assert value[65] == 0
+                    links[value[66:].decode('utf-16le')] = u(value, 0, 8)
+                assert links == {
+                    'recover-a': 5 | (u(image.get(5), 16, 2) << 48),
+                    'recover-b': 11 | (u(image.get(11), 16, 2) << 48),
+                }
+                assert u(record, 18, 2) == len(links)
             elif case.startswith('directory-'):
                 links = [a for a in attributes(image.get(directory)) if u(a, 0, 4) == 0x30]
                 assert len(links) == 1

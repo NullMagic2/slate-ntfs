@@ -1,0 +1,55 @@
+{
+  "row": "W11",
+  "implementation_percent": 100,
+  "verification": "match on fixtures",
+  "date": "2026-12-01",
+  "geometry": {
+    "volume_bytes": 2147483648,
+    "sector_bytes": 512,
+    "cluster_bytes": 4096,
+    "record_bytes": 1024
+  },
+  "initialized_slots": 1048640,
+  "named_record": 1048576,
+  "writer": "Admitted 1,048,576 records, extended the table to 1,048,640, and created a file at record 1,048,576. The allocator was steered by a read-only overlay. The original low allocation bits were checked after commit.",
+  "safeguards": "A damaged signature in the allocated high record returned InvalidRecord on writable admission. With the original bytes restored, writable admission succeeded. The scanner visited every slot in order with a synthetic full bitmap and correctly resumed on the real sparse bitmap.",
+  "mounted_linux": {
+    "kernel": "7.0.0-44-generic",
+    "module_sha256": "a7252b04c5cdee1813bc655c26fb9b3f9188cb6f7a56dd23a898f1ecd2c14361",
+    "result": "Read the high file, appended data, created a low file, read both after writable remount, and unmounted cleanly."
+  },
+  "windows_pe": {
+    "file_id": "0x00000000000000000001000000100000",
+    "content": "high record payload from Linux",
+    "chkdsk_exit": 0,
+    "image_sha256": "57d444cbdc7a827faf99c7c16680fd504f5eccb220e59c914bbd6acc79d3573a",
+    "source_unchanged": true,
+    "container_unchanged": true
+  },
+  "coverage": "The Windows fixture had a large initialized file table and few live files. All bits were set only in the independent scanner test.",
+  "regressions": {
+    "regressions": [
+      {
+        "passed": 179,
+        "ignored": 4
+      },
+      {
+        "passed": 183,
+        "ignored": 4
+      }
+    ],
+    "dense": [
+      {
+        "passed": 1,
+        "ignored": 0
+      }
+    ],
+    "orphan": [
+      {
+        "passed": 1,
+        "ignored": 0
+      }
+    ]
+  },
+  "log_directory": "/home/x/Documents/Codex/w11-20261201"
+}

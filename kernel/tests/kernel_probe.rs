@@ -341,6 +341,17 @@ pub extern "C" fn ntfs_rs_change_time() -> u64 {
 #[no_mangle]
 pub extern "C" fn ntfs_rs_mount_refusal(_context: *mut std::ffi::c_void, _reason: *const u8, _length: usize) {}
 
+std::thread_local! {
+    static WRITE_FAILURES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[no_mangle]
+pub extern "C" fn ntfs_rs_write_failure(_context: *mut std::ffi::c_void, reason: *const u8, length: usize) {
+    // SAFETY: kernel/writer.rs passes a valid static UTF-8 reason slice.
+    let text = unsafe { std::slice::from_raw_parts(reason, length) };
+    WRITE_FAILURES.with(|log| log.borrow_mut().push(String::from_utf8_lossy(text).into_owned()));
+}
+
 /// Engine I/O over a test image copy. Pending metadata images stay in memory
 /// until a checkpoint writes them, as the mounted adapter keeps them held.
 struct HeldImage {
@@ -398,6 +409,7 @@ impl kernel_adapter::format::resident_writer::WriteIo for HeldImage {
 struct ListingBatch {
     limit: usize,
     entries: Vec<(Vec<u8>, u64)>,
+    last_key: Vec<u8>,
 }
 
 unsafe extern "C" fn collect_name(
@@ -407,6 +419,8 @@ unsafe extern "C" fn collect_name(
     reference: u64,
     _: u64,
     _: u32,
+    key: *const u8,
+    key_length: usize,
 ) -> i32 {
     // SAFETY: The test passes its live batch and Rust lends the name for this call.
     let batch = unsafe { &mut *(context as *mut ListingBatch) };
@@ -414,6 +428,7 @@ unsafe extern "C" fn collect_name(
         return 1;
     }
     batch.entries.push((unsafe { std::slice::from_raw_parts(name, length) }.to_vec(), reference));
+    batch.last_key = unsafe { std::slice::from_raw_parts(key, key_length) }.to_vec();
     0
 }
 
@@ -455,7 +470,7 @@ fn listing_resumes_after_deleted_names() {
     let mut cursor: Option<Vec<u8>> = None;
     let mut seen = std::collections::BTreeSet::new();
     loop {
-        let mut batch = ListingBatch { limit: BATCH, entries: Vec::new() };
+        let mut batch = ListingBatch { limit: BATCH, entries: Vec::new(), last_key: Vec::new() };
         let (resume, resume_length) = cursor.as_ref().map_or((std::ptr::null(), 0), |name| (name.as_ptr(), name.len()));
         let scratch_length =
             if resume_length == 0 { kernel_adapter::ntfs_rs_probe_scratch_size() } else { listing.len() };
@@ -488,7 +503,7 @@ fn listing_resumes_after_deleted_names() {
             assert!(seen.insert(name.clone()), "{} listed twice", String::from_utf8_lossy(name));
             writer.remove_node(&mut image, directory, name.as_slice(), *reference, false, &mut scratch).unwrap();
         }
-        cursor = batch.entries.last().map(|(name, _)| name.clone());
+        cursor = Some(batch.last_key);
         writer.checkpoint(&mut image, &mut scratch).unwrap();
     }
     assert_eq!(seen.len(), ENTRIES, "every entry must be listed before the directory is empty");
@@ -496,3 +511,156 @@ fn listing_resumes_after_deleted_names() {
     writer.finish(&mut image, &mut scratch).unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+/// FFI write_result classifies session failures strictly by writer.failed():
+/// clean refusals (including pre-write read EIO) never trigger ntfs_rs_write_failure,
+/// while session-ending failures (including Error::Io and InvalidLog) report their
+/// engine error name and return -EIO.
+#[test]
+fn write_result_notifies_only_when_writer_failed() {
+    use kernel_adapter::format::resident_writer::{Writer, METADATA_SCRATCH_BYTES};
+
+    unsafe extern "C" fn fail_read(
+        _context: *mut std::ffi::c_void,
+        _offset: u64,
+        _output: *mut u8,
+        _length: usize,
+    ) -> i32 {
+        -5 // -EIO
+    }
+    unsafe extern "C" fn zero_read(
+        _context: *mut std::ffi::c_void,
+        _offset: u64,
+        output: *mut u8,
+        length: usize,
+    ) -> i32 {
+        unsafe { std::ptr::write_bytes(output, 0, length) };
+        0
+    }
+    unsafe extern "C" fn ok_write(
+        _context: *mut std::ffi::c_void,
+        _offset: u64,
+        _data: *const u8,
+        _length: usize,
+    ) -> i32 {
+        0
+    }
+    unsafe extern "C" fn fail_flush(_context: *mut std::ffi::c_void) -> i32 {
+        -5 // -EIO
+    }
+
+    type ReadCb = unsafe extern "C" fn(*mut std::ffi::c_void, u64, *mut u8, usize) -> std::ffi::c_int;
+    type WriteCb = unsafe extern "C" fn(*mut std::ffi::c_void, u64, *const u8, usize) -> std::ffi::c_int;
+    type FlushCb = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+    extern "C" {
+        fn ntfs_rs_writer_set_label(
+            state: *mut Writer,
+            context: *mut std::ffi::c_void,
+            read: ReadCb,
+            write: WriteCb,
+            flush: FlushCb,
+            scratch: *mut u8,
+            label: *const u8,
+            label_len: usize,
+        ) -> std::ffi::c_int;
+        fn ntfs_rs_writer_init(
+            state: *mut Writer,
+            boot: *const u8,
+            context: *mut std::ffi::c_void,
+            read: ReadCb,
+            write: WriteCb,
+            flush: FlushCb,
+            scratch: *mut u8,
+            arena: *mut u8,
+            journal_map: *mut u64,
+            linux_compatibility: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+        fn ntfs_rs_writer_finish(
+            state: *mut Writer,
+            context: *mut std::ffi::c_void,
+            read: ReadCb,
+            write: WriteCb,
+            flush: FlushCb,
+            scratch: *mut u8,
+        ) -> std::ffi::c_int;
+    }
+
+    let mut scratch = vec![0u8; METADATA_SCRATCH_BYTES];
+    let mut writer = Writer::BLANK;
+    let mut dummy_context = 0u8;
+    let ctx = (&mut dummy_context as *mut u8).cast();
+    let boot = [0u8; 512];
+
+    // 1. Clean refusal on bad input (NUL in label -> Unsupported, !writer.failed()).
+    writer.set_state_for_test(true, false);
+    WRITE_FAILURES.with(|log| log.borrow_mut().clear());
+    let bad_label = b"bad\0label";
+    let status = unsafe {
+        ntfs_rs_writer_set_label(
+            &mut writer,
+            ctx,
+            zero_read,
+            ok_write,
+            fail_flush,
+            scratch.as_mut_ptr(),
+            bad_label.as_ptr(),
+            bad_label.len(),
+        )
+    };
+    assert_eq!(status, -95); // -EOPNOTSUPP
+    assert!(!writer.failed());
+    WRITE_FAILURES.with(|log| assert!(log.borrow().is_empty(), "unexpected failure: {:?}", *log.borrow()));
+
+    // 2. Clean Error::Io while !writer.failed() returns -EIO without poisoning.
+    writer.set_state_for_test(false, false);
+    WRITE_FAILURES.with(|log| log.borrow_mut().clear());
+    let ok_label = b"OK";
+    let status = unsafe {
+        ntfs_rs_writer_set_label(
+            &mut writer,
+            ctx,
+            zero_read,
+            ok_write,
+            fail_flush,
+            scratch.as_mut_ptr(),
+            ok_label.as_ptr(),
+            ok_label.len(),
+        )
+    };
+    assert_eq!(status, -5); // -EIO
+    assert!(!writer.failed());
+    WRITE_FAILURES.with(|log| assert!(log.borrow().is_empty(), "unexpected failure: {:?}", *log.borrow()));
+
+    // 3. Clean pre-write refusal during ntfs_rs_writer_init does not notify write_failure.
+    WRITE_FAILURES.with(|log| log.borrow_mut().clear());
+    let mut arena = vec![0u8; kernel_adapter::format::batch::BATCH_BYTES];
+    let mut journal_map = vec![0u64; kernel_adapter::format::resident_writer::JOURNAL_MAP_WORDS];
+    let status = unsafe {
+        ntfs_rs_writer_init(
+            &mut writer,
+            boot.as_ptr(),
+            ctx,
+            fail_read,
+            ok_write,
+            fail_flush,
+            scratch.as_mut_ptr(),
+            arena.as_mut_ptr(),
+            journal_map.as_mut_ptr(),
+            1,
+        )
+    };
+    assert_eq!(status, -22); // invalid boot sector, clean refusal before initialize
+    WRITE_FAILURES.with(|log| assert!(log.borrow().is_empty(), "unexpected failure: {:?}", *log.borrow()));
+
+    // 4. Session-ending failure with Error::Io reports "Io" and returns -EIO.
+    writer.set_state_for_test(true, true);
+    WRITE_FAILURES.with(|log| log.borrow_mut().clear());
+    let status = unsafe {
+        ntfs_rs_writer_finish(&mut writer, ctx, fail_read, ok_write, fail_flush, scratch.as_mut_ptr())
+    };
+    assert_eq!(status, -5);
+    WRITE_FAILURES.with(|log| assert_eq!(*log.borrow(), vec!["Io".to_string()]));
+}
+
+#[path = "space.rs"]
+mod space;

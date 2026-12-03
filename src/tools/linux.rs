@@ -115,6 +115,26 @@ pub fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Decode procfs mount names without assuming that paths are UTF-8.
+pub(crate) fn mount_path(mut field: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut path = Vec::with_capacity(field.len());
+    loop {
+        let (decoded, rest) = match field {
+            [b'\\', b'0', b'4', b'0', rest @ ..] => (b' ', rest),
+            [b'\\', b'0', b'1', b'1', rest @ ..] => (b'\t', rest),
+            [b'\\', b'0', b'1', b'2', rest @ ..] => (b'\n', rest),
+            [b'\\', b'1', b'3', b'4', rest @ ..] => (b'\\', rest),
+            [byte, rest @ ..] => (*byte, rest),
+            [] => break,
+        };
+        path.push(decoded);
+        field = rest;
+    }
+    std::ffi::OsString::from_vec(path).into()
+}
+
 /// Resolve the held descriptor's mount and require a mounted Slate filesystem.
 pub fn require_slate_mount(file: &File) -> io::Result<()> {
     let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;

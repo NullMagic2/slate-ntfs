@@ -1,0 +1,66 @@
+{
+  "date": "2026-12-01",
+  "row": "W21",
+  "scope": "LZNT1 and RSA-protected EFS on disposable Linux and Windows 11 NTFS volumes. Uses both offline PKCS#12 credentials and per-user Linux keyring access.",
+  "tests": {
+    "offline": [
+      "correct and wrong recipient",
+      "empty, one-byte, 7749-byte and 65803-byte replacements",
+      "original SHA-256 retained",
+      "existing destination preserved",
+      "failed write did not publish"
+    ],
+    "linux_7.0.0-44": [
+      "keyless and wrong-certificate denial",
+      "import, uncached read, write, sendfile",
+      "UID change on an already-open descriptor denied",
+      "revoked key denied",
+      "compressed partial-unit write, sparse gap, incompressible full unit, final-unit growth",
+      "ordinary unmount"
+    ],
+    "independent": [
+      "ntfs-3g extracted the updated compressed file byte for byte",
+      "ntfs-3g mapped encrypted extents. OpenSSL via Python cryptography decoded offline and mounted outputs independently."
+    ],
+    "named_streams": [
+      "Exact Unicode selection; empty, one-byte, growing and shrinking replacements.",
+      "Independent extent and sector checks confirmed the default stream and sibling content remained intact. Wrong keys, missing streams, empty names and overlong names refused.",
+      "Explicit creation rejects existing names including non-ASCII case equivalents on the volume, invalid names and unauthorized recipients."
+    ],
+    "windows_11": {
+      "source": "Windows encrypted an 8800-byte default stream and a 7326-byte named attachment. Slate opened both using the exported recipient PFX.",
+      "slate_writes": [
+        {
+          "stream": "default",
+          "bytes": 11117,
+          "sha256_verified_by_windows": "4a9fb669928067416cbe43a5299e3ac33e38f44fe9a8bb38a6c66694ed6d2bff"
+        },
+        {
+          "stream": "attachment",
+          "bytes": 70231,
+          "sha256_verified_by_windows": "ae084f0908f2e96ef855cc2fdc816e720c19de147be14c7760150109625f093e"
+        }
+      ],
+      "return": "Windows edited both existing streams. After the normal disk offline, Slate recovered both return payloads byte for byte.",
+      "mounted": "The Linux driver read and rewrote the default stream of the native file and enforced key withdrawal.",
+      "chkdsk": "Read-only CHKDSK on the multi-record, eight-stream disposable NTFS volume reported no filesystem problems and returned exit code 0.",
+      "stream_creation": "Windows verified all three plaintext hashes after Slate added a stream, then edited the new stream. Slate read the edit and both original streams back.",
+      "extension_records": "Windows verified eight plaintext hashes on a file including six new named streams, an empty stream and a 255-code-unit name. Linux independent extent decryption also passed on a multi-record fixture."
+    },
+    "completion": {
+      "new_objects": "Windows opened the new Slate AES-256 file and matched its SHA-256. Windows recognized the Slate-created encrypted directory and encrypted a newly created child. Linux mounted creation refused without a key and encrypted a nested file with the selected key.",
+      "mapping": "Linux exercised private copy-on-write, shared mappings, normal reads of dirty shared data, denial of new mappings and reads after key withdrawal, and writeback through an already authorized mapping. After a normal unmount, Windows matched SHA-256 e36ba0fc0afa014405679e161704af1680a25cb60ff553b881ca21d7eab25605 on the mapped file.",
+      "legacy_and_multiple_recipients": "Windows verified plaintext hashes for DESX, 3DES and a second RSA recipient; Slate read each Windows edit back. OpenSSL independently decrypted the rewritten legacy sectors.",
+      "recovery": "On a native Windows file containing both recipient and recovery fields, Slate read and wrote with only the recovery PFX and preserved the EFS metadata exactly. Windows verified the edit. A separate Windows account failed to read before importing the recovery key, then read and wrote using it alone. Slate read that edit with either certificate.",
+      "compression": "Windows created a compressed parent. Linux created a compressed subdirectory and a file under it. Windows verified the file hash, recognized the compression on the subdirectory and compressed a new child. Independent readback matched.",
+      "regressions": "184 core checks and 188 kernel-adapter checks passed, with four ignored in each suite. The selected lifecycle regression, offline stream and encrypted-creation suite, mounted-map regression and DKMS build for Linux 7.0.0-44 passed.",
+      "native_checks": "Read-only Windows CHKDSK returned 0 on the file-creation, legacy, mounted-write and final recovery/compression images. Each test disk was taken offline normally.",
+      "fixture_control": "Windows refused a hand-assembled recovery field that Slate could open. The positive recovery verdict uses a Windows-generated file with its native recovery policy and an independently authorized Windows account."
+    }
+  },
+  "limitations": [
+    "The verified EFS profile uses RSA recipients and recovery keys. New file creation records the creating recipient. Domain enrollment, automatic provisioning of recovery recipients and ECC or smart-card key providers are outside the verified profile.",
+    "Named stream selection uses the offline tool. Older Linux kernel variants and physical power loss during these new operations were not exercised in this run."
+  ],
+  "implementation_percent": 100
+}

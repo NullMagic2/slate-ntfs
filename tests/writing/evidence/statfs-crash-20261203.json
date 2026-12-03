@@ -1,0 +1,62 @@
+{
+  "date": "2026-12-03",
+  "scope": "Confirmed kernel statfs panic and isolated correction",
+  "confirmed_fault": "Legacy Rust free-space adapter exposes only 256 KiB, then splits it using a larger MFT workspace requirement",
+  "legacy_buffer_bytes": 262144,
+  "legacy_table_requirement_bytes_for_1k_records": 536576,
+  "panic_site": "ntfs_rs_space+0x437/0x6f0 -> Rust panic -> ntfs_rs_panic -> BUG",
+  "host_callers": [
+    "gsd-housekeepin",
+    "nautilus"
+  ],
+  "legacy_module_vm": "Identical panic reproduced using a small read-only disposable image",
+  "userspace_regressions_passed": 3,
+  "fixed_module_vm": {
+    "source_sha256": "330d400e7033fe82077cdd1f6a3004609d012bf3ad24a9762b1dc96d2ae8ad44",
+    "cases": [
+      {
+        "case": "legacy-read-only",
+        "mode": "ro",
+        "module_sha256": "9a5d701d83f3aeba80235a832ed4b76a7ee0b13cbe98a44c3888ff926a4d89f6",
+        "result": "expected panic reproduced"
+      },
+      {
+        "case": "corrected-ro",
+        "mode": "ro",
+        "module_sha256": "9ff46ad77e73867decbfaf7f2ef45042c6e28dfd3e5cab9a41b000a16124fab9",
+        "result": "passed"
+      },
+      {
+        "case": "corrected-rw",
+        "mode": "rw",
+        "module_sha256": "9ff46ad77e73867decbfaf7f2ef45042c6e28dfd3e5cab9a41b000a16124fab9",
+        "result": "passed"
+      }
+    ]
+  },
+  "package_verification": {
+    "package": "slate-ntfs_0.7.9+statfs1~ubuntu26.04_amd64.deb",
+    "sha256": "e432e1969dfce16807ab22bc0ee1db3d0b7bf0d0e5727948279c24df22db3d33",
+    "production_sources_matched": 115,
+    "kernel_source_fingerprint_matches": true,
+    "package_dkms_module_vm": {
+      "source_sha256": "330d400e7033fe82077cdd1f6a3004609d012bf3ad24a9762b1dc96d2ae8ad44",
+      "cases": [
+        {
+          "case": "corrected-ro",
+          "mode": "ro",
+          "module_sha256": "35ef38a36f061bb439d72f6607bbb7e5496e2f98e9baeed9a57524c44c53070e",
+          "result": "passed"
+        },
+        {
+          "case": "corrected-rw",
+          "mode": "rw",
+          "module_sha256": "35ef38a36f061bb439d72f6607bbb7e5496e2f98e9baeed9a57524c44c53070e",
+          "result": "passed"
+        }
+      ]
+    },
+    "installed_on_host": false
+  },
+  "host_state": "Volume normally unmounted by user; old host-test entry disabled; corrected package not installed"
+}

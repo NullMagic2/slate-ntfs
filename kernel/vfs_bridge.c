@@ -81,6 +81,7 @@
 #define NTFS_RS_SCRATCH_POOL 8
 #define NTFS_RS_UPCASE_BYTES (2U * 65536U)
 #define NTFS_RS_KEPT_DESCRIPTORS 4096
+#define NTFS_RS_ATTR_ENCRYPTED 0x4000U
 #define NTFS_RS_SCRATCH_BYTES ntfs_rs_probe_scratch_size()
 #define NTFS_RS_LOOKUP_BYTES ntfs_rs_lookup_scratch_size()
 #define NTFS_RS_SECURITY_BYTES ntfs_rs_security_scratch_size()
@@ -282,6 +283,9 @@ extern int ntfs_rs_stat(const unsigned char *data, size_t length, void *context,
 extern int ntfs_rs_read_file(const unsigned char *data, size_t length, void *context,
 			     ntfs_rs_read_t read_at, unsigned char *scratch, size_t scratch_length,
 			     u64 reference, u64 offset, unsigned char *output, size_t output_length);
+extern int ntfs_rs_read_efs(const unsigned char *data, size_t length, void *context,
+			     ntfs_rs_read_t read_at, unsigned char *scratch, size_t scratch_length,
+			     u64 reference, u64 offset, unsigned char *output, size_t output_length);
 extern int ntfs_rs_read_scratch_size(const unsigned char *, size_t);
 /* Same scratch as read_file; emit gets logical, physical, length and FIEMAP flags. */
 extern int ntfs_rs_map_file(const unsigned char *boot, void *context, ntfs_rs_read_t read_at,
@@ -300,12 +304,12 @@ extern int ntfs_rs_readdir(const unsigned char *data, size_t length, void *conte
 			   u64 parent_reference, u64 start, const unsigned char *resume,
 			   size_t resume_length, u32 visibility, const unsigned char *upcase,
 			   void *emit_context,
-			   int (*emit)(void *, const unsigned char *, size_t, u64, u64, u32));
+			   int (*emit)(void *, const unsigned char *, size_t, u64, u64, u32, const unsigned char *, size_t));
 extern int ntfs_rs_hidden_names(const unsigned char *data, size_t length, void *context,
     ntfs_rs_read_t read_at, unsigned char *scratch, size_t scratch_length,
     u64 parent_reference, u32 visibility, void *emit_context,
-    int (*emit)(void *, const unsigned char *, size_t, u64, u64, u32));
-extern int ntfs_rs_space(const unsigned char *, void *, ntfs_rs_read_t, unsigned char *, u64 *);
+    int (*emit)(void *, const unsigned char *, size_t, u64, u64, u32, const unsigned char *, size_t));
+extern int ntfs_rs_space(const unsigned char *, void *, ntfs_rs_read_t, unsigned char *, size_t, u64 *);
 extern size_t ntfs_rs_ea_scratch_size(void);
 extern size_t ntfs_rs_lookup_scratch_size(void);
 extern size_t ntfs_rs_security_scratch_size(void);
@@ -362,16 +366,14 @@ extern int ntfs_rs_writer_reclaim_step(void *, void *, ntfs_rs_read_t, ntfs_rs_w
 				       unsigned char *, u64 reference);
 extern int ntfs_rs_writer_park(void *, void *, ntfs_rs_read_t, ntfs_rs_write_t, ntfs_rs_flush_t,
 			       unsigned char *);
+extern int ntfs_rs_writer_resume_mount(void *, void *, ntfs_rs_read_t, ntfs_rs_write_t,
+    ntfs_rs_flush_t, unsigned char *);
 extern u64 ntfs_rs_writer_activity(const void *, int *parked);
-extern int ntfs_rs_writer_failed(const void *);
 extern int ntfs_rs_writer_crowded(const void *);
 extern s64 ntfs_rs_writer_allocated_delta(const void *);
 extern int ntfs_rs_writer_make_room(void *, void *, ntfs_rs_read_t, ntfs_rs_write_t,
                                     ntfs_rs_flush_t, unsigned char *);
-extern const char *ntfs_rs_writer_last_refusal(void);
 extern int ntfs_rs_writer_reserve(void *, void *, ntfs_rs_read_t, ntfs_rs_write_t, ntfs_rs_flush_t, unsigned char *);
-extern int ntfs_rs_writer_reclaim_orphans(void *, void *, ntfs_rs_read_t, ntfs_rs_write_t,
-					  ntfs_rs_flush_t, unsigned char *, u64 *count);
 extern int ntfs_rs_writer_set_ea(void *, void *, ntfs_rs_read_t, ntfs_rs_write_t, ntfs_rs_flush_t,
 				 unsigned char *, u64 reference, const unsigned char *name,
 				 size_t name_length, const unsigned char *value, size_t value_length,
@@ -406,7 +408,21 @@ struct ntfs_rs_security {
 };
 
 /* Stable per-inode lifetime; descriptor replacement must not reset handles. */
+/* An admitted mapping is a capability for this one encrypted stream.
+ * Match the complete wrapped key before using its FEK for VM I/O. */
+#define NTFS_RS_EFS_HASH_BYTES 20
+#define NTFS_RS_EFS_KEY_BYTES 32
+#define NTFS_RS_EFS_RSA_MAX 1024
+struct ntfs_rs_mapping_key {
+    u32 algorithm;
+    size_t length;
+    u8 hash[NTFS_RS_EFS_HASH_BYTES];
+    u8 key[NTFS_RS_EFS_KEY_BYTES];
+    u8 wrapped[NTFS_RS_EFS_RSA_MAX];
+};
+
 struct ntfs_rs_inode {
+    struct ntfs_rs_mapping_key *mapping_key; /* canonical inode, protected by io_lock */
 	bool native_mode;
 	unsigned int limits; /* Inherited read-only/noexec ceilings on delegated views. */
 	struct inode *canonical; /* A projection or display hint pins its source inode. */
@@ -490,6 +506,9 @@ struct ntfs_rs_held {
 struct ntfs_rs_visibility { u32 flags; kuid_t owner; refcount_t references; };
 
 struct ntfs_rs_super {
+    /* Set only while holding io_lock exclusively around a synchronous VM operation. */
+    struct ntfs_rs_mapping_key *capture_key;
+    const struct ntfs_rs_mapping_key *vm_key;
     const struct cred *mount_cred;
 	struct xarray visibility; /* IDs stay live while a view has cached inodes. */
 	unsigned char boot[512]; /* Immutable mount geometry, validated by Rust. */
@@ -521,6 +540,7 @@ struct ntfs_rs_super {
 	struct ntfs_rs_scan_snapshot *scan_snapshot; /* Protected by io_lock. */
 	bool write_failed;
 	bool writer_ready;
+    u64 admission_diskseq;
     bool usn_active;
     struct ntfs_rs_usn_span *usn_ranges;
     size_t usn_capacity;
@@ -562,17 +582,65 @@ struct ntfs_rs_super {
 	unsigned char *scratch_pool[NTFS_RS_SCRATCH_POOL];
     bool direct_io; /* only while io_lock is held exclusively */
 	unsigned int flushes;
+    /* Active operation context while io_lock is held exclusively, for failure logs. */
+    const char *fail_op;
+    const char *fail_name;
+    size_t fail_name_len;
+    u64 fail_ino;
 };
+
+static void ntfs_rs_fail_context(struct ntfs_rs_super *state, const char *op,
+    u64 ino, const char *name, size_t name_len)
+{
+    state->fail_op = op;
+    state->fail_ino = ino;
+    state->fail_name = name;
+    state->fail_name_len = name_len;
+}
+
+static void ntfs_rs_clear_fail_context(struct ntfs_rs_super *state)
+{
+    state->fail_op = NULL;
+    state->fail_ino = 0;
+    state->fail_name = NULL;
+    state->fail_name_len = 0;
+}
 
 /* A failed write session accepts no further changes and leaves the volume
  * dirty for recovery. Say where it failed, once, so that state is explained. */
 static void ntfs_rs_poison(struct ntfs_rs_super *state, const char *where)
 {
     if (!state->write_failed) {
-        pr_err("slate-ntfs: %s write session failed in %s (%s); the volume stays dirty for recovery\n",
-            state->sb ? state->sb->s_id : "volume", where, ntfs_rs_writer_last_refusal());
+        pr_err("slate-ntfs: %s write session failed in %s; recovery may be required\n",
+            state->sb ? state->sb->s_id : "volume", where);
     }
-    state->write_failed = true;
+    WRITE_ONCE(state->write_failed, true);
+}
+
+void ntfs_rs_write_failure(void *context, const char *reason, size_t length);
+void ntfs_rs_write_failure(void *context, const char *reason, size_t length)
+{
+    struct super_block *sb = context;
+    struct ntfs_rs_super *state = sb->s_fs_info;
+
+    if (!state->write_failed) {
+        if (state->fail_op && state->fail_name && state->fail_name_len) {
+            pr_err("slate-ntfs: %s write session failed in %s ino=%llu name=%.*s (%.*s); the volume stays dirty for recovery\n",
+                sb->s_id, state->fail_op, (unsigned long long)state->fail_ino,
+                (int)state->fail_name_len, state->fail_name, (int)length, reason);
+        } else if (state->fail_op && state->fail_ino) {
+            pr_err("slate-ntfs: %s write session failed in %s ino=%llu (%.*s); the volume stays dirty for recovery\n",
+                sb->s_id, state->fail_op, (unsigned long long)state->fail_ino,
+                (int)length, reason);
+        } else if (state->fail_op) {
+            pr_err("slate-ntfs: %s write session failed in %s (%.*s); the volume stays dirty for recovery\n",
+                sb->s_id, state->fail_op, (int)length, reason);
+        } else {
+            pr_err("slate-ntfs: %s write session failed (%.*s); the volume stays dirty for recovery\n",
+                sb->s_id, (int)length, reason);
+        }
+    }
+    WRITE_ONCE(state->write_failed, true);
 }
 
 static bool ntfs_rs_native(const struct inode *inode)
@@ -649,6 +717,37 @@ static struct inode *ntfs_rs_canonical(struct inode *inode)
 static struct ntfs_rs_inode *ntfs_rs_shared(struct inode *inode)
 {
 	return ntfs_rs_canonical(inode)->i_private;
+}
+
+extern u32 ntfs_rs_efs_unwrap(const u8 *hash, const u8 *wrapped, size_t length, u8 *key);
+u32 ntfs_rs_resolve_efs(void *context, const u8 *hash, const u8 *wrapped, size_t length, u8 *key);
+
+u32 ntfs_rs_resolve_efs(void *context, const u8 *hash, const u8 *wrapped, size_t length, u8 *key)
+{
+    struct super_block *sb = context;
+    struct ntfs_rs_super *state = sb->s_fs_info;
+    const struct ntfs_rs_mapping_key *bound = state->vm_key;
+    struct ntfs_rs_mapping_key *capture = state->capture_key;
+    u32 algorithm;
+
+    if (!length || length > NTFS_RS_EFS_RSA_MAX)
+        return 0;
+    if (bound) {
+        if (length != bound->length || memcmp(bound->hash, hash, sizeof(bound->hash)) ||
+            memcmp(bound->wrapped, wrapped, length))
+            return 0;
+        memcpy(key, bound->key, sizeof(bound->key));
+        return bound->algorithm;
+    }
+    algorithm = ntfs_rs_efs_unwrap(hash, wrapped, length, key);
+    if (algorithm && capture) {
+        capture->algorithm = algorithm;
+        capture->length = length;
+        memcpy(capture->wrapped, wrapped, length);
+        memcpy(capture->hash, hash, sizeof(capture->hash));
+        memcpy(capture->key, key, sizeof(capture->key));
+    }
+    return algorithm;
 }
 
 /* Caller holds io_lock; both views share one orphan lifetime. */
@@ -1563,9 +1662,6 @@ static int ntfs_rs_drain_locked(struct super_block *sb, bool checkpoint)
 	state->flushes = 0;
 	result = ntfs_rs_writer_drain(state->writer, NTFS_RS_IO(sb),
                                     state->op_scratch, checkpoint);
-
-	if (result)
-		ntfs_rs_poison(state, __func__);
 	return result;
 }
 
@@ -1580,8 +1676,7 @@ static void ntfs_rs_make_room(struct ntfs_rs_super *state)
 	/* Only room is wanted here, not durability: Rust journals the batch and
 	 * leaves its device flush to the next barrier or the periodic drain. */
 	state->flushes = 0;
-	if (ntfs_rs_writer_make_room(state->writer, NTFS_RS_IO(state->sb), state->op_scratch))
-		ntfs_rs_poison(state, __func__);
+	(void)ntfs_rs_writer_make_room(state->writer, NTFS_RS_IO(state->sb), state->op_scratch);
 }
 
 /* Caller does not hold io_lock. Even a preparatory writeback or flush failure
@@ -1627,9 +1722,7 @@ static void ntfs_rs_park_if_idle(struct ntfs_rs_super *state)
         return;
     }
     state->flushes = 0;
-    if (ntfs_rs_writer_park(state->writer, NTFS_RS_IO(state->sb), state->op_scratch)) {
-        ntfs_rs_poison(state, __func__);
-    }
+    (void)ntfs_rs_writer_park(state->writer, NTFS_RS_IO(state->sb), state->op_scratch);
     sb_end_write(state->sb);
 }
 
@@ -1692,8 +1785,7 @@ static int ntfs_rs_begin(struct ntfs_rs_super *state)
 
 static int ntfs_rs_end(struct ntfs_rs_super *state, int result)
 {
-	if (result == -EIO)
-		ntfs_rs_poison(state, __func__);
+	ntfs_rs_clear_fail_context(state);
 	up_write(&state->io_lock);
 	return result;
 }
@@ -2085,6 +2177,8 @@ static int ntfs_rs_apply_security(struct inode *inode, const void *value, size_t
 	if (!scratch)
 		return -ENOMEM;
 	result = ntfs_rs_begin(state);
+	if (!result)
+		ntfs_rs_fail_context(state, owner_only ? "chown" : "set_security", inode->i_ino, NULL, 0);
 	if (!result && owner_only) {
 		result = ntfs_rs_writer_chown(state->writer, NTFS_RS_IO(sb), scratch,
 			NTFS_RS_REF(inode), new_uid, new_gid, ntfs_rs_identity_locked(state), uid, gids, count);
@@ -2092,8 +2186,6 @@ static int ntfs_rs_apply_security(struct inode *inode, const void *value, size_t
 		result = ntfs_rs_writer_set_security(state->writer, NTFS_RS_IO(sb), scratch,
 			NTFS_RS_REF(inode), value, size, ntfs_rs_identity_locked(state), uid, gids, count);
 	}
-	if (result == -EIO)
-		ntfs_rs_poison(state, __func__);
 	/* Publish the shared descriptor before releasing the writer lock. */
 	if (!result)
 		result = ntfs_rs_reload_security(inode);
@@ -2144,10 +2236,12 @@ static int ntfs_rs_write_ea(struct inode *inode, const char *name, const void *v
 	if (!scratch)
 		return -ENOMEM;
 	result = ntfs_rs_begin(state);
-	if (!result)
+	if (!result) {
+		ntfs_rs_fail_context(state, "set_ea", inode->i_ino, name, strlen(name));
 		result = ntfs_rs_writer_set_ea(state->writer, NTFS_RS_IO(sb), scratch,
 			NTFS_RS_REF(ntfs_rs_canonical(inode)), (const unsigned char *)name,
 			strlen(name), value, size, remove, flags, mode);
+	}
 	ntfs_rs_end(state, result);
 	if (scratch != state->op_scratch) kvfree(scratch);
 	return result;
@@ -2269,9 +2363,11 @@ static int ntfs_rs_attrib_set(const struct xattr_handler *handler,
 	if (!scratch)
 		return -ENOMEM;
 	result = ntfs_rs_begin(state);
-	if (!result)
+	if (!result) {
+		ntfs_rs_fail_context(state, "set_attrs", inode->i_ino, NULL, 0);
 		result = ntfs_rs_writer_set_times(state->writer, NTFS_RS_IO(sb), scratch,
 			NTFS_RS_REF(ntfs_rs_canonical(inode)), times, 0, NTFS_RS_ATTR_SETTABLE, wanted);
+	}
 	if (!result)
 		WRITE_ONCE(shared->attributes, (old & ~NTFS_RS_ATTR_SETTABLE) |
 			(wanted & NTFS_RS_ATTR_SETTABLE));
@@ -2319,6 +2415,7 @@ static int ntfs_rs_flags_set(struct dentry *dentry, u32 flags)
     error = filemap_write_and_wait(inode->i_mapping);
     if (!error) {
         down_write(&state->io_lock);
+        ntfs_rs_fail_context(state, "set_flags", inode->i_ino, dentry->d_name.name, dentry->d_name.len);
         ntfs_rs_make_room(state);
         error = state->write_failed || !state->writer_ready ? -EIO :
             ntfs_rs_writer_set_ea(state->writer, NTFS_RS_IO(inode->i_sb), state->op_scratch,
@@ -2329,7 +2426,7 @@ static int ntfs_rs_flags_set(struct dentry *dentry, u32 flags)
             ntfs_rs_apply_linux_flags(inode);
             ntfs_rs_sync_projection(inode);
         }
-        if (error == -EIO) ntfs_rs_poison(state, __func__);
+        ntfs_rs_clear_fail_context(state);
         up_write(&state->io_lock);
     }
     filemap_invalidate_unlock(inode->i_mapping);
@@ -3037,11 +3134,14 @@ static const char ntfs_rs_hidden_name[] = ".hidden";
 #define NTFS_RS_HIDDEN_LIST_MODE (S_IFREG | 0444)
 
 static int ntfs_rs_hidden_emit(void *context, const unsigned char *name,
-    size_t length, u64 reference, u64 ordinal, u32 kind)
+    size_t length, u64 reference, u64 ordinal, u32 kind,
+    const unsigned char *key, size_t key_length)
 {
     struct seq_file *seq = context;
 
     (void)reference;
+    (void)key;
+    (void)key_length;
     (void)ordinal;
     (void)kind;
     seq_write(seq, name, length);
@@ -3236,14 +3336,14 @@ out:
 static int ntfs_rs_open(struct inode *, struct file *);
 static int ntfs_rs_release(struct inode *, struct file *);
 
-/* Per open directory: the view's backing file (or NULL) and the last name
- * returned with the position after it. A read continuing from that position
- * resumes after the name, so entries deleted meanwhile do not shift it. */
+/* Per open directory: the view's backing file (or NULL) and the last stored
+ * UTF-16 key returned. Resuming from the exact index key still works after
+ * deletion and when a legacy spelling decodes to the same display name. */
 struct ntfs_rs_dir_file {
     struct file *backing;
     loff_t pos;
     size_t length;
-    unsigned char name[NAME_MAX];
+    unsigned char key[NAME_MAX * sizeof(u16)];
 };
 
 struct ntfs_rs_dir_walk {
@@ -3253,13 +3353,14 @@ struct ntfs_rs_dir_walk {
 };
 
 static int ntfs_rs_emit(void *context, const unsigned char *name,
-                        size_t length, u64 reference, u64 ordinal, u32 kind)
+                        size_t length, u64 reference, u64 ordinal, u32 kind,
+                        const unsigned char *key, size_t key_length)
 {
     struct ntfs_rs_dir_walk *walk = context;
     struct dir_context *position = walk->position;
     loff_t next;
 
-    if (!length || length > NAME_MAX)
+    if (!length || length > NAME_MAX || key_length > sizeof(walk->cursor->key))
         return -ENAMETOOLONG;
     if (ordinal > LLONG_MAX - 3)
         return -EOVERFLOW;
@@ -3277,8 +3378,8 @@ static int ntfs_rs_emit(void *context, const unsigned char *name,
         return 1;
     position->pos = next;
     if (walk->cursor) {
-        memcpy(walk->cursor->name, name, length);
-        walk->cursor->length = length;
+        memcpy(walk->cursor->key, key, key_length);
+        walk->cursor->length = key_length;
         walk->cursor->pos = next;
     }
     return 0;
@@ -3291,7 +3392,7 @@ static int ntfs_rs_iterate(struct file *file, struct dir_context *position)
 	const struct ntfs_rs_super *state = sb->s_fs_info;
 	struct ntfs_rs_dir_file *cursor = file->private_data;
 	struct ntfs_rs_dir_walk walk = { position, cursor, false };
-	unsigned char resume[NAME_MAX];
+	unsigned char resume[sizeof(cursor->key)];
 	size_t resume_length = 0;
 	size_t scratch_bytes;
 	unsigned char *scratch;
@@ -3303,7 +3404,7 @@ static int ntfs_rs_iterate(struct file *file, struct dir_context *position)
 	/* Continue after the last returned name only when this read starts where
 	 * the previous one stopped; a seek or rewind uses the ordinal position. */
 	if (cursor && cursor->length && cursor->pos == position->pos) {
-		memcpy(resume, cursor->name, cursor->length);
+		memcpy(resume, cursor->key, cursor->length);
 		resume_length = cursor->length;
 		walk.resuming = true;
 	}
@@ -3536,19 +3637,20 @@ static int ntfs_rs_fill_page(struct page *page)
 {
 	struct inode *inode = page->mapping->host;
 	struct super_block *sb = inode->i_sb;
-	const struct ntfs_rs_super *state = sb->s_fs_info;
+	struct ntfs_rs_super *state = sb->s_fs_info;
 	unsigned char *scratch;
 	void *mapped;
 	loff_t position = page_offset(page);
 	size_t amount;
 	int result = 0;
+    bool encrypted = READ_ONCE(ntfs_rs_shared(inode)->attributes) & NTFS_RS_ATTR_ENCRYPTED;
 
 	scratch = kvzalloc(state->read_scratch_bytes, GFP_NOFS);
 	if (!scratch) {
 		result = -ENOMEM;
 		goto out;
 	}
-	if (ntfs_rs_submit_pages(inode, &page, 1, scratch, 0)) {
+	if (!encrypted && ntfs_rs_submit_pages(inode, &page, 1, scratch, 0)) {
 		kvfree(scratch);
 		return 0;
 	}
@@ -3557,8 +3659,15 @@ static int ntfs_rs_fill_page(struct page *page)
 	mapped = kmap_local_page(page);
 	amount = position >= i_size_read(inode) ? 0 :
 		min_t(u64, PAGE_SIZE, i_size_read(inode) - position);
-	if (amount)
-		result = ntfs_rs_read_file(state->boot, 512, sb,
+	if (encrypted && amount) {
+        down_write(&state->io_lock);
+        state->vm_key = ntfs_rs_shared(inode)->mapping_key;
+        result = state->vm_key ? ntfs_rs_read_efs(state->boot, 512, sb, ntfs_rs_read_unlocked, scratch,
+            state->read_scratch_bytes, NTFS_RS_REF(inode), position, mapped, amount) : -EACCES;
+        state->vm_key = NULL;
+        up_write(&state->io_lock);
+    } else if (amount)
+        result = ntfs_rs_read_file(state->boot, 512, sb,
 					   ntfs_rs_read_at, scratch,
 					   state->read_scratch_bytes, NTFS_RS_REF(inode),
 					   position, mapped, amount);
@@ -3608,7 +3717,7 @@ static void ntfs_rs_readahead(struct readahead_control *rac)
 	size_t buffer_bytes = min_t(size_t, readahead_count(rac), ARRAY_SIZE(pages)) * PAGE_SIZE;
 	u64 direct;
 
-	if (!buffer_bytes)
+	if (!buffer_bytes || (READ_ONCE(ntfs_rs_shared(inode)->attributes) & NTFS_RS_ATTR_ENCRYPTED))
 		return;
 	/* A device that reports no optimal I/O size, as most USB enclosures and
 	 * virtual disks do, gets 128 KiB of read-ahead: one batch in flight, then
@@ -3658,155 +3767,190 @@ static void ntfs_rs_readahead(struct readahead_control *rac)
 	ntfs_rs_scratch_put(state, scratch, state->read_scratch_bytes);
 }
 
-/* Dirty cache entries are persisted through the same transactional Rust writer
- * as write_iter. Kbuild selects the page/folio callback and available walker
- * from the target headers; newer kernels replace write_cache_pages with
- * writeback_iter. */
+/* Writeback accepts the first page from the kernel's tagged range walker.
+ * Only trylock subsequent dirty pages: a concurrent flush or truncate must
+ * always be able to finish without waiting for this batch. */
+#define NTFS_RS_WRITEBACK_PAGES 16U
+static_assert(NTFS_RS_WRITEBACK_PAGES * PAGE_SIZE <= NTFS_RS_MAX_WRITE);
+
 struct ntfs_rs_writeback_ctx {
-	struct inode *inode;
-	struct ntfs_rs_super *state;
-	unsigned char *page;
+    unsigned char *buffer;
+    unsigned int capacity_pages;
 };
 
-#if defined(NTFS_RS_AOPS_WRITEPAGE) || (!defined(NTFS_RS_WRITEBACK_ITER) && !defined(NTFS_RS_WRITEPAGE_FOLIO))
-static int ntfs_rs_writeback_page(struct page *page,
-				  struct writeback_control *wbc,
-				  struct ntfs_rs_writeback_ctx *ctx)
+static struct page *ntfs_rs_next_dirty_page(struct address_space *mapping,
+                                            pgoff_t index, struct writeback_control *wbc)
 {
-	struct inode *inode = ctx->inode;
-	struct ntfs_rs_super *state = ctx->state;
-	loff_t pos = page_offset(page);
-	loff_t size = i_size_read(inode);
-	size_t length = pos < size ? min_t(u64, PAGE_SIZE, size - pos) : 0;
-	void *address;
-	int error = 0;
+    struct page *page = find_get_page(mapping, index);
 
-	set_page_writeback(page);
-	if (length) {
-		address = kmap_local_page(page);
-		memcpy(ctx->page, address, length);
-		kunmap_local(address);
+    if (!page)
+        return NULL;
+    if (PageCompound(page) || !trylock_page(page))
+        goto put;
+    if (page->mapping == mapping && (page_offset(page) >> PAGE_SHIFT) == index &&
+        PageDirty(page) && !PageWriteback(page) &&
+        (!(wbc->sync_mode == WB_SYNC_ALL || wbc->tagged_writepages) ||
+         xa_get_mark(&mapping->i_pages, index, PAGECACHE_TAG_TOWRITE)) &&
+        clear_page_dirty_for_io(page))
+        return page;
+    unlock_page(page);
+put:
+    put_page(page);
+    return NULL;
+}
 
-		down_write(&state->io_lock);
-		ntfs_rs_make_room(state);
-		error = state->write_failed ? -EIO :
-			ntfs_rs_writer_write(state->writer, NTFS_RS_IO(inode->i_sb),
-				state->op_scratch, NTFS_RS_REF(inode), pos,
-				ctx->page, length);
-		if (error == -EIO)
-			ntfs_rs_poison(state, __func__);
-		up_write(&state->io_lock);
-	}
+static int ntfs_rs_write_mapped_range(struct inode *inode, loff_t pos,
+                                      const unsigned char *data, size_t length)
+{
+    struct ntfs_rs_super *state = inode->i_sb->s_fs_info;
+    int error;
 
-	if (error) {
-		mapping_set_error(page->mapping, error);
-		redirty_page_for_writepage(wbc, page);
-	}
-	unlock_page(page);
-	end_page_writeback(page);
-	return error;
+    down_write(&state->io_lock);
+    ntfs_rs_fail_context(state, "writepage", inode->i_ino, NULL, 0);
+    ntfs_rs_make_room(state);
+    state->vm_key = ntfs_rs_shared(inode)->mapping_key;
+    error = state->write_failed ? -EIO :
+        ntfs_rs_writer_write(state->writer, NTFS_RS_IO(inode->i_sb),
+                             state->op_scratch, NTFS_RS_REF(inode), pos, data, length);
+    state->vm_key = NULL;
+    ntfs_rs_clear_fail_context(state);
+    up_write(&state->io_lock);
+    return error;
+}
+
+static int ntfs_rs_writeback_pages(struct page *first, size_t first_bytes,
+                                   struct writeback_control *wbc,
+                                   struct ntfs_rs_writeback_ctx *ctx)
+{
+    struct address_space *mapping = first->mapping;
+    struct page *pages[NTFS_RS_WRITEBACK_PAGES] = { first };
+    loff_t pos = page_offset(first);
+    loff_t size = i_size_read(mapping->host);
+    size_t available = ctx->capacity_pages * PAGE_SIZE;
+    size_t length, off;
+    unsigned int count = 1, i;
+    int error = 0;
+
+    while (first_bytes == PAGE_SIZE && count < ctx->capacity_pages &&
+           (wbc->sync_mode == WB_SYNC_ALL || wbc->nr_to_write > (long)count)) {
+        pgoff_t index = (pos >> PAGE_SHIFT) + count;
+
+        if (size <= pos || count * PAGE_SIZE >= size - pos ||
+            (!wbc->range_cyclic && index > (wbc->range_end >> PAGE_SHIFT)))
+            break;
+        pages[count] = ntfs_rs_next_dirty_page(mapping, index, wbc);
+        if (!pages[count])
+            break;
+        count++;
+    }
+
+    /* The walker accounts for the first page or folio itself. */
+    wbc->nr_to_write -= count - 1;
+    for (i = 0; i < count; i++)
+        set_page_writeback(pages[i]);
+    length = pos < size ? min_t(u64, first_bytes + (count - 1) * PAGE_SIZE, size - pos) : 0;
+    for (off = 0; off < length; off += available) {
+        size_t chunk = min(length - off, available);
+        size_t copied;
+
+        for (copied = 0; copied < chunk; copied += PAGE_SIZE) {
+            size_t index = (off + copied) >> PAGE_SHIFT;
+            void *address;
+#ifdef NTFS_RS_FOLIO_AOPS
+            if (first_bytes > PAGE_SIZE)
+                address = kmap_local_folio(page_folio(first), off + copied);
+            else
+#endif
+                address = kmap_local_page(pages[index]);
+
+            memcpy(ctx->buffer + copied, address, min_t(size_t, PAGE_SIZE, chunk - copied));
+            kunmap_local(address);
+        }
+        error = ntfs_rs_write_mapped_range(mapping->host, pos + off, ctx->buffer, chunk);
+        /* Fragmented allocation can fit one update even when a combined
+         * extent or bitmap edit does not fit the transaction. */
+        if (error == -ENOSPC && chunk > PAGE_SIZE) {
+            for (copied = 0; copied < chunk; copied += PAGE_SIZE) {
+                error = ntfs_rs_write_mapped_range(mapping->host, pos + off + copied,
+                    ctx->buffer + copied, min_t(size_t, PAGE_SIZE, chunk - copied));
+                if (error)
+                    break;
+            }
+        }
+        if (error)
+            break;
+    }
+    if (error)
+        mapping_set_error(mapping, error);
+    for (i = 0; i < count; i++) {
+        if (error)
+            redirty_page_for_writepage(wbc, pages[i]);
+        end_page_writeback(pages[i]);
+        unlock_page(pages[i]);
+        if (i)
+            put_page(pages[i]);
+    }
+    return error;
 }
 
 #ifdef NTFS_RS_AOPS_WRITEPAGE
 static int ntfs_rs_writepage(struct page *page, struct writeback_control *wbc)
 {
-	struct inode *inode = page->mapping->host;
-	struct ntfs_rs_writeback_ctx ctx = {
-		.inode = inode,
-		.state = inode->i_sb->s_fs_info,
-	};
-	int error;
+    struct ntfs_rs_writeback_ctx ctx = { .capacity_pages = 1 };
+    int error;
 
-	ctx.page = kmalloc(PAGE_SIZE, GFP_NOFS);
-	if (!ctx.page) {
-		redirty_page_for_writepage(wbc, page);
-		unlock_page(page);
-		return -ENOMEM;
-	}
-	error = ntfs_rs_writeback_page(page, wbc, &ctx);
-	kfree(ctx.page);
-	return error;
+    ctx.buffer = kmalloc(PAGE_SIZE, GFP_NOFS);
+    if (!ctx.buffer) {
+        redirty_page_for_writepage(wbc, page);
+        unlock_page(page);
+        return -ENOMEM;
+    }
+    error = ntfs_rs_writeback_pages(page, PAGE_SIZE, wbc, &ctx);
+    kfree_sensitive(ctx.buffer);
+    return error;
 }
-
-#endif
 #endif
 
 #if defined(NTFS_RS_WRITEPAGE_FOLIO) || defined(NTFS_RS_WRITEBACK_ITER)
-static int ntfs_rs_writeback_folio(struct folio *folio,
-				   struct writeback_control *wbc, void *data)
+static int ntfs_rs_writeback_folio(struct folio *folio, struct writeback_control *wbc, void *data)
 {
-	struct ntfs_rs_writeback_ctx *ctx = data;
-	struct inode *inode = ctx->inode;
-	struct ntfs_rs_super *state = ctx->state;
-	loff_t pos = folio_pos(folio);
-	loff_t size = i_size_read(inode);
-	size_t length = pos < size ? min_t(u64, folio_size(folio), size - pos) : 0;
-	size_t off;
-	int error = 0;
-
-	folio_start_writeback(folio);
-	for (off = 0; off < length; off += PAGE_SIZE) {
-		size_t n = min_t(size_t, PAGE_SIZE, length - off);
-		void *address = kmap_local_folio(folio, off);
-
-		memcpy(ctx->page, address, n);
-		kunmap_local(address);
-
-		down_write(&state->io_lock);
-		ntfs_rs_make_room(state);
-		error = state->write_failed ? -EIO :
-			ntfs_rs_writer_write(state->writer, NTFS_RS_IO(inode->i_sb),
-				state->op_scratch, NTFS_RS_REF(inode), pos + off,
-				ctx->page, n);
-		if (error == -EIO)
-			ntfs_rs_poison(state, __func__);
-		up_write(&state->io_lock);
-		if (error)
-			break;
-	}
-
-	if (error) {
-		mapping_set_error(folio->mapping, error);
-		folio_redirty_for_writepage(wbc, folio);
-	}
-	folio_unlock(folio);
-	folio_end_writeback(folio);
-	return error;
+    return ntfs_rs_writeback_pages(&folio->page, folio_size(folio), wbc, data);
 }
 #else
-static int ntfs_rs_writeback_page_cb(struct page *page,
-				     struct writeback_control *wbc, void *data)
+static int ntfs_rs_writeback_page_cb(struct page *page, struct writeback_control *wbc, void *data)
 {
-	return ntfs_rs_writeback_page(page, wbc, data);
+    return ntfs_rs_writeback_pages(page, PAGE_SIZE, wbc, data);
 }
 #endif
 
-static int ntfs_rs_writepages(struct address_space *mapping,
-			      struct writeback_control *wbc)
+static int ntfs_rs_writepages(struct address_space *mapping, struct writeback_control *wbc)
 {
-	struct ntfs_rs_writeback_ctx ctx = {
-		.inode = mapping->host,
-		.state = mapping->host->i_sb->s_fs_info,
-	};
-	int error;
+    struct ntfs_rs_writeback_ctx ctx = { .capacity_pages = NTFS_RS_WRITEBACK_PAGES };
+    int error;
 
-	ctx.page = kmalloc(PAGE_SIZE, GFP_NOFS);
-	if (!ctx.page)
-		return -ENOMEM;
+    ctx.buffer = kvmalloc(ctx.capacity_pages * PAGE_SIZE, GFP_NOFS);
+    if (!ctx.buffer) {
+        ctx.capacity_pages = 1;
+        ctx.buffer = kmalloc(PAGE_SIZE, GFP_NOFS);
+        if (!ctx.buffer)
+            return -ENOMEM;
+    }
 #ifdef NTFS_RS_WRITEBACK_ITER
     {
         struct folio *folio = NULL;
+
         error = 0;
         while ((folio = writeback_iter(mapping, wbc, folio, &error)))
             error = ntfs_rs_writeback_folio(folio, wbc, &ctx);
     }
 #elif defined(NTFS_RS_WRITEPAGE_FOLIO)
-	error = write_cache_pages(mapping, wbc, ntfs_rs_writeback_folio, &ctx);
+    error = write_cache_pages(mapping, wbc, ntfs_rs_writeback_folio, &ctx);
 #else
-	error = write_cache_pages(mapping, wbc, ntfs_rs_writeback_page_cb, &ctx);
+    error = write_cache_pages(mapping, wbc, ntfs_rs_writeback_page_cb, &ctx);
 #endif
-	kfree(ctx.page);
-	return error;
+    memzero_explicit(ctx.buffer, ctx.capacity_pages * PAGE_SIZE);
+    kvfree(ctx.buffer);
+    return error;
 }
 
 #ifndef FMODE_CAN_ODIRECT
@@ -3894,16 +4038,17 @@ static int ntfs_rs_setattr(struct user_namespace *idmap, struct dentry *dentry, 
         if (result) return result;
         if (attr->ia_mode != (inode->i_mode & ~clear)) return -EINVAL;
         down_write(&state->io_lock);
+        ntfs_rs_fail_context(state, "chmod", inode->i_ino, dentry->d_name.name, dentry->d_name.len);
         ntfs_rs_make_room(state);
         result = state->write_failed ? -EIO : ntfs_rs_writer_mode(state->writer,
             NTFS_RS_IO(sb), state->op_scratch, NTFS_RS_REF(canonical),
             (canonical->i_mode & ~clear) & 07777);
-        if (result == -EIO) ntfs_rs_poison(state, __func__);
         if (!result) {
             canonical->i_mode &= ~clear;
             WRITE_ONCE(ntfs_rs_shared(inode)->unix_mode, true);
             ntfs_rs_sync_projection(canonical);
         }
+        ntfs_rs_clear_fail_context(state);
         up_write(&state->io_lock);
         if (result) return result;
         ntfs_rs_touch(inode, false);
@@ -3949,13 +4094,12 @@ static int ntfs_rs_setattr(struct user_namespace *idmap, struct dentry *dentry, 
         if (!scratch)
             return -ENOMEM;
         down_write(&state->io_lock);
+        ntfs_rs_fail_context(state, "chmod", inode->i_ino, dentry->d_name.name, dentry->d_name.len);
         ntfs_rs_make_room(state);
         state->flushes = 0;
         result = state->write_failed ? -EIO : ntfs_rs_writer_mode(state->writer,
             sb, ntfs_rs_read_unlocked, ntfs_rs_write_at, ntfs_rs_flush, scratch,
             inode->i_ino | ((u64)inode->i_generation << 48), attr->ia_mode & 07777);
-        if (result == -EIO)
-            ntfs_rs_poison(state, __func__);
         if (!result) {
             struct inode *canonical = ntfs_rs_canonical(inode);
             canonical->i_mode = (canonical->i_mode & S_IFMT) | (attr->ia_mode & 07777);
@@ -3963,6 +4107,7 @@ static int ntfs_rs_setattr(struct user_namespace *idmap, struct dentry *dentry, 
             inode->i_mode = canonical->i_mode;
             ntfs_rs_sync_projection(inode);
         }
+        ntfs_rs_clear_fail_context(state);
         up_write(&state->io_lock);
         if (scratch != state->op_scratch) kvfree(scratch);
         if (!result) { ntfs_rs_touch(inode, false); ntfs_rs_sync_projection(inode);
@@ -4003,10 +4148,11 @@ static int ntfs_rs_setattr(struct user_namespace *idmap, struct dentry *dentry, 
         if (attr->ia_valid & ATTR_CTIME) { valid |= 4; times[2] = ntfs_rs_from_ts(attr->ia_ctime); }
         if (attr->ia_valid & ATTR_ATIME) { valid |= 8; times[3] = ntfs_rs_from_ts(attr->ia_atime); }
         down_write(&state->io_lock);
+        ntfs_rs_fail_context(state, "utimes", inode->i_ino, dentry->d_name.name, dentry->d_name.len);
         ntfs_rs_make_room(state);
         result = state->write_failed ? -EIO : ntfs_rs_writer_set_times(state->writer,
             NTFS_RS_IO(sb), state->op_scratch, NTFS_RS_REF(inode), times, valid, 0, 0);
-        if (result == -EIO) ntfs_rs_poison(state, __func__);
+        ntfs_rs_clear_fail_context(state);
         up_write(&state->io_lock);
         if (!result) {
             ntfs_rs_setattr_copy(idmap, ntfs_rs_canonical(inode), attr);
@@ -4036,15 +4182,14 @@ static int ntfs_rs_setattr(struct user_namespace *idmap, struct dentry *dentry, 
     if (result) { filemap_invalidate_unlock(inode->i_mapping); return result; }
     truncate_inode_pages(inode->i_mapping, 0);
 	down_write(&state->io_lock);
+	ntfs_rs_fail_context(state, "truncate", inode->i_ino, dentry->d_name.name, dentry->d_name.len);
 	ntfs_rs_make_room(state);
 	state->flushes = 0;
 	result = state->write_failed ? -EIO : ntfs_rs_writer_resize(state->writer,
 		sb, ntfs_rs_read_unlocked, ntfs_rs_write_at, ntfs_rs_flush, scratch,
 		inode->i_ino | ((u64)inode->i_generation << 48), attr->ia_size);
-	if (result == -EIO) {
-		ntfs_rs_poison(state, __func__);
+	if (result == -EIO)
 		mapping_set_error(inode->i_mapping, result);
-	}
 	if (!result) {
         struct inode *canonical = ntfs_rs_canonical(inode);
         truncate_setsize(canonical, attr->ia_size);
@@ -4052,6 +4197,7 @@ static int ntfs_rs_setattr(struct user_namespace *idmap, struct dentry *dentry, 
         ntfs_rs_setattr_copy(idmap, canonical, attr);
         ntfs_rs_sync_projection(inode);
 	}
+	ntfs_rs_clear_fail_context(state);
 	up_write(&state->io_lock);
 	filemap_invalidate_unlock(inode->i_mapping);
 	if (scratch != state->op_scratch) kvfree(scratch);
@@ -4135,6 +4281,7 @@ static int ntfs_rs_rename(struct user_namespace *idmap, struct inode *old_dir,
     }
     /* VFS holds lock_rename() on both directories plus the inode locks. */
     down_write(&state->io_lock);
+    ntfs_rs_fail_context(state, "rename", inode->i_ino, old_dentry->d_name.name, old_dentry->d_name.len);
     ntfs_rs_make_room(state);
     state->flushes = 0;
     security = rcu_dereference_protected(ntfs_rs_shared(old_dir)->security, 1);
@@ -4152,10 +4299,8 @@ static int ntfs_rs_rename(struct user_namespace *idmap, struct inode *old_dir,
         ntfs_rs_identity_locked(state), from_kuid(&init_user_ns, rename_uid),
         from_kgid(&init_user_ns, rename_gid),
         ntfs_rs_from_ts(current_time(old_dir)), initial_eas.iov_base, initial_eas.iov_len);
-    if (result == -EIO) {
-        ntfs_rs_poison(state, __func__);
+    if (result == -EIO)
         mapping_set_error(inode->i_mapping, result);
-    }
     if (!result) {
         if (victim && !exchange) {
             if (outcome == NTFS_RS_ORPHANED)
@@ -4170,6 +4315,7 @@ static int ntfs_rs_rename(struct user_namespace *idmap, struct inode *old_dir,
         ntfs_rs_namespace_changed(old_dir);
         ntfs_rs_namespace_changed(new_dir);
     }
+    ntfs_rs_clear_fail_context(state);
     up_write(&state->io_lock);
     kvfree(initial_eas.iov_base);
     if (scratch != state->op_scratch) kvfree(scratch);
@@ -4336,44 +4482,38 @@ static int ntfs_rs_create_node(NTFS_RS_IDMAP *idmap, struct inode *parent,
     eas_length = initial_eas.iov_len;
     if (result) { kvfree(eas); iput(owner); return result; }
     down_write(&state->io_lock);
+    ntfs_rs_fail_context(state, "create", parent->i_ino,
+        temporary ? NULL : dentry->d_name.name, temporary ? 0 : dentry->d_name.len);
     ntfs_rs_make_room(state);
     state->flushes = 0;
-    security = rcu_dereference_protected(private->security, 1);
-    result = !security ? -EACCES : ntfs_rs_reserve_records(state, scratch);
-    if (!result) result = ntfs_rs_writer_create(state->writer,
-        sb, ntfs_rs_read_unlocked, ntfs_rs_write_at, ntfs_rs_flush, scratch,
-        parent->i_ino | ((u64)parent->i_generation << 48),
-        dentry->d_name.name, temporary ? 0 : dentry->d_name.len, security->data, security->length,
-        ntfs_rs_identity_locked(state), from_kuid(&init_user_ns, owner->i_uid),
-        from_kgid(&init_user_ns, owner->i_gid), mode,
-        ntfs_rs_from_ts(current_time(parent)),
-        kind, target, target_length,
-        eas, eas_length, &info.file_reference, !ntfs_rs_native(parent));
-    if (!result) {
-        if (temporary)
-            atomic_inc(&state->orphan_count);
-        result = ntfs_rs_stat(state->boot, 512, sb, ntfs_rs_read_unlocked,
-            scratch, ntfs_rs_ea_scratch_size(), info.file_reference & NTFS_RS_RECORD_MASK,
-            info.file_reference >> 48, &info);
-        /* An unreadable new temporary node cannot be handed out: free it. */
-        if (result && temporary && !state->write_failed) {
-            if (ntfs_rs_writer_reclaim(state->writer, NTFS_RS_IO(sb), scratch, info.file_reference))
-                ntfs_rs_poison(state, __func__);
-            else
-                atomic_dec(&state->orphan_count);
+    {
+        security = rcu_dereference_protected(private->security, 1);
+        result = !security ? -EACCES : ntfs_rs_reserve_records(state, scratch);
+        if (!result) result = ntfs_rs_writer_create(state->writer,
+            sb, ntfs_rs_read_unlocked, ntfs_rs_write_at, ntfs_rs_flush, scratch,
+            parent->i_ino | ((u64)parent->i_generation << 48),
+            dentry->d_name.name, temporary ? 0 : dentry->d_name.len, security->data, security->length,
+            ntfs_rs_identity_locked(state), from_kuid(&init_user_ns, owner->i_uid),
+            from_kgid(&init_user_ns, owner->i_gid), mode,
+            ntfs_rs_from_ts(current_time(parent)),
+            kind, target, target_length,
+            eas, eas_length, &info.file_reference, !ntfs_rs_native(parent));
+        if (!result) {
+            if (temporary)
+                atomic_inc(&state->orphan_count);
+            result = ntfs_rs_stat(state->boot, 512, sb, ntfs_rs_read_unlocked,
+                scratch, ntfs_rs_ea_scratch_size(), info.file_reference & NTFS_RS_RECORD_MASK,
+                info.file_reference >> 48, &info);
+            /* An unreadable new temporary node cannot be handed out: free it. */
+            if (result && temporary && !state->write_failed) {
+                if (!ntfs_rs_writer_reclaim(state->writer, NTFS_RS_IO(sb), scratch, info.file_reference))
+                    atomic_dec(&state->orphan_count);
+            }
         }
     }
-    /* An error other than EIO that ended the session explains every later
-     * EIO: name it before it is forgotten. */
-    if (result && result != -EIO && !state->write_failed && ntfs_rs_writer_failed(state->writer)) {
-        pr_err("slate-ntfs: %s creating \"%pd\" failed with %d and ended the write session\n",
-            sb->s_id, dentry, result);
-        ntfs_rs_poison(state, __func__);
-    }
-    if (result == -EIO)
-        ntfs_rs_poison(state, __func__);
     if (!result && !temporary)
         ntfs_rs_namespace_changed(parent);
+    ntfs_rs_clear_fail_context(state);
     up_write(&state->io_lock);
     kvfree(eas);
     if (result) {
@@ -4389,10 +4529,8 @@ static int ntfs_rs_create_node(NTFS_RS_IDMAP *idmap, struct inode *parent,
         if (temporary) {
             down_write(&state->io_lock);
             if (state->writer_ready && !state->write_failed) {
-                if (ntfs_rs_writer_reclaim(state->writer, NTFS_RS_IO(sb),
+                if (!ntfs_rs_writer_reclaim(state->writer, NTFS_RS_IO(sb),
                         state->op_scratch, info.file_reference))
-                    ntfs_rs_poison(state, __func__);
-                else
                     atomic_dec(&state->orphan_count);
             }
             up_write(&state->io_lock);
@@ -4525,6 +4663,7 @@ static int ntfs_rs_unlink(struct inode *parent, struct dentry *dentry)
     if (!scratch)
         return -ENOMEM;
     down_write(&state->io_lock);
+    ntfs_rs_fail_context(state, "unlink", inode->i_ino, dentry->d_name.name, dentry->d_name.len);
     ntfs_rs_make_room(state);
     state->flushes = 0;
     result = state->write_failed ? -EIO : ntfs_rs_writer_unlink(state->writer,
@@ -4534,8 +4673,6 @@ static int ntfs_rs_unlink(struct inode *parent, struct dentry *dentry)
         dentry->d_name.len,
         1, /* Reclaim at eviction: O_PATH and cwd also pin the inode. */
         &outcome, !ntfs_rs_native(parent));
-    if (result == -EIO)
-        ntfs_rs_poison(state, __func__);
     if (!result) {
         if (outcome == NTFS_RS_ORPHANED)
             ntfs_rs_set_orphan(inode, true);
@@ -4547,6 +4684,7 @@ static int ntfs_rs_unlink(struct inode *parent, struct dentry *dentry)
         ntfs_rs_sync_projection(inode);
         ntfs_rs_namespace_changed(parent);
     }
+    ntfs_rs_clear_fail_context(state);
     up_write(&state->io_lock);
     if (scratch != state->op_scratch) kvfree(scratch);
     if (!result) {
@@ -4588,6 +4726,7 @@ static int ntfs_rs_link(struct dentry *old, struct inode *parent, struct dentry 
 	if (!scratch)
 		return -ENOMEM;
 	down_write(&state->io_lock);
+	ntfs_rs_fail_context(state, "link", inode->i_ino, new->d_name.name, new->d_name.len);
 	ntfs_rs_make_room(state);
 	state->flushes = 0;
 	result = ntfs_rs_reserve_records(state, scratch);
@@ -4595,8 +4734,6 @@ static int ntfs_rs_link(struct dentry *old, struct inode *parent, struct dentry 
 		sb, ntfs_rs_read_unlocked, ntfs_rs_write_at, ntfs_rs_flush, scratch,
 		inode->i_ino | ((u64)inode->i_generation << 48),
 		parent->i_ino | ((u64)parent->i_generation << 48), new->d_name.name, new->d_name.len, !ntfs_rs_native(parent));
-	if (result == -EIO)
-		ntfs_rs_poison(state, __func__);
 	if (!result) {
 		struct inode *canonical = ntfs_rs_canonical(inode);
 		/* Publishing an O_TMPFILE inode: only the view that was opened has
@@ -4611,6 +4748,7 @@ static int ntfs_rs_link(struct dentry *old, struct inode *parent, struct dentry 
 		ihold(inode);
 		d_instantiate(new, inode);
 	}
+	ntfs_rs_clear_fail_context(state);
 	up_write(&state->io_lock);
 	if (scratch != state->op_scratch) kvfree(scratch);
 	if (!result) {
@@ -4645,12 +4783,51 @@ static int ntfs_rs_break_leases(struct inode *inode, unsigned int flags)
     return 0;
 }
 
+static int ntfs_rs_check_efs(struct inode *inode, bool mapping)
+{
+    struct ntfs_rs_super *state = inode->i_sb->s_fs_info;
+    struct ntfs_rs_inode *shared = ntfs_rs_shared(inode);
+    struct ntfs_rs_mapping_key *capture = NULL;
+    u8 *scratch, empty;
+    int error;
+
+    if (mapping) {
+        capture = kzalloc(sizeof(*capture), GFP_NOFS);
+        if (!capture) return -ENOMEM;
+    }
+    scratch = kvmalloc(state->read_scratch_bytes, GFP_NOFS);
+    if (!scratch) { kfree(capture); return -ENOMEM; }
+    down_write(&state->io_lock);
+    state->capture_key = capture;
+    error = ntfs_rs_read_efs(state->boot, 512, inode->i_sb, ntfs_rs_read_unlocked, scratch,
+        state->read_scratch_bytes, NTFS_RS_REF(inode), 0, &empty, 0);
+    state->capture_key = NULL;
+    if (!error && mapping) {
+        if (!capture->algorithm)
+            error = -EACCES;
+        else {
+            swap(shared->mapping_key, capture);
+        }
+    }
+    up_write(&state->io_lock);
+    kfree_sensitive(capture);
+    kvfree(scratch);
+    return error;
+}
+
 static int ntfs_rs_open(struct inode *inode, struct file *file)
 {
     struct inode *canonical = ntfs_rs_canonical(inode);
     struct ntfs_rs_super *state = inode->i_sb->s_fs_info;
     int result = 0;
 
+    /* The disconnected canonical handle is opened internally with mount
+     * credentials. The visible open and every plaintext transfer use the caller. */
+    if (S_ISREG(inode->i_mode) && !IS_ROOT(file->f_path.dentry) &&
+        (READ_ONCE(ntfs_rs_shared(inode)->attributes) & NTFS_RS_ATTR_ENCRYPTED)) {
+        result = ntfs_rs_check_efs(canonical, false);
+        if (result) return result;
+    }
     if (S_ISREG(inode->i_mode)) {
         file->f_mode |= FMODE_NOWAIT;
 #ifdef FMODE_CAN_ODIRECT
@@ -4754,16 +4931,21 @@ static int ntfs_rs_release(struct inode *inode, struct file *file)
         }
         if (!serialize_close)
             down_write(&state->io_lock);
+        ntfs_rs_fail_context(state, "release", inode->i_ino, NULL, 0);
         ntfs_rs_make_room(state);
         atomic_set(&ntfs_rs_shared(inode)->blocks_known, 0);
         if (inode->i_nlink && state->writer_ready && !state->write_failed) {
             int error = ntfs_rs_writer_trim(state->writer, NTFS_RS_IO(inode->i_sb),
                 state->op_scratch, inode->i_ino | ((u64)inode->i_generation << 48), close_usn);
-            if (error) {
-                ntfs_rs_poison(state, __func__);
-                mapping_set_error(inode->i_mapping, error);
+            if (state->write_failed) {
+                mapping_set_error(inode->i_mapping, -EIO);
+            } else if (error) {
+                /* A clean refusal leaves the previously committed file intact. */
+                pr_warn_ratelimited("slate-ntfs: %s close bookkeeping refused for inode %lu: %d\n",
+                    inode->i_sb->s_id, inode->i_ino, error);
             }
         }
+        ntfs_rs_clear_fail_context(state);
         up_write(&state->io_lock);
 	}
 	return 0;
@@ -5053,6 +5235,7 @@ static ssize_t ntfs_rs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (ntfs_rs_readonly(view) || !state->writer)
 		return -EROFS;
     if (ntfs_rs_content_forbidden(view, iocb->ki_flags & IOCB_APPEND)) return -EPERM;
+    if ((iocb->ki_flags & IOCB_NOWAIT) && (READ_ONCE(ntfs_rs_shared(view)->attributes) & NTFS_RS_ATTR_ENCRYPTED)) return -EAGAIN;
     if (iocb->ki_flags & IOCB_NOWAIT)
         return ntfs_rs_write_nowait(iocb, from);
     if ((iocb->ki_flags & IOCB_DIRECT) &&
@@ -5066,7 +5249,12 @@ static ssize_t ntfs_rs_write_iter(struct kiocb *iocb, struct iov_iter *from)
      * shared writable mapping). Copy before taking filesystem locks. */
     data = kvmalloc(count, GFP_NOFS);
     if (!data) return -ENOMEM;
-    if (!copy_from_iter_full(data, count, from)) { kvfree(data); return -EFAULT; }
+    if (!copy_from_iter_full(data, count, from)) {
+        if (READ_ONCE(ntfs_rs_shared(view)->attributes) & NTFS_RS_ATTR_ENCRYPTED)
+            memzero_explicit(data, count);
+        kvfree(data);
+        return -EFAULT;
+    }
 	inode_lock(inode);
     if (iocb->ki_flags & IOCB_DIRECT) inode_dio_begin(inode);
 	if (ntfs_rs_content_forbidden(view, iocb->ki_flags & IOCB_APPEND)) {
@@ -5114,6 +5302,7 @@ static ssize_t ntfs_rs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			goto invalidate_out;
 	}
 	down_write(&state->io_lock);
+	ntfs_rs_fail_context(state, "write", inode->i_ino, NULL, 0);
 	ntfs_rs_make_room(state);
 	state->flushes = 0;
 	if (state->write_failed) {
@@ -5127,10 +5316,8 @@ static ssize_t ntfs_rs_write_iter(struct kiocb *iocb, struct iov_iter *from)
         state->direct_io = false;
         /* Complete data and resident/size metadata before returning direct I/O. */
         if (!result && (iocb->ki_flags & IOCB_DIRECT)) result = ntfs_rs_drain_locked(sb, false);
-		if (result == -EIO) {
-			ntfs_rs_poison(state, __func__);
+		if (result == -EIO)
 			mapping_set_error(inode->i_mapping, -EIO);
-		}
 	}
 	if (!result) {
 		iocb->ki_pos += count;
@@ -5139,12 +5326,15 @@ static ssize_t ntfs_rs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		ntfs_rs_sync_projection(inode);
 		result = count;
 	}
+	ntfs_rs_clear_fail_context(state);
 	up_write(&state->io_lock);
 invalidate_out:
 	filemap_invalidate_unlock(inode->i_mapping);
 out:
 	if (result < 0)
 		iov_iter_revert(from, count);
+	if (READ_ONCE(ntfs_rs_shared(view)->attributes) & NTFS_RS_ATTR_ENCRYPTED)
+		memzero_explicit(data, count);
 	kvfree(data);
     if (iocb->ki_flags & IOCB_DIRECT) inode_dio_end(inode);
 	inode_unlock(inode);
@@ -5186,10 +5376,8 @@ static int ntfs_rs_fsync(struct file *file, loff_t start, loff_t end, int datasy
     }
 	down_write(&state->io_lock);
 	result = ntfs_rs_drain_locked(sb, false);
-	if (result) {
-		ntfs_rs_poison(state, __func__);
+	if (result)
 		mapping_set_error(file->f_mapping, result);
-	}
 	up_write(&state->io_lock);
 	return result ? result : file_check_and_advance_wb_err(file);
 }
@@ -5268,6 +5456,10 @@ static int ntfs_rs_mmap(struct file *file, struct vm_area_struct *vma)
         if (ntfs_rs_readonly(file_inode(file))) return -EROFS;
         if (ntfs_rs_content_forbidden(file_inode(file), false)) return -EPERM;
         error = ntfs_rs_authorize(file_inode(file), NTFS_RS_WRITE_DATA, false);
+        if (error) return error;
+    }
+    if (READ_ONCE(ntfs_rs_shared(file_inode(file))->attributes) & NTFS_RS_ATTR_ENCRYPTED) {
+        error = ntfs_rs_check_efs(ntfs_rs_canonical(file_inode(file)), true);
         if (error) return error;
     }
     error = generic_file_mmap(file, vma);
@@ -5351,11 +5543,13 @@ static long ntfs_rs_fallocate(struct file *file, int mode, loff_t offset, loff_t
             loff_t step = stepwise ? min_t(loff_t, end - at, NTFS_RS_ALLOCATE_STEP_BYTES) : end - at;
             int step_mode = at + step < end ? mode | FALLOC_FL_KEEP_SIZE : mode;
             down_write(&state->io_lock);
+            ntfs_rs_fail_context(state, "fallocate", inode->i_ino, NULL, 0);
             ntfs_rs_make_room(state);
             error = state->write_failed ? -EIO : ntfs_rs_writer_allocate(state->writer,
                 NTFS_RS_IO(inode->i_sb), state->op_scratch, NTFS_RS_REF(inode), at, step, step_mode, &size);
             if (!error && at + step == end) i_size_write(inode, size);
-            if (error == -EIO) { ntfs_rs_poison(state, __func__); mapping_set_error(inode->i_mapping, error); }
+            if (error == -EIO) mapping_set_error(inode->i_mapping, error);
+            ntfs_rs_clear_fail_context(state);
             up_write(&state->io_lock);
             at += step;
             if (!error && at < end) {
@@ -5476,7 +5670,6 @@ static long ntfs_rs_require_check(struct file *file, unsigned long arg)
     state->flushes = 0;
     error = !state->writer_ready || !state->writer || state->write_failed ? -EIO :
         ntfs_rs_writer_require_check(state->writer, NTFS_RS_IO(sb), state->op_scratch, expected_serial);
-    if (error == -EIO) ntfs_rs_poison(state, __func__);
     up_write(&state->io_lock);
     mnt_drop_write_file(file);
     return error;
@@ -5516,7 +5709,7 @@ static long ntfs_rs_repair_data(struct file *file, unsigned long arg)
             ntfs_rs_readonly(view) || (file->f_path.mnt->mnt_flags & MNT_READONLY) ? -EROFS :
             ntfs_rs_writer_repair_data(state->writer,
                 NTFS_RS_IO(sb), state->op_scratch, NTFS_RS_REF(inode));
-        if (error == -EIO) { ntfs_rs_poison(state, __func__); mapping_set_error(inode->i_mapping, error); }
+        if (error == -EIO) mapping_set_error(inode->i_mapping, error);
         up_write(&state->io_lock);
     }
     filemap_invalidate_unlock(inode->i_mapping);
@@ -5548,7 +5741,6 @@ static long ntfs_rs_repair_ea(struct file *file, unsigned long arg)
     error = !state->writer_ready || !state->writer || state->write_failed ? -EIO :
         ntfs_rs_writer_repair_ea(state->writer, NTFS_RS_IO(sb),
             state->op_scratch, NTFS_RS_REF(inode));
-    if (error == -EIO) ntfs_rs_poison(state, __func__);
     /* EA values, inode fields, stream mappings and names are unchanged.
      * The ordinary writer updates the shared metadata buffer cache. */
     up_write(&state->io_lock);
@@ -5579,7 +5771,6 @@ static long ntfs_rs_repair_number(struct file *file, unsigned long arg, bool all
         allocation ? ntfs_rs_writer_repair_allocation_sector(state->writer,
             NTFS_RS_IO(sb), state->op_scratch, number) :
         ntfs_rs_writer_repair_ea_number(state->writer, NTFS_RS_IO(sb), state->op_scratch, number);
-    if (error == -EIO) ntfs_rs_poison(state, __func__);
     up_write(&state->io_lock);
     thaw_error = bdev_thaw(sb->s_bdev);
     if (thaw_error) return thaw_error;
@@ -5722,12 +5913,13 @@ static ssize_t ntfs_rs_direct_read(struct kiocb *iocb, struct iov_iter *to)
     struct inode *inode = ntfs_rs_canonical(file_inode(iocb->ki_filp));
     struct ntfs_rs_super *state = inode->i_sb->s_fs_info;
     size_t count = min_t(size_t, iov_iter_count(to), NTFS_RS_READAHEAD_BYTES);
+    bool encrypted = READ_ONCE(ntfs_rs_shared(inode)->attributes) & NTFS_RS_ATTR_ENCRYPTED;
     unsigned char *data, *scratch;
     ssize_t result;
     if (!count) return 0;
     if (iocb->ki_flags & IOCB_NOWAIT) return -EAGAIN;
     if (iocb->ki_pos < 0 ||
-        ((iocb->ki_pos | iov_iter_alignment(to)) & (bdev_logical_block_size(inode->i_sb->s_bdev) - 1))) return -EINVAL;
+        ((iocb->ki_flags & IOCB_DIRECT) && (iocb->ki_pos | iov_iter_alignment(to)) & (bdev_logical_block_size(inode->i_sb->s_bdev) - 1))) return -EINVAL;
     data = kvmalloc(count, GFP_NOFS);
     scratch = kvmalloc(state->read_scratch_bytes, GFP_NOFS);
     if (!data || !scratch) { result = -ENOMEM; goto free; }
@@ -5739,9 +5931,9 @@ static ssize_t ntfs_rs_direct_read(struct kiocb *iocb, struct iov_iter *to)
     result = filemap_write_and_wait_range(inode->i_mapping, iocb->ki_pos, iocb->ki_pos + count - 1);
     if (!result) {
         down_write(&state->io_lock);
-        result = sync_blockdev(inode->i_sb->s_bdev);
-        if (!result) result = ntfs_rs_read_file(state->boot, 512, inode->i_sb,
-            ntfs_rs_direct_read_at, scratch, state->read_scratch_bytes, NTFS_RS_REF(inode),
+        result = encrypted ? 0 : sync_blockdev(inode->i_sb->s_bdev);
+        if (!result) result = (encrypted ? ntfs_rs_read_efs : ntfs_rs_read_file)(state->boot, 512, inode->i_sb,
+            encrypted ? ntfs_rs_read_unlocked : ntfs_rs_direct_read_at, scratch, state->read_scratch_bytes, NTFS_RS_REF(inode),
             iocb->ki_pos, data, count);
         up_write(&state->io_lock);
     }
@@ -5758,19 +5950,38 @@ unlock:
         file_accessed(iocb->ki_filp);
     }
 free:
-    kvfree(scratch); kvfree(data);
+    kvfree(scratch);
+    if (data && encrypted) memzero_explicit(data, count);
+    kvfree(data);
     return result;
 }
 
 static ssize_t ntfs_rs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
-    ssize_t result = (iocb->ki_flags & IOCB_DIRECT) ? ntfs_rs_direct_read(iocb, to) :
+    bool encrypted = READ_ONCE(ntfs_rs_shared(file_inode(iocb->ki_filp))->attributes) & NTFS_RS_ATTR_ENCRYPTED;
+    ssize_t result = (encrypted || (iocb->ki_flags & IOCB_DIRECT)) ? ntfs_rs_direct_read(iocb, to) :
         generic_file_read_iter(iocb, to);
 #ifndef NTFS_RS_FSNOTIFY_PATH
     if (result > 0)
         ntfs_rs_notify_peers(file_inode(iocb->ki_filp), FS_ACCESS, NULL, 0, NULL);
 #endif
     return result;
+}
+
+static ssize_t ntfs_rs_splice_read(struct file *file, loff_t *pos,
+    struct pipe_inode_info *pipe, size_t len, unsigned int flags)
+{
+#ifdef NTFS_RS_FILEMAP_SPLICE_READ
+    if (READ_ONCE(ntfs_rs_shared(file_inode(file))->attributes) & NTFS_RS_ATTR_ENCRYPTED)
+        return copy_splice_read(file, pos, pipe, len, flags);
+    return filemap_splice_read(file, pos, pipe, len, flags);
+#else
+    if (READ_ONCE(ntfs_rs_shared(file_inode(file))->attributes) & NTFS_RS_ATTR_ENCRYPTED) {
+        int error = ntfs_rs_check_efs(ntfs_rs_canonical(file_inode(file)), true);
+        if (error) return error;
+    }
+    return generic_file_splice_read(file, pos, pipe, len, flags);
+#endif
 }
 
 static const struct file_operations ntfs_rs_file_ops = {
@@ -5788,11 +5999,7 @@ static const struct file_operations ntfs_rs_file_ops = {
 	.write_iter = ntfs_rs_write_iter,
     .fallocate = ntfs_rs_fallocate,
     .copy_file_range = ntfs_rs_copy_file_range,
-#ifdef NTFS_RS_FILEMAP_SPLICE_READ
-    .splice_read = filemap_splice_read,
-#else
-    .splice_read = generic_file_splice_read,
-#endif
+    .splice_read = ntfs_rs_splice_read,
     .splice_write = ntfs_rs_splice_write,
 	.fsync = ntfs_rs_fsync,
 	.llseek = ntfs_rs_llseek,
@@ -5852,6 +6059,7 @@ static void ntfs_rs_reclaim(struct super_block *sb, u64 reference, bool backgrou
                 ntfs_rs_settle_device(sb);
         }
         down_write(&state->io_lock);
+        ntfs_rs_fail_context(state, "reclaim", reference & NTFS_RS_RECORD_MASK, NULL, 0);
         ntfs_rs_make_room(state);
         result = -EIO;
         if (state->writer_ready && !state->write_failed) {
@@ -5860,9 +6068,7 @@ static void ntfs_rs_reclaim(struct super_block *sb, u64 reference, bool backgrou
         }
         if (result == NTFS_RS_RECLAIM_COMPLETE)
             atomic_dec(&state->orphan_count);
-        if (result == -EIO) {
-            ntfs_rs_poison(state, __func__);
-        }
+        ntfs_rs_clear_fail_context(state);
         up_write(&state->io_lock);
         if (background) {
             sb_end_intwrite(sb);
@@ -5932,6 +6138,7 @@ static void ntfs_rs_evict_inode(struct inode *inode)
 		if (private->link)
 			kfree_rcu(private->link, rcu);
 		iput(private->canonical);
+        kfree_sensitive(private->mapping_key);
         ntfs_rs_put_visibility(inode->i_sb, private->limits >> 2);
 		kfree_rcu(private, rcu);
 	}
@@ -5973,7 +6180,6 @@ static int ntfs_rs_write_inode(struct inode *inode, struct writeback_control *wb
      * durable follows with its own barrier: sync(2) with sync_fs, fsync and
      * commit_metadata with theirs. A barrier here would cost sync(2) one
      * flush for every dirty inode. */
-    if (error == -EIO) ntfs_rs_poison(state, __func__);
     up_write(&state->io_lock);
     return error;
 }
@@ -5990,8 +6196,6 @@ static int ntfs_rs_sync_fs(struct super_block *sb, int wait)
             return result;
         down_write(&state->io_lock);
         result = ntfs_rs_drain_locked(sb, true);
-        if (result)
-            ntfs_rs_poison(state, __func__);
         up_write(&state->io_lock);
     }
     return result;
@@ -6021,10 +6225,22 @@ static void ntfs_rs_cancel_drain_work(struct ntfs_rs_super *state)
     }
 }
 
-/* Finish the Rust writer after VFS has made ordinary writes quiescent.  This
- * publishes the clean NTFS volume flag only after the empty checkpoint is
- * durable. A later writable remount constructs a freshly validated session. */
-static int ntfs_rs_finish_writer(struct super_block *sb)
+/* A partition can also be written through the whole-disk node. Reuse
+ * admission only on a whole device with the VFS write restriction in force. */
+static u64 ntfs_rs_guarded_diskseq(struct super_block *sb)
+{
+#ifdef NTFS_RS_BDEV_WRITE_GUARD
+    struct block_device *bdev = sb->s_bdev;
+
+    if (bdev == bdev_whole(bdev) && READ_ONCE(bdev->bd_writers) < 0)
+        return READ_ONCE(bdev->bd_disk->diskseq);
+#endif
+    return 0;
+}
+
+/* Publish the clean checkpoint after VFS has quiesced writes. Keep the
+ * admission state only for a remount under the same write restriction. */
+static int ntfs_rs_finish_writer(struct super_block *sb, bool remount)
 {
     struct ntfs_rs_super *state = sb->s_fs_info;
     int result;
@@ -6047,15 +6263,21 @@ static int ntfs_rs_finish_writer(struct super_block *sb)
         goto out;
     }
     ntfs_rs_make_room(state);
+    if (state->write_failed) {
+        result = -EIO;
+        goto out;
+    }
     state->flushes = 0;
-    result = ntfs_rs_writer_finish(state->writer, sb, ntfs_rs_read_unlocked,
-        ntfs_rs_write_at, ntfs_rs_flush, state->op_scratch);
+    if (remount && state->admission_diskseq && state->admission_diskseq == ntfs_rs_guarded_diskseq(sb)) {
+        result = ntfs_rs_writer_park(state->writer, NTFS_RS_IO(sb), state->op_scratch);
+    } else {
+        state->admission_diskseq = 0;
+        result = ntfs_rs_writer_finish(state->writer, NTFS_RS_IO(sb), state->op_scratch);
+    }
     if (!result)
         state->writer_ready = false;
-    else {
-        ntfs_rs_poison(state, __func__);
+    else
         pr_err("slate-ntfs: clean writer shutdown failed: %d\n", result);
-    }
 out:
     up_write(&state->io_lock);
     return result;
@@ -6073,7 +6295,7 @@ static void ntfs_rs_put_super(struct super_block *sb)
     cancel_work_sync(&state->writeback_work);
     if (!state->writer_ready || state->write_failed)
         return;
-    result = ntfs_rs_finish_writer(sb);
+    result = ntfs_rs_finish_writer(sb, false);
     if (result)
         pr_err("slate-ntfs: clean-unmount publication failed: %d\n", result);
 }
@@ -6090,13 +6312,14 @@ static const void *ntfs_rs_space_writer(const struct ntfs_rs_super *state)
  * device write or transaction runs, so count, epoch and delta agree. */
 static int ntfs_rs_count_space(struct ntfs_rs_super *state)
 {
-	unsigned char *scratch = kvzalloc(4 * NTFS_RS_BUFFER_BYTES, GFP_NOFS);
+	unsigned char *scratch = kvzalloc(state->read_scratch_bytes, GFP_NOFS);
 	const void *writer = ntfs_rs_space_writer(state);
 	int result;
 
 	if (!scratch)
 		return -ENOMEM;
-	result = ntfs_rs_space(state->boot, state->sb, ntfs_rs_read_unlocked, scratch, state->space);
+	result = ntfs_rs_space(state->boot, state->sb, ntfs_rs_read_unlocked,
+			       scratch, state->read_scratch_bytes, state->space);
 	kvfree(scratch);
 	if (!result) {
 		state->space_epoch = atomic64_read(&state->table_epoch);
@@ -6229,10 +6452,14 @@ static int ntfs_rs_commit_metadata(struct inode *inode)
  * the existing Rust index walker instead. */
 struct ntfs_rs_name_query { u64 reference; char *name; bool found; };
 static int ntfs_rs_find_export_name(void *context, const unsigned char *name,
-                                   size_t length, u64 reference, u64 ordinal, u32 kind)
+                                   size_t length, u64 reference, u64 ordinal, u32 kind,
+                                   const unsigned char *key, size_t key_length)
 {
-    (void)kind;
     struct ntfs_rs_name_query *query = context;
+
+    (void)kind;
+    (void)key;
+    (void)key_length;
     (void)ordinal;
     if (reference != query->reference) return 0;
     if (!length || length > NAME_MAX) return -ENAMETOOLONG;
@@ -6367,7 +6594,7 @@ void ntfs_rs_mount_refusal(void *context, const char *reason, size_t length)
 static int ntfs_rs_start_writer(struct super_block *sb)
 {
     struct ntfs_rs_super *state = sb->s_fs_info;
-    u64 reclaimed;
+    u64 diskseq;
     int result;
     if (state->write_failed) return -EIO;
     if (state->writer_ready) return 0;
@@ -6388,17 +6615,30 @@ static int ntfs_rs_start_writer(struct super_block *sb)
         result = -ENOMEM;
         goto out;
     }
-    ntfs_rs_make_room(state);
     state->flushes = 0;
-    /* prepare() revalidates the volume, journal and allocation invariants;
-     * initialize() durably marks it dirty before any writable session exists. */
+    diskseq = ntfs_rs_guarded_diskseq(sb);
+    if (diskseq && state->admission_diskseq == diskseq) {
+        state->admission_diskseq = 0;
+        result = ntfs_rs_writer_resume_mount(state->writer, NTFS_RS_IO(sb), state->op_scratch);
+        if (result < 0)
+            goto out;
+        if (result > 0) {
+            result = 0;
+            goto ready;
+        }
+    }
+    state->admission_diskseq = 0;
+    /* Admission validates the file table once, marks the volume dirty, then
+     * checks any orphan candidates before exposing a writable session. */
     result = ntfs_rs_writer_init(state->writer, state->boot, sb,
         ntfs_rs_read_unlocked, ntfs_rs_write_at, ntfs_rs_flush,
         state->op_scratch, state->batch_arena, state->journal_map, 1);
-    if (result) { if (result == -EIO) ntfs_rs_poison(state, __func__); goto out; }
-    result = ntfs_rs_writer_reclaim_orphans(state->writer, NTFS_RS_IO(sb),
-        state->op_scratch, &reclaimed);
-    if (result) { ntfs_rs_poison(state, __func__); goto out; }
+    if (result)
+        goto out;
+    state->space_valid = false;
+ready:
+    if (diskseq == ntfs_rs_guarded_diskseq(sb))
+        state->admission_diskseq = diskseq;
     state->usn_active = ntfs_rs_writer_has_usn(state->writer);
     state->writer_ready = true;
     state->sb = sb;
@@ -6791,7 +7031,7 @@ static int ntfs_rs_reconfigure(struct fs_context *fc)
         if (state->write_failed) ntfs_rs_cancel_drain_work(state);
         else {
             result = sync_filesystem(sb);
-            if (!result) result = ntfs_rs_finish_writer(sb);
+            if (!result) result = ntfs_rs_finish_writer(sb, true);
         }
     }
     if (!result && new_ident) {
@@ -6999,7 +7239,10 @@ static const struct kernel_param_ops ntfs_rs_core_hash_ops = {
 };
 module_param_cb(core_hash, &ntfs_rs_core_hash_ops, &ntfs_rs_core_hash, 0444);
 MODULE_PARM_DESC(core_hash, "Read-only fingerprint of the compiled Rust NTFS core");
+#if IS_ENABLED(CONFIG_PKCS8_PRIVATE_KEY_PARSER)
+MODULE_SOFTDEP("pre: pkcs8_key_parser");
+#endif
 MODULE_LICENSE("Dual MIT/GPL");
-MODULE_VERSION("0.7.9");
+MODULE_VERSION("0.8.0");
 MODULE_ALIAS_FS("ntfsrs");
 MODULE_DESCRIPTION("slate-ntfs Rust filesystem with experimental journaled writes, B-tree renames and native ACL updates");

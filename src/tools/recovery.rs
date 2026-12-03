@@ -3489,6 +3489,16 @@ pub(super) mod replay {
         if schedule.redo.is_empty() && schedule.undo.is_empty() && h.records.len() == EMPTY_HISTORY_RECORDS {
             preparation.clear()?;
             publication.clear()?;
+            // An empty checkpoint can survive in only one restart copy.
+            // Converge the pair before treating replay as complete, without
+            // advancing the checkpoint again on every retry.
+            for at in [page_layout::PUBLICATION_PAGE_BYTES as u64, 0] {
+                for patch in log_patch(&mut volume, log_data, boot, at, h.template.clone())? {
+                    if patch.before != patch.after {
+                        publication.push(patch)?;
+                    }
+                }
+            }
         }
         Ok(ReplayPlan {
             preparation,
@@ -5269,7 +5279,12 @@ pub(super) mod family {
                 };
             }
             volume.read_mft_record(mft, number, &mut raw)?;
-            MftRecord::parse(&mut raw, boot.bytes_per_sector)?;
+            let sequence = MftRecord::parse(&mut raw, boot.bytes_per_sector)?.sequence_number()?;
+            // Checked table members can already carry a private placeholder for
+            // an unreadable bitmap descriptor. Reuse that same generation here.
+            if let Some((_, decoded)) = file_reference(number, sequence).ok().and_then(|id| members.get(&id)) {
+                raw.copy_from_slice(decoded);
+            }
             e::validate(&raw)?;
             let record = MftRecord::from_decoded(&raw)?;
             let identity = record.physical_record_number()?;
@@ -8220,6 +8235,8 @@ pub(super) mod semantic {
     use super::*;
     use ntfs_rs::bytes::u16_at;
 
+    pub(crate) const OBJECT_ID_INDEX_STALE: &str = "object-id-index-stale";
+
     pub(crate) const VIEW_HEADER_BYTES: usize = 16;
     pub(crate) const VIEW_ALIGNMENT: usize = std::mem::size_of::<u64>();
     pub(crate) const VIEW_DATA_OFFSET: usize = 0;
@@ -9975,7 +9992,7 @@ pub(super) mod metadata {
                 }
                 match objects.get(&key) {
                     None => {
-                        emit("object-id-index-stale", Some(number), "lookup has no matching per-file identity".into())
+                        emit(semantic::OBJECT_ID_INDEX_STALE, Some(number), "lookup has no matching per-file identity".into())
                     }
                     Some((reference, _)) => {
                         if u64_at(row, at)? != *reference {
@@ -10430,6 +10447,7 @@ pub(super) mod metadata {
         let mut upcase = vec![0; ntfs_rs::upcase::UPCASE_BYTES];
         volume.read_attribute(table.stream(ATTR_DATA, &[])?, 0, &mut upcase)?;
         ntfs_rs::upcase::validate_mapping(&upcase)?;
+        let root = RepairFamily::load(&mut volume, &mft, system_record::ROOT)?.reference;
         let mut numbers = base_numbers(&mut volume, &mft)?;
         drop(volume);
         let mut space = None;
@@ -10448,14 +10466,14 @@ pub(super) mod metadata {
                 let reference = family.reference;
                 let record = MftRecord::from_decoded(&family.logical)?;
                 if let Some(name) = system_filename(number) {
-                    if !system_filename_valid(&record, family.reference)? {
-                        let parent = if number == system_record::ROOT {
-                            reference
-                        } else {
-                            RepairFamily::load(&mut volume, &mft, system_record::ROOT)?.reference
-                        };
+                    if !system_filename_valid(&record, reference)?
+                        || u64_at(
+                            record.stream(ntfs_rs::mft::ATTR_FILE_NAME, &[])?.resident_value()?,
+                            filename::PARENT_REFERENCE_OFFSET,
+                        )? != root
+                    {
                         drop(volume);
-                        super::repair_system_filename(source, boot, patches, reference, name, parent)?;
+                        super::repair_system_filename(source, boot, patches, reference, name, root)?;
                         checker::consistency::audit_slot(changed, number, Some(Some(reference)))?;
                         space = None;
                         continue;
@@ -11560,6 +11578,10 @@ pub(super) mod completion {
             self.changes.compose(Patch::new(at, before, data.to_vec())).io()
         }
 
+        fn protects_staged_metadata(&self) -> bool {
+            true
+        }
+
         fn flush(&mut self) -> ntfs_rs::Result<()> {
             crate::cancellation::checkpoint().io()
         }
@@ -11915,10 +11937,6 @@ pub(super) mod summaries {
 
     use ntfs_rs::index_tree::I30;
 
-    const SUMMARY_EAGER_TIMES_BYTES: usize = 3 * std::mem::size_of::<u64>();
-    const SUMMARY_SIZES_OFFSET: usize = 32;
-    const SUMMARY_FLAGS_OFFSET: usize = 48;
-    const SUMMARY_REPARSE_TAG_OFFSET: usize = 54;
     const SUMMARY_NAMESPACE_OFFSET: usize = filename::NAMESPACE_OFFSET - filename::DUPLICATED_INFORMATION_OFFSET;
     const INDEX_SUMMARY_OFFSET: usize = semantic::VIEW_HEADER_BYTES + filename::DUPLICATED_INFORMATION_OFFSET;
     const DIRECTORY_BITMAP_READ_BYTES: usize = 512;
@@ -11978,18 +11996,11 @@ pub(super) mod summaries {
             [filename::DUPLICATED_INFORMATION_OFFSET..filename::NAME_LENGTH_OFFSET]
             .try_into()
             .unwrap();
-        if duplicated_name_equal(&expected, &before) {
+        let after = cached_name_fields(&expected);
+        if before.starts_with(after) {
             return Ok(None);
         }
-        let mut after = before;
-        after[..SUMMARY_EAGER_TIMES_BYTES].copy_from_slice(&expected[..SUMMARY_EAGER_TIMES_BYTES]);
-        after[SUMMARY_SIZES_OFFSET..SUMMARY_REPARSE_TAG_OFFSET]
-            .copy_from_slice(&expected[SUMMARY_SIZES_OFFSET..SUMMARY_REPARSE_TAG_OFFSET]);
-        if u32_at(&expected, SUMMARY_FLAGS_OFFSET)? & ntfs_rs::std_info::REPARSE_POINT != 0 {
-            after[SUMMARY_REPARSE_TAG_OFFSET..filename::DUPLICATED_INFORMATION_BYTES]
-                .copy_from_slice(&expected[SUMMARY_REPARSE_TAG_OFFSET..filename::DUPLICATED_INFORMATION_BYTES]);
-        }
-        Ok(Some(Edit { offset, before: before.to_vec(), after: after.to_vec() }))
+        Ok(Some(Edit { offset, before: before[..after.len()].to_vec(), after: after.to_vec() }))
     }
 
     fn apply(bytes: &mut [u8], edits: &[Edit]) -> io::Result<()> {
@@ -12011,20 +12022,26 @@ pub(super) mod summaries {
         changes: &mut RepairPlan,
         audit: &checker::consistency::Audit,
     ) -> io::Result<u64> {
-        if !audit.complete {
-            return Err(reject("summary repair requires a complete audit"));
+        if !audit.passed() {
+            return Err(reject("summary repair requires a complete audit without structural errors"));
         }
+        refresh_index_summaries(source, boot, changes, audit)
+    }
+
+    /// Call after admitting the structural findings. Only validated directory
+    /// entries with stale duplicate information contribute a target and parent.
+    pub(crate) fn refresh_index_summaries(
+        source: &Path,
+        boot: ntfs_rs::boot::BootSector,
+        changes: &mut RepairPlan,
+        audit: &checker::consistency::Audit,
+    ) -> io::Result<u64> {
         let mut targets = DiskInventory::new();
         let mut parents = DiskInventory::new();
         let mut summaries = 0;
-        let mut errors = 0;
-        audit.for_each_finding(|code, record, is_error, detail| {
-            errors += u64::from(is_error);
-            if code != "index-duplicate-information" {
-                if !is_error {
-                    return Ok(());
-                }
-                return Err(reject("summary repair refuses structural or unrelated findings"));
+        audit.for_each_finding(|code, record, _, detail| {
+            if code != checker::consistency::STALE_DIRECTORY_ENTRY {
+                return Ok(());
             }
             let number = record.ok_or_else(|| reject("summary finding has no target"))?;
             let parent = detail
@@ -12037,14 +12054,8 @@ pub(super) mod summaries {
             summaries += 1;
             Ok(())
         })?;
-        if errors != audit.errors {
-            return Err(reject("summary finding inventory is incomplete"));
-        }
         if summaries == 0 {
             return Ok(0);
-        }
-        if usize::from(boot.bytes_per_sector) != NTFS_SECTOR_BYTES {
-            return Err(reject("summary publication requires the supported 512-byte sector geometry"));
         }
         let targets = targets.finish()?;
         let parents = parents.finish()?;

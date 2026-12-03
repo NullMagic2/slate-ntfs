@@ -1,0 +1,45 @@
+{
+  "row": "W32",
+  "date": "2026-12-02",
+  "implementation_percent": 100,
+  "status": "complete",
+  "guest": "Ubuntu 7.0.0-44-generic under QEMU, two disposable copies of NTFS fixtures on virtio devices.",
+  "method": "The production mount helper, kernel driver, checker and fsck ran inside the guest. Gates delayed the mount and checker subprocesses at named boundaries, then executed the real commands.",
+  "mount_helper_first": {
+    "observed_wait_phases": [
+      "mounting on /mnt/replay",
+      "replaying the journal",
+      "retrying writable mount on /mnt/replay"
+    ],
+    "cancelled_wait_exit": 143,
+    "cancelled_wait_preserved_mount_holder": true,
+    "repair_refused_while_writable_mount_remained": true,
+    "successful_writes_and_clean_unmount": true
+  },
+  "repair_first": {
+    "mount_helper_exit": 32,
+    "reported_holder_phase": "fsck.ntfsrs: repairing offline",
+    "filesystem_audit_errors": 0,
+    "subsequent_writable_mount_and_clean_unmount": true
+  },
+  "fallback": "A dirty fixture with an allocation error fell back to read-only. An open directory handle kept it mounted and its hash unchanged. After the handle closed, fsck found the mount through a device alias and unmounted a path containing a space, tab, backslash and newline.",
+  "multiple_mounts": "A writable mount and a read-only bind view both remained mounted when repair with --unmount was refused.",
+  "host_tests": {
+    "mount_helper": 10,
+    "offline_check": 3,
+    "boot_repair": 12,
+    "tools_all_passed": 198,
+    "tools_all_ignored": 132
+  },
+  "tested_sha256": {
+    "usr/sbin/ntfs-chkdsk.real": "d4d41ba2d60e6bb5be67ce005dbcc363620fe2f1d467f5a74be8ac1c70022c05",
+    "usr/sbin/fsck.ntfsrs": "7839a3dcfb6d6016769624734ec8afe7db41ae2c287f820f773772f1927ffcd4",
+    "usr/sbin/mount.ntfs": "64a34923841c6eb152b8351e2104e049827260daa5aeab93a2a9e3f1f83ced5a",
+    "slate-ntfs.ko": "a9e28af9c49cf35f0a4cc6b5013e696434c41c4cf72f01412402bc4d39df1cdc"
+  },
+  "scope": "These checks cover the packaged helper and offline repair coordination on block devices. Direct mounts that bypass the helper rely on the kernel block-device claim.",
+  "combined_kernel_recheck": {
+    "module_sha256": "a64a6b904300e43b96483a46d79b3d515fe6314c2f06d32dd0843e9e3d49ba6c",
+    "result": "Live lock, wait, cancellation, multiple mounts and fallback recovery passed again with the W34 kernel changes."
+  }
+}

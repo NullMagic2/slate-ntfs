@@ -132,3 +132,177 @@ fn mapped_hold_release_preserves_only_live_fragment_keys() {
     assert_eq!(writer.committed.count(), 0);
     writer.batch.restore(arena);
 }
+
+#[test]
+fn malformed_after_image_refuses_cleanly_without_poisoning_writer() {
+    struct NoopIo;
+    impl ReadAt for NoopIo {
+        fn read_exact_at(&mut self, _: u64, _: &mut [u8]) -> Result<()> {
+            Err(Error::Io)
+        }
+    }
+    impl WriteIo for NoopIo {
+        fn write_at(&mut self, _: u64, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = Writer::BLANK;
+    writer.attach_batch(Box::leak(vec![0; super::super::batch::BATCH_BYTES].into_boxed_slice())).unwrap();
+    writer.initialized = true;
+    writer.failed = false;
+    writer.boot.bytes_per_sector = 512;
+    writer.boot.sectors_per_cluster = 8;
+    writer.boot.cluster_bytes = 4096;
+    writer.boot.record_bytes = 1024;
+    writer.boot.index_block_bytes = 4096;
+    writer.boot.total_sectors = 1024;
+
+    let mut scratch = vec![0u8; COMMIT_SCRATCH_BYTES];
+    let mut io = NoopIo;
+
+    let before_mft = [0u8; 1024];
+    let mut bad_mft = [0u8; 1024];
+    let mut patch_mft = [MetadataPatch {
+        fresh: false,
+        physical: 4096,
+        physical_clusters: &[],
+        logical: 0,
+        stream_reference: system_record::MFT,
+        mft: true,
+        attribute_kind: ATTR_DATA,
+        name: &[],
+        before: &before_mft,
+        after: &mut bad_mft,
+    }];
+    assert_eq!(writer.commit_metadata(&mut io, &mut patch_mft, &mut scratch), Err(Error::InvalidRecord));
+    assert!(!writer.failed());
+    assert_eq!(writer.pending(), 0);
+
+    let before_indx = [0u8; 4096];
+    let mut bad_indx = [0u8; 4096];
+    bad_indx[..4].copy_from_slice(b"INDX");
+    bad_indx[4..6].copy_from_slice(&41u16.to_le_bytes()); // odd USA offset
+    bad_indx[6..8].copy_from_slice(&9u16.to_le_bytes());
+    let mut patch_indx = [MetadataPatch {
+        fresh: false,
+        physical: 8192,
+        physical_clusters: &[],
+        logical: 0,
+        stream_reference: 40,
+        mft: false,
+        attribute_kind: 0xa0,
+        name: &[],
+        before: &before_indx,
+        after: &mut bad_indx,
+    }];
+    assert_eq!(writer.commit_metadata(&mut io, &mut patch_indx, &mut scratch), Err(Error::InvalidFixup));
+    assert!(!writer.failed());
+    assert_eq!(writer.pending(), 0);
+}
+
+#[test]
+fn finish_drops_untrimmable_window_on_clean_refusal() {
+    struct FailTrimIo {
+        reads: usize,
+    }
+    impl ReadAt for FailTrimIo {
+        fn read_exact_at(&mut self, _: u64, _: &mut [u8]) -> Result<()> {
+            self.reads += 1;
+            Err(Error::Io)
+        }
+    }
+    impl WriteIo for FailTrimIo {
+        fn write_at(&mut self, _: u64, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = Writer::BLANK;
+    writer.initialized = true;
+    writer.failed = false;
+    writer.boot.bytes_per_sector = 512;
+    writer.boot.sectors_per_cluster = 8;
+    writer.boot.cluster_bytes = 4096;
+    writer.boot.record_bytes = 1024;
+    writer.boot.index_block_bytes = 4096;
+    writer.boot.total_sectors = 1024;
+    writer.boot.mft_lcn = 4;
+    // Cached preallocation window whose close-time trim fails cleanly before any write.
+    writer.windows[0] = (40 | (1 << 48), 4, 8);
+    let mut io = FailTrimIo { reads: 0 };
+    let mut scratch = vec![0u8; super::super::resident_writer::METADATA_SCRATCH_BYTES];
+    // trim itself must fail cleanly without poisoning the session.
+    assert_eq!(writer.trim(&mut io, 40 | (1 << 48), &mut scratch), Err(Error::Io));
+    assert!(!writer.failed());
+    assert_eq!(writer.windows[0].0, 40 | (1 << 48));
+    // finish drops the untrimmable window instead of aborting on the clean refusal,
+    // then proceeds past the trim loop to verify the log restart pages.
+    let _ = writer.finish(&mut io, &mut scratch);
+    assert_eq!(writer.windows[0], (0, 0, 0));
+}
+
+#[test]
+fn defer_header_read_error_refuses_cleanly_without_poisoning_writer() {
+    struct FailHeaderReadIo {
+        preimage: [u8; 1024],
+        reads: usize,
+    }
+    impl ReadAt for FailHeaderReadIo {
+        fn read_exact_at(&mut self, _: u64, out: &mut [u8]) -> Result<()> {
+            self.reads += 1;
+            if self.reads == 1 && out.len() == self.preimage.len() {
+                out.copy_from_slice(&self.preimage);
+                return Ok(());
+            }
+            Err(Error::Io)
+        }
+    }
+    impl WriteIo for FailHeaderReadIo {
+        fn write_at(&mut self, _: u64, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = Writer::BLANK;
+    writer.attach_batch(Box::leak(vec![0; super::super::batch::BATCH_BYTES].into_boxed_slice())).unwrap();
+    writer.initialized = true;
+    writer.failed = false;
+    writer.log_pages = 64;
+    writer.boot.bytes_per_sector = 512;
+    writer.boot.sectors_per_cluster = 8;
+    writer.boot.cluster_bytes = 4096;
+    writer.boot.record_bytes = 1024;
+    writer.boot.index_block_bytes = 4096;
+    writer.boot.total_sectors = 1024;
+
+    let mut before = [0u8; 1024];
+    super::super::record_edit::format_empty(&mut before, 40).unwrap();
+    let mut on_disk = before;
+    super::super::replay::protect_mft_record(&mut on_disk, 512).unwrap();
+    let mut after = before;
+    let mut scratch = vec![0u8; COMMIT_SCRATCH_BYTES];
+    let mut io = FailHeaderReadIo { preimage: on_disk, reads: 0 };
+    let mut patches = [MetadataPatch {
+        fresh: false,
+        physical: 16384,
+        physical_clusters: &[],
+        logical: 40 * 1024,
+        stream_reference: system_record::MFT,
+        mft: true,
+        attribute_kind: ATTR_DATA,
+        name: &[],
+        before: &before,
+        after: &mut after,
+    }];
+    assert_eq!(writer.commit_metadata(&mut io, &mut patches, &mut scratch), Err(Error::Io));
+    assert_eq!(io.reads, 2);
+    assert!(!writer.failed());
+    assert_eq!(writer.pending(), 0);
+}

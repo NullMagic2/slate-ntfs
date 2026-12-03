@@ -16,6 +16,7 @@ pub use mount::{
     Compatibility,
 };
 mod ffi;
+mod efs;
 mod format_backend;
 mod format_tables;
 pub use admin::{extract_rescue, reintegrate_rescue, repair_rescue};

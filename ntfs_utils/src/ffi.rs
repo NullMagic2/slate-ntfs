@@ -721,7 +721,7 @@ fn error_code(error: &std::io::Error) -> i32 {
     }
 }
 
-unsafe fn write_error(buffer: *mut c_char, length: usize, message: &str) {
+pub(crate) unsafe fn write_error(buffer: *mut c_char, length: usize, message: &str) {
     if buffer.is_null() || length == 0 {
         return;
     }

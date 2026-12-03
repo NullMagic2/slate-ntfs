@@ -86,28 +86,69 @@ log() {
 kernel_reason() {
     dmesg 2>/dev/null | grep 'slate-ntfs' | tail -n 3 | sed 's/^\[[^]]*\] *//' | tr '\n' ' '
 }
-# A scheduled volume stays offline until its boot job passes a full check.
-# This also fences desktop automounts that are not represented in fstab.
-if [ -d /etc/slate-ntfs/boot-repair ]; then
-    status=0
-    /usr/sbin/ntfs-chkdsk --boot-repair-pending "$device" || status=$?
-    if [ "$status" -ne 0 ]; then
-        log "$device has pending or unreadable scheduled repair state; not mounting it"
-        exit 32
-    fi
-fi
 # fsck.ntfsrs holds this lock while it checks or repairs the device offline.
 # Mounting or recovering under it would take the device away mid-repair, so
-# refuse instead; this helper holds the lock itself until it exits.
+# refuse instead; this helper holds the lock itself until it exits and writes
+# its current phase to a companion status file for waiting repairs.
 lock_dir=/run/slate-ntfs
-device_id=$(stat -L -c '%t:%T' -- "$device" 2>/dev/null || echo unknown)
-if mkdir -p "$lock_dir" 2>/dev/null && command -v flock >/dev/null 2>&1; then
-    exec 9>"$lock_dir/offline-$device_id.lock"
-    if ! flock -n 9; then
-        log "$device is being checked or repaired offline; not mounting it now"
-        exit 32
-    fi
+if ! device_id=$(stat -L -c '%t:%T' -- "$device" 2>/dev/null); then
+    log "cannot identify $device for mount and repair coordination"
+    exit 32
 fi
+status_file=
+set_status() {
+    [ -n "$status_file" ] || return 0
+    clean=$(printf '%s' "$1" | tr '\r\n' '  ')
+    tmp="$status_file.$$"
+    if printf 'pid=%s\nholder=mount.ntfs\nactivity=%s\n' "$$" "$clean" > "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$status_file" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+    fi
+}
+clear_status() {
+    [ -z "$status_file" ] || rm -f "$status_file" "$status_file.$$" 2>/dev/null || true
+}
+read_holder_status() {
+    [ -r "$1" ] || return 0
+    awk -F= '
+        $1 == "holder" { holder = substr($0, 8) }
+        $1 == "activity" { activity = substr($0, 10) }
+        END {
+            if (holder != "" && activity != "") print holder ": " activity
+            else if (activity != "") print activity
+            else if (holder != "") print holder
+        }
+    ' "$1" 2>/dev/null || true
+}
+if ! mkdir -p "$lock_dir" 2>/dev/null || ! command -v flock >/dev/null 2>&1; then
+    log "cannot coordinate with offline repair for $device; not mounting it"
+    exit 32
+fi
+lock_file="$lock_dir/offline-$device_id.lock"
+candidate_status="$lock_dir/offline-$device_id.status"
+exec 9>>"$lock_file"
+if ! flock -n 9; then
+    holder=$(read_holder_status "$candidate_status")
+    if [ -n "$holder" ]; then
+        log "$device is busy ($holder); not mounting it now"
+    else
+        log "$device cannot be locked for mounting; it may be under offline repair"
+    fi
+    exit 32
+fi
+status_file=$candidate_status
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap clear_status EXIT
+
+# Fence both ordinary and scheduled repairs before any mount or replay.
+# An ordinary repair can be interrupted without creating boot-job state.
+set_status "checking repair state"
+if ! /usr/sbin/ntfs-chkdsk --boot-repair-pending "$device"; then
+    log "$device has pending or unreadable offline repair state; not mounting it"
+    exit 32
+fi
+set_status "loading the kernel driver"
 # After a package upgrade the previous driver stays loaded until it is no
 # longer in use; it does not understand newer options (permissions=, uid=,
 # fmask=, ...), so mounting again after an unmount failed. When no Slate
@@ -150,6 +191,7 @@ fi
 run_mount() {
     /bin/mount -i $mount_flags -t ntfsrs -o "$1" "$device" "$target" 2>&1
 }
+set_status "mounting on $target"
 if output=$(run_mount "$filtered"); then
     [ -z "$output" ] || echo "$output"
     exit 0
@@ -175,6 +217,7 @@ case "$output $(kernel_reason)" in
         fi
         if [ "$legacy" != "$filtered" ]; then
             filtered=$legacy
+            set_status "retrying mount with basic options on $target"
             if output=$(run_mount "$filtered"); then
                 log "$device mounted with basic permissions: the loaded driver is older than the installed one; restart the computer to use the drive settings from NTFS Permissions Manager."
                 exit 0
@@ -200,8 +243,10 @@ done
 IFS=$old_ifs
 recovery_reason=
 if [ "$fresh_mount" -eq 1 ]; then
+    set_status "replaying the journal"
     if recovery_output=$(/usr/sbin/ntfs-chkdsk --recover-for-mount "$device" 2>&1); then
         log "supported journal recovery completed for $device; retrying writable admission"
+        set_status "retrying writable mount on $target after journal recovery"
         if output=$(run_mount "$filtered"); then
             [ -z "$output" ] || echo "$output"
             exit 0
@@ -221,6 +266,7 @@ for option in $filtered; do
 done
 IFS=$old_ifs
 readonly_options=${readonly_options:+$readonly_options,}ro
+set_status "mounting read-only on $target"
 if output=$(run_mount "$readonly_options"); then
     log "$device mounted READ-ONLY on $target: writable admission was refused. $recovery_reason Close this drive before retrying recovery. Hibernated volumes require a complete Windows shutdown."
     exit 0

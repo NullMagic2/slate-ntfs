@@ -127,6 +127,30 @@ case "$mode" in
         "$checker" --schedule-status "$uuid" | grep 'state=not-scheduled'
         "$checker" --recovery-status "$device" | grep 'dirty=0'
         ;;
+    ordinary-repair)
+        /sbin/mount.ntfsrs "$device" "$root" -o "ro,sidmap=@SID_MAP@"
+        umount "$root"
+        if SLATE_NTFS_TEST_REPAIR_STOP_AFTER_SYNC=1 "$checker" --auto "$device"; then
+            exit 1
+        else
+            test "$?" -eq 8
+        fi
+        test ! -d /etc/slate-ntfs/boot-repair || test -z "$(find /etc/slate-ntfs/boot-repair -name '*.job' -print)"
+        before=$(sha256sum "$device")
+        if "$checker" --boot-repair-pending "$device"; then exit 1; else test "$?" -eq 4; fi
+        for options in ro rw; do
+            if /sbin/mount.ntfsrs "$device" "$root" -o "$options"; then exit 1; else test "$?" -eq 32; fi
+        done
+        if "$checker" --recover-for-mount "$device"; then exit 1; else test "$?" -eq 8; fi
+        test "$(sha256sum "$device")" = "$before"
+        if "$checker" --auto "$device"; then exit 1; else test "$?" -eq 1; fi
+        "$checker" --boot-repair-pending "$device"
+        "$checker" --recovery-status "$device" | grep 'dirty=0'
+        "$checker" --check "$device"
+        /sbin/mount.ntfsrs "$device" "$root" -o "ro,sidmap=@SID_MAP@"
+        test "$(cat "$root/witness.txt")" = 'retained B24 file contents'
+        umount "$root"
+        ;;
     direct-special)
         if "$checker" --repair-log-size=8M --repair-storage "$storage" --repair "$device"; then exit 1; else test "$?" -eq 1; fi
         "$checker" --schedule-status "$uuid" | grep 'state=not-scheduled'
@@ -272,6 +296,7 @@ def stage(args, mode, volume_uuid, store_uuid):
             ('/usr/bin/udevadm', '/usr/bin/udevadm'),
             ('/usr/bin/mount', '/usr/bin/mount'),
             ('/usr/bin/umount', '/usr/bin/umount'),
+            ('/usr/bin/flock', '/usr/bin/flock'),
             ('/usr/bin/systemd-escape', '/usr/bin/systemd-escape'),
             ('/usr/sbin/fsck', '/usr/sbin/fsck'),
             (args.fsck, '/sbin/fsck.ntfsrs'),
@@ -279,7 +304,7 @@ def stage(args, mode, volume_uuid, store_uuid):
             ('/usr/lib/systemd/systemd-udevd', '/usr/lib/systemd/systemd-udevd'),
         ]:
             guest.copy_program(root, source, destination)
-        for name in ['cp', 'find', 'stat', 'tail', 'sed', 'awk', 'tr', 'reboot', 'halt']:
+        for name in ['cp', 'find', 'stat', 'tail', 'sed', 'awk', 'tr', 'reboot', 'halt', 'sha256sum']:
             (root / 'bin' / name).symlink_to('busybox')
         shutil.copy2(REPO / 'generate_packages/deb/mount-ntfs', root / 'sbin/mount.ntfsrs')
         (root / 'sbin/mount.ntfsrs').chmod(guest.EXECUTABLE_MODE)
@@ -365,10 +390,12 @@ exec /bin/busybox switch_root /newroot /sbin/init
 
 
 def boot(args, initrd, data, storage, dummy=None, duplicate=None):
-    command = ['qemu-system-x86_64', '-machine', 'q35,accel=kvm', '-cpu', 'host', '-m', str(guest.MEMORY_MIB),
+    command = [args.qemu, '-machine', 'q35,accel=' + args.accel, '-m', str(guest.MEMORY_MIB),
                '-smp', str(guest.CPUS), '-display', 'none', '-nic', 'none', '-serial', 'stdio', '-monitor', 'none',
                '-no-reboot', '-kernel', str(args.kernel), '-initrd', str(initrd),
                '-append', 'console=ttyS0 loglevel=5 panic=-1 noresume systemd.unit=d26.target systemd.log_target=console']
+    if args.accel == 'kvm':
+        command.extend(['-cpu', 'host'])
     disks = [data, storage]
     if dummy is not None:
         disks = [dummy, storage, data]
@@ -402,7 +429,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ['kernel', 'module', 'checker', 'fsck', 'formatter', 'output']:
         parser.add_argument('--' + name, type=Path, required=True)
-    cases = ['prepare', 'schedule', 'interrupt', 'resume', 'cancel', 'duplicate', 'busy-policy', 'fsck-entry',
+    cases = ['prepare', 'schedule', 'interrupt', 'resume', 'cancel', 'duplicate', 'busy-policy', 'fsck-entry', 'ordinary-repair',
              'duplicate-storage', 'root-schedule', 'root-interrupt', 'root-resume', 'root-cleanup',
              'direct-special', 'special-busy', 'index-schedule', 'intent-tamper', 'index-interrupt', 'stage-tamper', 'index-resume',
              'resize-schedule', 'resize-interrupt', 'resize-resume', 'surface-schedule', 'surface-interrupt',
@@ -410,6 +437,8 @@ def main():
              'surface-completed-interrupt', 'resize-completed-interrupt', 'completed-tamper']
     parser.add_argument('--cases', nargs='+', choices=cases,
                         help='Ordered fixture phases; defaults to ordinary data/root scheduling controls')
+    parser.add_argument('--qemu', default='qemu-system-x86_64')
+    parser.add_argument('--accel', choices=('kvm', 'tcg'), default='kvm')
     options = parser.parse_args()
     for name in ['kernel', 'module', 'checker', 'fsck', 'formatter', 'output']:
         setattr(options, name, getattr(options, name).resolve())
@@ -428,7 +457,7 @@ def main():
                  'busy-policy', 'fsck-entry', 'duplicate-storage',
                  'root-schedule', 'root-interrupt', 'root-resume', 'root-cleanup']
     for mode in options.cases or default_cases:
-        if mode in ['schedule', 'fsck-entry', 'root-schedule', 'index-schedule']:
+        if mode in ['schedule', 'fsck-entry', 'root-schedule', 'index-schedule', 'ordinary-repair']:
             mark_dirty(data)
         output = options.output / mode
         output.mkdir()

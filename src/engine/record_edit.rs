@@ -93,9 +93,8 @@ pub fn validate(rec: &[u8]) -> Result<()> {
 }
 
 fn names_order(a_kind: u32, a_name: &[u8], b_kind: u32, b_name: &[u8]) -> core::cmp::Ordering {
-    // NTFS orders attributes by type, then by name. The names this engine
-    // creates ($I30, $SDH, $SII) are ASCII, where binary UTF-16 order after
-    // ASCII upcasing is identical to $UpCase collation.
+    // NTFS orders attributes by type, then by name. Fixed metadata names such as
+    // $I30 and $SDH need only ASCII folding when no volume mapping was supplied.
     a_kind.cmp(&b_kind).then_with(|| {
         let up = |c: u16| if (97..=122).contains(&c) { c - 32 } else { c };
         let a = a_name.chunks_exact(2).map(|c| up(u16::from_le_bytes([c[0], c[1]])));
@@ -178,6 +177,13 @@ pub fn set_resident_value(rec: &mut [u8], at: usize, value: &[u8]) -> Result<()>
 /// Insert a complete attribute image in NTFS order and assign a fresh ID.
 /// Returns its record offset.
 pub fn insert(rec: &mut [u8], attribute: &[u8]) -> Result<usize> {
+    let at = insertion_offset(rec, attribute, None)?;
+    insert_at(rec, attribute, at)
+}
+
+/// Determine the slot before mutating the record. User-supplied stream names
+/// use the volume's $UpCase table and must be unique under its collation.
+pub(crate) fn insertion_offset(rec: &[u8], attribute: &[u8], upcase: Option<&[u8]>) -> Result<usize> {
     let len = attribute.len();
     if len < 24 || len % 8 != 0 || u32_at(attribute, 4)? as usize != len {
         return Err(Error::InvalidAttribute);
@@ -189,7 +195,13 @@ pub fn insert(rec: &mut [u8], attribute: &[u8]) -> Result<usize> {
     let mut at = usize::from(u16_at(rec, 20)?);
     for a in MftRecord::from_decoded(rec)?.attributes() {
         let a = a?;
-        match names_order(a.kind, a.name_utf16le()?, kind, name) {
+        let existing = a.name_utf16le()?;
+        let order = if let Some(table) = upcase {
+            a.kind.cmp(&kind).then_with(|| super::upcase::compare_utf16le(table, existing, name))
+        } else {
+            names_order(a.kind, existing, kind, name)
+        };
+        match order {
             core::cmp::Ordering::Less => at = a.record_offset() + attr_len(rec, a.record_offset())?,
             core::cmp::Ordering::Equal if kind == 0x30 => {
                 at = a.record_offset() + attr_len(rec, a.record_offset())?;
@@ -198,6 +210,12 @@ pub fn insert(rec: &mut [u8], attribute: &[u8]) -> Result<usize> {
             core::cmp::Ordering::Greater => break,
         }
     }
+    Ok(at)
+}
+
+/// Insert at the offset obtained from the same record and attribute.
+pub(crate) fn insert_at(rec: &mut [u8], attribute: &[u8], at: usize) -> Result<usize> {
+    let len = attribute.len();
     let used = used(rec)?;
     if used + len > capacity(rec)? {
         return Err(Error::NoSpace);
@@ -251,10 +269,15 @@ pub fn build_resident(kind: u32, name: &[u8], value: &[u8], out: &mut [u8]) -> R
 /// Merge a checked on-disk attribute into a caller-owned logical record.
 /// Nonresident continuation segments must be contiguous and have equal flags.
 pub fn merge_attribute(rec: &mut [u8], raw: &[u8]) -> Result<()> {
+    merge_attribute_ordered(rec, raw, None)
+}
+
+pub(crate) fn merge_attribute_ordered(rec: &mut [u8], raw: &[u8], table: Option<&[u8]>) -> Result<()> {
     let kind = u32_at(raw, 0)?;
     let name = attr_name(raw, 0)?;
     if kind == 0x30 {
-        insert(rec, raw)?;
+        let at = insertion_offset(rec, raw, table)?;
+        insert_at(rec, raw, at)?;
         return Ok(());
     }
     if let Some(at) = find(rec, kind, name)? {
@@ -270,7 +293,8 @@ pub fn merge_attribute(rec: &mut [u8], raw: &[u8]) -> Result<()> {
         if raw[8] != 0 && u64_at(raw, 16)? != 0 {
             return Err(Error::InvalidAttributeList);
         }
-        insert(rec, raw)?;
+        let at = insertion_offset(rec, raw, table)?;
+        insert_at(rec, raw, at)?;
     }
     Ok(())
 }
@@ -747,11 +771,13 @@ pub fn format_extension(buf: &mut [u8], number: u64, owner: u64, sequence: u16) 
     p16(buf, rf::SEQUENCE_OFFSET, sequence)?;
     p16(buf, rf::FLAGS_OFFSET, rf::IN_USE)?;
     p64(buf, rf::BASE_REFERENCE_OFFSET, owner)?;
-    p16(buf, rf::NUMBER_HIGH_OFFSET, (number >> u32::BITS) as u16)?;
     Ok(())
 }
 
 pub fn format_empty(buf: &mut [u8], number: u64) -> Result<()> {
+    if number > super::mft::FILE_REFERENCE_NUMBER_MASK {
+        return Err(Error::InvalidRecord);
+    }
     let n = buf.len();
     if n < 512 || n % 512 != 0 {
         return Err(Error::InvalidRecord);
@@ -766,7 +792,8 @@ pub fn format_empty(buf: &mut [u8], number: u64) -> Result<()> {
     p16(buf, 20, first as u16)?;
     p32(buf, 24, (first + 8) as u32)?;
     p32(buf, 28, n as u32)?;
-    p32(buf, 44, number as u32)?;
+    p16(buf, rf::NUMBER_HIGH_OFFSET, (number >> rf::NUMBER_HIGH_SHIFT) as u16)?;
+    p32(buf, rf::NUMBER_LOW_OFFSET, number as u32)?;
     p32(buf, first, u32::MAX)?;
     Ok(())
 }

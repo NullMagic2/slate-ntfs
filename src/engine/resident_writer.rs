@@ -9,12 +9,12 @@ use super::bytes::{u16_at, u64_at};
 use super::journal::{reserve_resident, Slot};
 use super::logfile::*;
 use super::metadata_tx::read_target;
-use super::mft::{Attribute, MftRecord, ATTR_BITMAP, ATTR_DATA};
+use super::mft::{record_layout, Attribute, MftRecord, ATTR_BITMAP, ATTR_DATA};
 use super::upcase::{UpcaseTable, UPCASE_BYTES};
 use super::volume::{ReadAt, Volume};
 use super::volume_info::{
-    VolumeInfo, MOUNT_REPAIR_FLAGS, SUPPORTED_NTFS_VERSION, VOLUME_FLAGS_OFFSET, VOLUME_FULL_CHECK_REQUIRED,
-    VOLUME_IS_DIRTY,
+    flags_allow_writes, VolumeInfo, MOUNT_REPAIR_FLAGS, SUPPORTED_NTFS_VERSION, VOLUME_FLAGS_OFFSET,
+    VOLUME_FULL_CHECK_REQUIRED, VOLUME_IS_DIRTY,
 };
 use super::write_plan::{map_metadata, plan_nonresident_overwrite, METADATA_MAP_BYTES};
 use super::{Error, Result};
@@ -25,7 +25,6 @@ pub const SCRATCH_BYTES: usize = 262144 + TABLE_WORKSPACE;
 pub const METADATA_SCRATCH_BYTES: usize = (2 << 20) + TABLE_WORKSPACE;
 /// Bytes read at once while scanning the journal or the file table.
 pub(super) const SCAN_SPAN_BYTES: usize = 64 * 1024;
-pub(super) const MAX_WRITABLE_RECORDS: u64 = 1_048_576;
 pub const MAX_WRITE: usize = 1 << 20;
 /// $VOLUME_NAME: up to 128 UTF-16 code units (Windows shows at most 32).
 pub const ATTR_VOLUME_NAME: u32 = 0x60;
@@ -33,6 +32,16 @@ pub const MAX_LABEL_UNITS: usize = 128;
 /// The file record of $Volume.
 const VOLUME_RECORD: u64 = super::mft::system_record::VOLUME;
 pub trait WriteIo: ReadAt {
+    /// Select the creating user's recipient and return a fresh RSA-wrapped file key.
+    fn wrap_new_efs(&mut self, _guid: &mut [u8; super::efs::GUID_BYTES], _recipient: &mut [u8; super::efs::FINGERPRINT], _wrapped: &mut [u8]) -> Result<usize> {
+        Err(Error::NotPermitted)
+    }
+    /// True only for a private overlay published through a durable external
+    /// journal that protects all preimages and postimages as a single plan.
+    fn protects_staged_metadata(&self) -> bool {
+        false
+    }
+
     fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()>;
     /// Staged stream bytes may bypass an adapter's data cache. Journal and
     /// record publication still use write_at and the same ordering barriers.
@@ -120,15 +129,27 @@ pub struct Writer {
     pub(super) log_pages: usize,
 }
 
+/// Orphan search bound from an admission scan under exclusive access.
+pub struct MountAdmission(Option<u64>);
+
 pub(super) fn unnamed<'a>(record: &MftRecord<'a>, kind: u32) -> Result<Attribute<'a>> {
+    writable_stream(record, kind, &[])
+}
+
+/// Reparse records require their own write semantics for every data stream.
+pub(super) fn writable_stream<'a>(record: &MftRecord<'a>, kind: u32, name: &[u8]) -> Result<Attribute<'a>> {
     for a in record.attributes() {
-        if a?.kind == 0xc0 {
+        if a?.kind == super::reparse::ATTR_REPARSE {
             return Err(Error::Unsupported);
         }
     }
-    record.stream(kind, &[])
+    record.stream(kind, name)
 }
 impl Writer {
+    pub(super) fn short_names_enabled(&self) -> bool {
+        self.volume_flags & super::volume_info::VOLUME_NO_SHORT_NAMES == 0
+    }
+
     /// Borrow a naming policy for one serialized operation. The journal and
     /// allocator are never copied. Tx captures the policy before any I/O.
     pub fn with_compatibility<T>(&mut self, linux: bool, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -218,17 +239,25 @@ impl Writer {
         log_pages: 0,
     };
 
-    /// `prepare_with_diagnostics` into a writer the caller already holds,
-    /// normally a copy of `BLANK`. A writer is several kilobytes; filled in
-    /// place, none lies on the stack beneath the admission scans, which a
-    /// kernel stack cannot afford. On an error the writer stays unusable.
+    /// Admit into caller-owned storage to keep the writer off the kernel stack.
     pub fn prepare_in<R: ReadAt>(
         &mut self,
         io: &mut R,
         boot: BootSector,
         scratch: &mut [u8],
-        mut rejection: impl FnMut(&'static str),
+        rejection: impl FnMut(&'static str),
     ) -> Result<()> {
+        self.prepare_mount(io, boot, scratch, rejection).map(|_| ())
+    }
+
+    /// Admit a volume and retain the earliest possible deletion orphan.
+    pub fn prepare_mount<R: ReadAt>(
+        &mut self,
+        io: &mut R,
+        boot: BootSector,
+        scratch: &mut [u8],
+        mut rejection: impl FnMut(&'static str),
+    ) -> Result<MountAdmission> {
         if scratch.len() < SCRATCH_BYTES || !boot.writable_geometry() {
             rejection("unsupported write geometry: requires 4 KiB index blocks and 1 KiB or 4 KiB file records");
             return Err(Error::Unsupported);
@@ -380,20 +409,37 @@ impl Writer {
         })?;
         // Audit allocated MFT records and derive a generation above all live
         // record LSNs, not just the first file selected by a caller.
-        let records = mft_data.initialized_size()? / record_span;
-        if records > MAX_WRITABLE_RECORDS || mft_bitmap.data_size()? * 8 < records {
-            rejection("MFT exceeds the writer audit limit or has an insufficient allocation bitmap");
-            return Err(Error::Unsupported);
+        let initialized = mft_data.initialized_size()?;
+        let records = initialized / record_span;
+        if initialized % record_span != 0 || records > super::mft::FILE_RECORD_CAPACITY {
+            rejection("MFT initialized length does not describe addressable whole records");
+            return Err(Error::InvalidRecord);
+        }
+        let bitmap_bytes = mft_bitmap.data_size()?;
+        let bitmap_valid = mft_bitmap.initialized_size()?;
+        if bitmap_valid < records.div_ceil(u64::from(u8::BITS))
+            || bitmap_valid > bitmap_bytes
+            || bitmap_bytes.checked_mul(u64::from(u8::BITS)).is_none()
+        {
+            rejection("MFT allocation bitmap does not cover the initialized records");
+            return Err(Error::InvalidAttribute);
         }
         let mut max_lsn = clean_head;
-        volume.scan_mft_records(&mft, 0, &mut directory_work[..SCAN_SPAN_BYTES], |_, raw| {
-            max_lsn = max_lsn.max(u64_at(raw, 8)?);
+        let mut first_orphan = None;
+        volume.scan_mft_records(&mft, 0, &mut directory_work[..SCAN_SPAN_BYTES], |number, raw| {
+            max_lsn = max_lsn.max(u64_at(raw, record_layout::LSN_OFFSET)?);
             let record = MftRecord::parse(raw, 512)?;
-            if record.flags()? & 1 == 0 {
+            if record.flags()? & record_layout::IN_USE == 0 {
                 return Err(Error::InvalidRecord);
             }
             for attr in record.attributes() {
                 attr?;
+            }
+            if first_orphan.is_none()
+                && number >= super::mft_growth::FIRST_USER_RECORD
+                && super::file_lifecycle::orphan_candidate(&record)?
+            {
+                first_orphan = Some(number);
             }
             Ok(true)
         })?;
@@ -477,6 +523,22 @@ impl Writer {
         self.log_pages = (log_bytes / 4096).saturating_sub(6) as usize;
         self.linux_compatibility = false;
         self.failed = false;
+        Ok(MountAdmission(first_orphan))
+    }
+
+    /// Open a mounted write session using its fresh admission scan. The
+    /// caller has exclusive access and has made no intervening mutations.
+    pub fn initialize_mount<I: WriteIo>(
+        &mut self,
+        io: &mut I,
+        admission: MountAdmission,
+        scratch: &mut [u8],
+    ) -> Result<()> {
+        self.initialize(io, scratch)?;
+        if let Some(first) = admission.0 {
+            // Dirty state is durable. A new writable session requires recovery.
+            self.reclaim_orphans_from(io, first, scratch).inspect_err(|_| self.failed = true)?;
+        }
         Ok(())
     }
 
@@ -561,14 +623,9 @@ impl Writer {
         let map_bytes = self.volume_map_bytes;
         let (before, rest) = scratch.split_at_mut(record_bytes);
         let (after, journal) = rest.split_at_mut(record_bytes);
-        read_target(io, self.volume, &volume_map[..map_bytes], u64::from(self.boot.cluster_bytes), before)?;
-        io.read_exact_at(self.mirror, after)?;
-        if before != after {
-            return Err(Error::InvalidRecord);
-        }
-        MftRecord::parse(before, 512)?;
+        let info = self.read_volume_pair(io, before, after)?;
         let record = MftRecord::from_decoded(before)?;
-        if VolumeInfo::from_record(&record)?.flags != old {
+        if info.flags != old {
             return Err(Error::Unsupported);
         }
         let attr = unnamed(&record, 0x70)?;
@@ -598,6 +655,17 @@ impl Writer {
             self.failed = true;
         }
         result
+    }
+
+    /// Decode the primary volume record only after its raw mirror agrees.
+    fn read_volume_pair<I: ReadAt>(&self, io: &mut I, primary: &mut [u8], mirror: &mut [u8]) -> Result<VolumeInfo> {
+        let map = &self.volume_map[..self.volume_map_bytes];
+        read_target(io, self.volume, map, u64::from(self.boot.cluster_bytes), primary)?;
+        io.read_exact_at(self.mirror, mirror)?;
+        if primary != mirror {
+            return Err(Error::InvalidRecord);
+        }
+        VolumeInfo::from_record(&MftRecord::parse(primary, self.boot.bytes_per_sector)?)
     }
 
     /// Replace the volume label ($VOLUME_NAME in $Volume). The change is
@@ -653,7 +721,7 @@ impl Writer {
         super::record_edit::validate(after)?;
         Volume::new(&mut *io, self.boot)?.read_mft_zero(&mut journal[..record_bytes])?;
         let sequence = MftRecord::parse(&mut journal[..record_bytes], 512)?.sequence_number()?;
-        let result = self.commit_barrier(
+        self.commit_barrier(
             io,
             &mut [super::metadata_tx::MetadataPatch {
                 fresh: false,
@@ -668,11 +736,7 @@ impl Writer {
                 after,
             }],
             journal,
-        );
-        if result.is_err() {
-            self.failed = true;
-            return result;
-        }
+        )?;
         self.checkpoint(io, scratch)
     }
 
@@ -685,25 +749,18 @@ impl Writer {
         for i in 0..self.windows.len() {
             let reference = self.windows[i].0;
             if reference != 0 {
-                self.trim(io, reference, scratch)?;
+                match self.trim(io, reference, scratch) {
+                    Ok(()) => {}
+                    Err(error) if self.failed => return Err(error),
+                    // A clean refusal leaves committed preallocation valid; drop
+                    // the cached window so idle park and unmount can finish.
+                    Err(_) => self.windows[i] = (0, 0, 0),
+                }
             }
         }
         self.checkpoint(io, scratch)?;
         self.failed = true;
-        let (page, rest) = scratch.split_at_mut(4096);
-        let verify = &mut rest[..4096];
-        self.log.read(io, 0, page)?;
-        self.log.read(io, 4096, verify)?;
-        if page != verify {
-            return Err(Error::InvalidLog);
-        }
-        let restart = RestartPage::parse(page, 512)?;
-        if restart.current_lsn != self.current_lsn {
-            return Err(Error::InvalidLog);
-        }
-        let at = empty_checkpoint_offset(restart)?;
-        self.log.read(io, at / 4096 * 4096, page)?;
-        validate_empty_checkpoint(page, restart, at)?;
+        self.verify_checkpoint(io, scratch, false)?;
         self.publish_volume_flag(io, self.volume_flags | VOLUME_IS_DIRTY, self.volume_flags, scratch)?;
         self.checkpoint(io, scratch)?;
         // All metadata and the final checkpoint are durable before either
@@ -716,6 +773,26 @@ impl Writer {
         self.initialized = false;
         self.failed = false;
         Ok(())
+    }
+
+    /// Verify that both restart copies still name this writer's empty checkpoint.
+    fn verify_checkpoint<I: ReadAt>(&self, io: &mut I, scratch: &mut [u8], require_clean: bool) -> Result<()> {
+        let (page, rest) = scratch.split_at_mut(LOG_PAGE_BYTES as usize);
+        let verify = &mut rest[..LOG_PAGE_BYTES as usize];
+        self.log.read(io, 0, page)?;
+        self.log.read(io, LOG_PAGE_BYTES, verify)?;
+        if page != verify {
+            return Err(Error::InvalidLog);
+        }
+        let restart = RestartPage::parse(page, self.boot.bytes_per_sector)?;
+        if restart.current_lsn != self.current_lsn || restart.log_bytes != self.log_bytes
+            || (require_clean && !restart.clean_shutdown)
+        {
+            return Err(Error::InvalidLog);
+        }
+        let at = empty_checkpoint_offset(restart)?;
+        self.log.read(io, at / LOG_PAGE_BYTES * LOG_PAGE_BYTES, page)?;
+        validate_empty_checkpoint(page, restart, at)
     }
 
     /// Retain confirmed scan damage across clean shutdown and idle parking.
@@ -753,6 +830,12 @@ impl Writer {
         self.failed
     }
 
+    #[cfg(test)]
+    pub fn set_state_for_test(&mut self, initialized: bool, failed: bool) {
+        self.initialized = initialized;
+        self.failed = failed;
+    }
+
     /// True while an idle session rests at its published checkpoint.
     pub fn parked(&self) -> bool {
         self.parked
@@ -785,6 +868,30 @@ impl Writer {
         self.finish(io, scratch)?;
         self.parked = true;
         Ok(())
+    }
+
+    /// Reuse admission only while the adapter has continuously excluded raw
+    /// writers on the same medium. A mismatch requests full admission without
+    /// writing to the volume. I/O errors and interrupted publication propagate.
+    pub fn resume_mount<I: WriteIo>(&mut self, io: &mut I, scratch: &mut [u8]) -> Result<bool> {
+        if !self.parked || self.failed || !flags_allow_writes(self.volume_flags) {
+            return Ok(false);
+        }
+        if scratch.len() < SCRATCH_BYTES {
+            return Err(Error::Truncated);
+        }
+        let record_bytes = self.boot.record_bytes as usize;
+        let (primary, rest) = scratch.split_at_mut(record_bytes);
+        match self.read_volume_pair(io, primary, &mut rest[..record_bytes]) {
+            Ok(info) if info.supports_writes() && info.flags == self.volume_flags => {}
+            Err(Error::Io) => return Err(Error::Io),
+            _ => return Ok(false),
+        }
+        match self.verify_checkpoint(io, scratch, true) {
+            Ok(()) => self.resume(io, scratch).map(|()| true),
+            Err(Error::Io) => Err(Error::Io),
+            Err(_) => Ok(false),
+        }
     }
 
     /// Mark the volume dirty again before the first change after park. The

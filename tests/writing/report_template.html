@@ -1,0 +1,213 @@
+<!--
+Module: tests.writing.report_template
+Purpose: Preserve the writing report layout around generated behavior rows.
+Created: 2026-12-03
+Architecture: report.py fills this template from matrix.json and linked evidence.
+-->
+<!--
+Module: chkdsk_findings.report_ntfs_writing
+Purpose: Present the status of Slate NTFS write support, behaviour by behaviour, with its evidence.
+Created: 2026-10-04
+Architecture: This external report summarizes test runs and observations; project code
+contains no reference to this report or its evidence folder.
+-->
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NTFS writing support</title><style>body{font:16px/1.6 system-ui,sans-serif;color:#182635;background:#f8fafc;margin:0;padding:35px;max-width:1500px}h1,h2{line-height:1.2;color:#12334b}section{max-width:1050px;margin:32px 0}section.wide{max-width:none}p{white-space:normal}a{color:#075b91;overflow-wrap:anywhere}code{font-size:13px;overflow-wrap:anywhere}.table{overflow-x:auto}table{border-collapse:collapse;background:white;width:100%;font-size:14px}td,th{padding:12px;border:1px solid #ccd7df;text-align:left;vertical-align:top}th{background:#e5eef4}small{font-size:11px}li{margin-bottom:10px}.s{font-weight:600;white-space:nowrap}.match{color:#17603a}.partial{color:#8a5a00}.refused{color:#4b5d6b}.absent{color:#a12622}.untested{color:#6a3fa0}h3{color:#12334b;margin:28px 0 8px}</style>
+<h1>Slate NTFS: writing support</h1>
+<p>Behaviour matrix • 2026-10-04 • Source commit <code>2b1ecae</code>, package <code>0.6.8-27</code></p>
+
+<section><h2>Conclusion</h2>
+<p>Write support is not complete, but it is no longer tied to one volume shape. The driver creates, writes, renames and deletes files on Windows-formatted volumes with clusters of 512 bytes to 2 MiB, 1 KiB or 4 KiB file records, 512-byte or 4 KiB sectors and journals up to 4 GiB. It survives the power-cut tests that were run, and Windows <code>chkdsk</code> accepts every image it was given. Slate reads and writes LZNT1 and RSA-protected EFS files. Windows verified encrypted file creation, inherited compression and encryption, and file recovery with a separate account. Hibernation still blocks write admission.</p>
+<p>Three defects were found on a real 931 GB drive on 2026-10-04 and fixed the same day: a file table that could not grow, names the Linux view stored in a form Windows evicts, and a repair that the automounter kept pre-empting. All three sat in behaviours that had never been checked against Windows or against a large, aged volume. A file table whose map is split across records, the largest structural limit of the first version of this report, is now read, grown and created, and Windows accepts the result. Recovery after a power cut during heavy parallel file creation, which failed in about two runs in ten, was fixed afterwards (W37): 16 of 16 power cuts now recover.</p>
+<p>Later the same day, work on a real game library on that drive led to further changes (packages <code>0.6.8-15</code> to <code>-23</code>): a journal in several pieces is now written to (W04); both views store the characters Windows forbids in escaped form, including the punctuation used by Wine and Proton prefixes (W19, W35); files with more hard links or fragments than one assembled record holds, which could not be opened at all, now resolve (124 paths on the real structure); and the read, lookup and listing paths were brought close to the in-kernel <code>ntfs3</code> driver (see Performance). These were verified on fixtures and on a metadata-only copy of the real drive's structure, not on the drive itself.</p>
+<p>In the evening of the same day (packages <code>0.6.8-26</code> and <code>-27</code>) three structural limits were lifted. Journals above 64 MiB are written to (W03). A file table's map may continue beyond the reserved records 16–23 and its attribute list may leave record 0 (W07). The writer takes cluster, record and sector sizes from the volume instead of assuming one geometry (W02), down to 512-byte clusters. The work also found and fixed faults that the single geometry had hidden: a deleted, fragmented folder could fail to free with "no space"; table growth stopped early on 4 KiB records; the checker reported false mirror errors on large clusters and could not open 4Kn volumes; and writing to a table in hundreds of segments rebuilt its map on every operation (a guest run that had not finished in 20 minutes now takes 31 seconds). One regression of the same evening, folder lookups failing where a folder's own record has an attribute list, was caught on a fixture before any package carried it.</p>
+<p>The matrix itself carries no overall percentage; an implementation estimate is given separately under "Implementation progress", and it does not count testing. Of 37 rows, {{STATUS_TOTALS}}. A "match" here means the stated tests passed, not that the behaviour is proven in general.</p></section>
+
+<section><h2>Scope and method</h2>
+<p>Each row is one behaviour. Its status rests on the evidence named in the row and on nothing else. Evidence comes from five judges:</p>
+<ul>
+<li><strong>Windows <code>chkdsk</code></strong> on the result, run in the Windows 11 test VM (read-only run, or <code>/f</code> where stated).</li>
+<li><strong>Windows listing</strong>: every file's path, size and SHA-256 as Windows reads them, compared with a reference.</li>
+<li><strong>Own check</strong>: <code>ntfs-chkdsk --check</code> on the result.</li>
+<li><strong>Guest run</strong>: the kernel module in a QEMU guest on the host's kernel 7.0.0-34, on copies of test images.</li>
+<li><strong>Host tests</strong>: the Rust suites, which drive the same engine against image files.</li>
+</ul>
+<p>The test images are 2 GiB volumes formatted and filled by Windows, a set of journals left by cutting power to Windows during writes, and volumes made with <code>mkfs.ntfs</code>. One real drive supplied field evidence: a 931 GB USB hard drive, 80% full, about 380,000 file records.</p>
+<p>Limits of this method: the fixtures are small and young compared with real volumes; most guest scripts live outside the repository and cannot yet be re-run from it; and several rows were judged by our own checker alone, which was wrong once this week where Windows was right (row W25).</p></section>
+
+<section><h2>Status meanings</h2>
+<div class="table"><table>
+<tr><th>Status</th><th>Meaning</th></tr>
+<tr><td class="s match">match on fixtures</td><td>The stated tests pass and, where a Windows judge is named, Windows agrees. Not proven beyond those fixtures.</td></tr>
+<tr><td class="s partial">partial</td><td>Works in the tested cases but is narrower than Windows, has a known defect, or lacks a Windows judge.</td></tr>
+<tr><td class="s refused">refused</td><td>The driver declines to write such a volume or perform such an operation, and says so. A known limit, not a defect.</td></tr>
+<tr><td class="s absent">absent</td><td>No implementation.</td></tr>
+<tr><td class="s untested">untested</td><td>Code exists; no test in this record exercises it.</td></tr>
+</table></div></section>
+
+<section class="wide"><h2>Behaviour matrix</h2>
+
+<h3>A. Volumes the driver will write to</h3>
+<div class="table"><table>
+<tr><th>ID / behaviour</th><th>Status</th><th>Windows</th><th>Slate</th><th>Evidence</th><th>Limits and open points</th></tr>
+{{BEHAVIOR_W01}}
+{{BEHAVIOR_W02}}
+{{BEHAVIOR_W03}}
+{{BEHAVIOR_W04}}
+{{BEHAVIOR_W05}}
+{{BEHAVIOR_W06}}
+{{BEHAVIOR_W07}}
+{{BEHAVIOR_W08}}
+{{BEHAVIOR_W09}}
+{{BEHAVIOR_W10}}
+{{BEHAVIOR_W11}}
+{{BEHAVIOR_W12}}
+</table></div>
+
+<h3>B. Operations</h3>
+<div class="table"><table>
+<tr><th>ID / behaviour</th><th>Status</th><th>Windows</th><th>Slate</th><th>Evidence</th><th>Limits and open points</th></tr>
+{{BEHAVIOR_W13}}
+{{BEHAVIOR_W14}}
+{{BEHAVIOR_W15}}
+{{BEHAVIOR_W16}}
+{{BEHAVIOR_W17}}
+{{BEHAVIOR_W18}}
+{{BEHAVIOR_W19}}
+{{BEHAVIOR_W20}}
+{{BEHAVIOR_W21}}
+{{BEHAVIOR_W22}}
+{{BEHAVIOR_W23}}
+{{BEHAVIOR_W24}}
+{{BEHAVIOR_W25}}
+{{BEHAVIOR_W26}}
+</table></div>
+
+<h3>C. Survival</h3>
+<div class="table"><table>
+<tr><th>ID / behaviour</th><th>Status</th><th>Windows</th><th>Slate</th><th>Evidence</th><th>Limits and open points</th></tr>
+{{BEHAVIOR_W27}}
+{{BEHAVIOR_W28}}
+{{BEHAVIOR_W29}}
+{{BEHAVIOR_W30}}
+{{BEHAVIOR_W31}}
+{{BEHAVIOR_W32}}
+{{BEHAVIOR_W33}}
+{{BEHAVIOR_W34}}
+{{BEHAVIOR_W35}}
+{{BEHAVIOR_W36}}
+{{BEHAVIOR_W37}}
+</table></div></section>
+
+{{COUNTS}}
+
+<section class="wide"><h2>Implementation progress</h2>
+{{IMPLEMENTATION_TOTAL}}
+<p><strong>Testing is not part of this figure.</strong> A row counts as implemented when the code for the behaviour exists and no missing piece is known, whether or not it has been tested. What has not been verified is listed in its own column and does not lower the estimate; the "Verification status" column and the matrix above carry the evidence. Read together: a row at 100% with an "untested" or "partial" status, such as W22, means code that exists and has not been shown to work.</p>
+<p>Until package <code>0.6.8-27</code> this section gave a checklist score in which missing tests cost credit (57% at first, 73% at the end). That score is no longer used; under it, rows such as W04 or W14 stayed below 100% only for want of more tests.</p>
+<p>What the figure does not say:</p>
+<ul>
+<li>The estimates are judgements made on 2026-10-04, not measurements, and "nothing known" is not "nothing missing": behaviours with no row, and faults nobody has met yet, are not counted.</li>
+<li>Rows are weighted equally, though they are not equally important or equally large.</li>
+<li>A correct refusal counts as implemented (W10).</li>
+<li>It says nothing about speed or about remaining work-hours.</li>
+</ul>
+<div class="table"><table>
+<tr><th>ID / behaviour</th><th>Verification status</th><th>Implemented</th><th>Left to implement</th><th>Not yet verified (does not lower the figure)</th></tr>
+{{PROGRESS_W01}}
+{{PROGRESS_W02}}
+{{PROGRESS_W03}}
+{{PROGRESS_W04}}
+{{PROGRESS_W05}}
+{{PROGRESS_W06}}
+{{PROGRESS_W07}}
+{{PROGRESS_W08}}
+{{PROGRESS_W09}}
+{{PROGRESS_W10}}
+{{PROGRESS_W11}}
+{{PROGRESS_W12}}
+{{PROGRESS_W13}}
+{{PROGRESS_W14}}
+{{PROGRESS_W15}}
+{{PROGRESS_W16}}
+{{PROGRESS_W17}}
+{{PROGRESS_W18}}
+{{PROGRESS_W19}}
+{{PROGRESS_W20}}
+{{PROGRESS_W21}}
+{{PROGRESS_W22}}
+{{PROGRESS_W23}}
+{{PROGRESS_W24}}
+{{PROGRESS_W25}}
+{{PROGRESS_W26}}
+{{PROGRESS_W27}}
+{{PROGRESS_W28}}
+{{PROGRESS_W29}}
+{{PROGRESS_W30}}
+{{PROGRESS_W31}}
+{{PROGRESS_W32}}
+{{PROGRESS_W33}}
+{{PROGRESS_W34}}
+{{PROGRESS_W35}}
+{{PROGRESS_W36}}
+{{PROGRESS_W37}}
+</table></div></section>
+
+<section><h2>Performance</h2>
+<p>Measured in a guest on a fresh 8 GiB volume, with the disk limited to 250 operations and 120 MB per second to resemble a USB hard drive. "Before" is the baseline of 2026-10-04; "after" is commit <code>fa1c7c2</code>.</p>
+<div class="table"><table>
+<tr><th>Workload</th><th>Before</th><th>After</th><th>Reading</th></tr>
+<tr><td>Mount</td><td>42 s</td><td>2.6 s</td><td>The journal and the file table are read in large spans.</td></tr>
+<tr><td>Preallocate 1 GiB</td><td>7.6 s</td><td>0.06 s</td><td>No zeroes are written; the lock is released every 64 MiB.</td></tr>
+<tr><td>3,000 files of 6 KB</td><td>20.8 s, 3,250 flushes</td><td>18.6 s, 561 flushes</td><td>One flush per file at <code>sync</code> is gone. The time is now bound by the operation limit of this test: about 1.7 device writes per file.</td></tr>
+<tr><td>600 MB sequential, 1 MiB per write</td><td>10.3 s</td><td>11.9 s</td><td>No real change: this test counts device requests, and sequential requests of about 200 KiB each hit the limit of 250 per second. A real drive does not pay per request for adjacent writes.</td></tr>
+<tr><td>Delete 3,000 files</td><td>6.4 s</td><td>7.2 s</td><td>Not addressed.</td></tr>
+</table></div>
+<p>Without the limit the same run takes 0.09 s to mount, 1.2 s for the 600 MB, 2.2 s for the small files and 0.01 s for the preallocation; those figures mostly measure the host's fast disk.</p>
+<h3>Kernel stack use</h3>
+<p>Package <code>0.6.8-23</code> panicked a real machine at mount: the mount routine's stack frame had grown to 9.5 KiB and, with the device reads beneath it, overflowed the kernel's 16 KiB stack. Guests with a virtual disk did not show it; a guest with its disk attached over USB and the kernel's stack tracer enabled did. Fixed in <code>0.6.8-24</code> (commit <code>8f59d37</code>): the writer is built in the mount's own storage, and a crowded batch is drained at the top of each operation instead of beneath it.</p>
+<div class="table"><table>
+<tr><th>Deepest stack, USB-attached copy of the real volume</th><th>0.6.8-23</th><th>0.6.8-24</th></tr>
+<tr><td>Mount</td><td>over 16 KiB (panic)</td><td>7.0 KiB</td></tr>
+<tr><td>Parallel create, rename, write, fallocate and walk</td><td>13.8 KiB</td><td>10.9 KiB</td></tr>
+</table></div>
+<p>The figures include the tracer's own overhead. The file-create entry point still has a 3.9 KiB frame. This check is not yet part of any suite. With <code>0.6.8-25</code> the deepest stack in the journal runs was 11.6 KiB. With <code>0.6.8-27</code> the same guest check peaks at 10.6 to 12.1 KiB across all geometries (highest on 2 MiB clusters), against a 16 KiB limit.</p>
+<h3>Directory entry types</h3>
+<p>Until <code>0.6.8-25</code> a listing reported every entry's type as unknown. GLib's code for moving a folder to the trash crashes on such a listing, so the file manager died. Listings now state directory, file, link or special file from the index entry; on the copy of the real volume all 397,523 entries are typed and agree with <code>lstat</code>.</p>
+<h3>Reading, lookups and listings against <code>ntfs3</code></h3>
+<p>Guest, same image, the real drive's mount options, no device limit; "first" is the first measurement of 2026-10-04, "now" is commit <code>f010363</code>. File contents read back identical under both drivers.</p>
+<div class="table"><table>
+<tr><th>Workload</th><th>First</th><th>Now</th><th>ntfs3</th></tr>
+<tr><td>Sequential read, 4 KB blocks, cold</td><td>323 ms</td><td>201 ms</td><td>206 ms</td></tr>
+<tr><td>1.6 million reads of 64 bytes, cached</td><td>2,166 ms</td><td>835 ms</td><td>814 ms</td></tr>
+<tr><td>3,000 small files, cold</td><td>864 ms</td><td>452 ms</td><td>483 ms</td></tr>
+<tr><td>3,000 small files, cached</td><td>23.9 ms</td><td>13.0 ms</td><td>11.3 ms</td></tr>
+<tr><td>Open, read and close a cached file</td><td>7.0 µs</td><td>3.1 µs</td><td>3.9 µs</td></tr>
+<tr><td><code>stat</code> on a cached file</td><td>10 µs</td><td>1.4 µs</td><td>0.7–0.9 µs</td></tr>
+<tr><td>3,000 <code>stat</code> calls, cold</td><td>277 ms</td><td>92 ms</td><td>33 ms</td></tr>
+<tr><td>List a 500-entry folder</td><td>1.0 ms</td><td>0.09 ms</td><td>0.02–0.05 ms</td></tr>
+<tr><td>Walk the real drive's structure (397,524 entries)</td><td>22.8 s</td><td>5.3 s</td><td>6.0 s</td></tr>
+<tr><td>Delete 3,000 small files: device flushes</td><td>3,265</td><td>265</td><td>not measured</td></tr>
+</table></div>
+<p>Still slower than <code>ntfs3</code>: cold lookups (about 3×) and folder listing (about 2–4×). Each new file costs two inodes in the default view, and the engine parses the parent folder's record again for every lookup. Neither <code>ntfs-3g</code> nor the kernel 7.1 driver was available for comparison.</p>
+<p>Of the six planned items: the lock release and zero-free preallocation (1), growing append windows (2), flush grouping at <code>sync</code> (3), the cheaper per-write path (4) and the mount scans (6) are implemented. Item 5, the size of data requests, needed no change: writes already go through the block cache and are merged into requests of 200 to 600 KiB. The free-space cache of item 2 was not added: the allocation cursor already makes each search start where the last allocation ended.</p></section>
+
+<section><h2>Test suites</h2>
+<ul>
+<li><strong>Passing:</strong> core unit tests (128), tools unit tests (131), robustness (132), kernel probe, native journal replay (34 cases), native writer, metadata replay.</li>
+<li><strong>Earlier lifecycle run:</strong> the writer lifecycle suite passed 13 of 15 on a <code>mkfs.ntfs</code> image and 14 of 15 on a Windows-formatted image; the failing tests differed. W13 subsequently resolved the zero-slot result and verified it on both formats.</li>
+<li><strong>Failing before this work and still failing:</strong> <code>checker:repair</code>, <code>checker:semantic</code>, <code>checker:consistency</code>, <code>recovery:bitmap</code> (each fails the same way on the original snapshot).</li>
+<li><strong>Caution:</strong> the Python suites run the binaries in the top-level <code>target</code> folder, which a plain tools build does not refresh. Runs of those suites earlier on 2026-10-04 used a stale binary; they were repeated with current binaries for this version.</li>
+<li><strong>Not in the repository:</strong> the guest scripts and the Windows comparison scripts behind most rows above.</li>
+</ul></section>
+
+<section><h2>Prioritised next work</h2>
+<ol>
+<li><strong>Tail compaction (W33): done.</strong> Forty interrupted write/flush states with a live tail record pass replay, full audit, Windows CHKDSK and all witness hashes.</li>
+<li><strong>Real-drive fixes and games (W31, W35, W36): partly verified.</strong> W36 passed on the host. Physical workloads are suspended after the confirmed installed-driver statfs panic. Audiosurf/Among Us are not currently installed; their historical performance has not been remeasured.</li>
+<li><strong>Reusable scripts and report generation: done.</strong> The access fixture, compaction capture/recovery and Windows judges are in the repository. <code>bash test.sh writing:report --output DIR</code> regenerates the matrix and recorded evidence.</li>
+<li><strong>Native Windows permissions/content judge (W14, W22, W23): done.</strong> Inherited allow/deny access, owner/group identities, mode/custom EAs and content after overwrite/truncation passed.</li>
+<li><strong>Physical write and mount timings (W14, W34): pending.</strong> The installed driver panicked during ordinary free-space queries. The same fault was reproduced in a private VM; the corrected package passed read-only/read-write VM checks. The host test is disabled and the drive is unmounted. <a href="evidence/statfs-crash-20261203.json">Crash and fix evidence</a>. Physical timings remain unmeasured.</li>
+</ol></section>
+
+<section><h2>Reproduction</h2>
+<p>Run <code>bash test.sh writing:report --output OUTPUT_DIRECTORY</code> to regenerate this matrix and its linked evidence from the repository snapshot. Run <code>bash test.sh --list</code> for the independent Linux suites. Windows checks use <code>tests/windows/guest_agent.py</code> and the fixture-specific judges.</p></section>

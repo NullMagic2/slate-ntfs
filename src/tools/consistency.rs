@@ -30,6 +30,8 @@ use std::path::Path;
 
 #[path = "consistency_index.rs"]
 mod index_check;
+pub(crate) const STALE_DIRECTORY_ENTRY: &str = "index-duplicate-information";
+
 pub use index_check::{IndexCachePasses, IndexCheck};
 
 pub(crate) const INDEX_CACHE_BYTES: u64 = 64 * 1024 * 1024;

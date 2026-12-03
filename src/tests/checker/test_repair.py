@@ -32,6 +32,15 @@ def main():
             else:
                 run("mkfs.ntfs", "-F", "-Q", "-L", "SLREPAIR", base)
             run(CHECKER, "--audit", base)
+            if formatter == "mkntfs":
+                # Normalize the formatter's initial quota tables before the
+                # allocation-only controls compare exact physical bytes.
+                formatted = base
+                initial = digest(formatted)
+                base = root / "mkntfs-normalized.img"
+                run(CHECKER, "--repair-to", formatted, base)
+                run(CHECKER, "--audit", base)
+                assert digest(formatted) == initial
             original = digest(base)
             with base.open("rb") as f:
                 boot = f.read(512)
@@ -49,14 +58,18 @@ def main():
             damaged = root / "damaged.img"
             target = root / "repaired.img"
 
-            def repair(image, expected=original):
+            def repair(image, expected=original, finding=None):
                 nonlocal count
                 before = digest(image)
                 result = root / "resumed.img" if image.name.endswith(".repair-incomplete") else target
                 run(CHECKER, "--repair-to", image, result)
                 assert digest(image) == before, "source changed"
-                assert digest(result) == expected, "unexpected changed bytes"
-                run(CHECKER, "--audit", result)
+                if expected is not None:
+                    assert digest(result) == expected, "unexpected changed bytes"
+                audit = run(CHECKER, "--audit", result).stdout
+                if finding is not None:
+                    assert f"finding={finding} ".encode() not in audit
+                    assert b"ranges=0 bytes=0" in run(CHECKER, "--repair-plan", result).stdout
                 assert not Path(str(result) + ".repair-incomplete").exists()
                 result.unlink()
                 count += 1
@@ -122,22 +135,24 @@ def main():
             assert not target.exists() and not Path(str(target) + ".repair-incomplete").exists()
 
             if formatter == "slate":
-                # Added after the first 58-case run; pending the combined run.
-                for corruption in ("unreferenced-clusters", "mft-bitmap-free"):
+                shutil.copyfile(base, damaged)
+                damage(damaged, "unreferenced-clusters")
+                repair(damaged)
+                for corruption in ("mft-bitmap-free", "cross-linked-clusters",
+                                   "invalid-parent-reference", "missing-directory-link",
+                                   "stale-index-reference", "security-invalid",
+                                   "boot-mirror-mismatch", "unreachable-record"):
                     shutil.copyfile(base, damaged)
+                    damage(damaged, "cluster-marked-free")
                     damage(damaged, corruption)
-                    repair(damaged)
-                for corruption in ("cross-linked-clusters", "invalid-parent-reference", "missing-directory-link",
-                    "stale-index-reference", "security-invalid", "mft-invalid",
-                    "boot-mirror-mismatch", "runlist-invalid", "unreachable-record"):
+                    repair(damaged, expected=None, finding=corruption)
+                for corruption in ("mft-invalid", "runlist-invalid"):
                     shutil.copyfile(base, damaged)
                     damage(damaged, "cluster-marked-free")
                     damage(damaged, corruption)
                     before = digest(damaged)
-                    try:
-                        run(CHECKER, "--repair-to", damaged, target, ok=False)
-                    except AssertionError as error:
-                        raise AssertionError(f"{formatter} {corruption}: {error}") from error
+                    refused = run(CHECKER, "--repair-to", damaged, target, ok=False)
+                    assert b"no trustworthy decoded copy" in refused.stderr
                     assert digest(damaged) == before
                     assert not target.exists() and not Path(str(target) + ".repair-incomplete").exists()
                     count += 1
@@ -164,8 +179,13 @@ def main():
                             f.seek(log_lcn * cluster)
                             f.write(b"BAD!")
                 before = digest(damaged)
-                run(CHECKER, "--repair-to", damaged, target, ok=False)
-                assert digest(damaged) == before and not target.exists()
+                if state == "dirty":
+                    run(CHECKER, "--repair-to", damaged, target)
+                    assert b"dirty=1" in run(CHECKER, "--audit", target).stdout
+                    target.unlink()
+                else:
+                    run(CHECKER, "--repair-to", damaged, target, ok=False)
+                assert digest(damaged) == before and not target.exists(), state
                 count += 1
             assert digest(base) == original
     print(f"PASS: {count} repair, persistence-subset, interruption/resume and refusal cases; two formatters; sources unchanged")

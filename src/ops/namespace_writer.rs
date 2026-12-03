@@ -8,6 +8,7 @@ use super::bytes::{u16_at, u64_at};
 use super::change_journal as usn;
 use super::filename::{POSIX, WIN32, WIN32_AND_DOS};
 use super::index_tree::{directory_entry, IndexKind, Tree, T_NEW};
+use super::linux_names::{spellings, Spelling};
 use super::mft::{reference_number, reference_sequence};
 use super::mft::{MftRecord, ATTR_FILE_NAME as FILE_NAME};
 use super::record_edit;
@@ -25,8 +26,8 @@ pub(super) fn name_bytes(name: &[u8], out: &mut [u8]) -> Result<usize> {
     }
     Ok(n)
 }
-/// Native mode keeps the Win32 naming rules escaping cannot satisfy for new
-/// names: valid Unicode, no trailing dot/space or reserved device names.
+/// The native view requires valid Unicode and rejects new device names and
+/// components ending in a dot or space.
 /// Windows-reserved punctuation is stored escaped in both views.
 pub(super) fn policy_name(name: &[u8], out: &mut [u8], linux: bool) -> Result<usize> {
     if !linux {
@@ -47,20 +48,10 @@ pub(super) fn existing_name(name: &[u8], out: &mut [u8]) -> Result<usize> {
     Ok(n)
 }
 
-/// Prefer exact escaped spelling, then exact legacy spelling, before native
-/// case folding. Lookup and namespace edits must select the same stored name.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum ExistingNameMatch {
-    Exact,
-    LegacyExact,
-    Folded,
-    LegacyFolded,
-}
-
 /// Select one name across physical family records without letting a weaker
 /// ambiguous match override a later exact spelling.
 pub(crate) struct ExistingNames<T> {
-    selected: Option<(ExistingNameMatch, T)>,
+    selected: Option<((bool, Spelling), T)>,
     ambiguous: bool,
 }
 
@@ -70,21 +61,26 @@ impl<T> ExistingNames<T> {
     }
 
     pub(crate) fn consider(&mut self, stored: &[u8], requested: &[u8], native: bool, upcase: &[u8], value: T) {
-        let legacy = || super::bytes::units(requested).map(super::linux_names::unescaped_unit);
         let priority = if stored == requested {
-            ExistingNameMatch::Exact
-        } else if super::bytes::units(stored).eq(legacy()) {
-            ExistingNameMatch::LegacyExact
-        } else if native && super::index_tree::names_equal_ignoring_case(upcase, stored, requested) {
-            ExistingNameMatch::Folded
-        } else if native
-            && super::bytes::units(stored)
-                .map(|unit| super::upcase::fold_unit(upcase, unit))
-                .eq(legacy().map(|unit| super::upcase::fold_unit(upcase, unit)))
-        {
-            ExistingNameMatch::LegacyFolded
+            (false, Spelling::Current)
         } else {
-            return;
+            let mut candidates = [false, true]
+                .into_iter()
+                .take(if native { 2 } else { 1 })
+                .flat_map(|fold| spellings(requested).map(move |spelling| (fold, spelling)));
+            let Some(priority) = candidates.find(|&(fold, spelling)| {
+                let requested = spelling.units(requested);
+                let stored = super::bytes::units(stored);
+                if fold {
+                    let upper = |unit| super::upcase::fold_unit(upcase, unit);
+                    stored.map(upper).eq(requested.map(upper))
+                } else {
+                    stored.eq(requested)
+                }
+            }) else {
+                return;
+            };
+            priority
         };
         match self.selected.as_ref() {
             Some((best, _)) if priority > *best => {}
@@ -116,8 +112,7 @@ mod name_tests;
 impl Writer {
     /// Rename or move one name of a file or directory. The destination name
     /// must not exist in the target directory (case-insensitively in native
-    /// mode). A Win32 name's paired DOS 8.3 alias is removed, as Windows does
-    /// when it renames a long name without generating a new short name.
+    /// mode). The volume's short-name policy applies at the destination.
     #[allow(clippy::too_many_arguments)]
     pub fn move_entry<I: WriteIo>(
         &mut self,
@@ -137,7 +132,7 @@ impl Writer {
     ///   was the victim's last name the victim becomes a marked orphan, which
     ///   the caller reclaims once no handle remains (reclaim_orphan).
     /// * Exchange(other): both names are swapped atomically
-    ///   (RENAME_EXCHANGE); both rewritten names are standalone POSIX names.
+    ///   (RENAME_EXCHANGE), retaining the directory spellings.
     ///
     /// Returns the victim's removal outcome for Replace.
     #[allow(clippy::too_many_arguments)]
@@ -282,6 +277,11 @@ impl Writer {
                     let mut ignored = [0u8; 56];
                     remove_entry(&mut tx, &mut volume, &new_tree, r, &alias[..alias_len], &mut ignored)?;
                 }
+                let reserve = if old_dir == new_dir { &other_value[66..other_len] } else { &[] };
+                let generate = self.short_names_enabled() && (other_namespace != POSIX || tx.namespace_name_count(slot)? == 1);
+                let (new_namespace, other_alias) = super::short_names::select(
+                    &mut tx, &mut volume, &old_tree, generate, &value[66..old_len], reserve,
+                )?;
                 rewrite_name(
                     &mut tx,
                     &mut volume,
@@ -291,8 +291,17 @@ impl Writer {
                     dos2,
                     old_parent,
                     &value[66..old_len],
-                    POSIX,
+                    new_namespace,
                 )?;
+                key[..66].copy_from_slice(&other_value[..66]);
+                key[..8].copy_from_slice(&old_parent.to_le_bytes());
+                key[64] = value[64];
+                key[65] = new_namespace;
+                key[66..old_len].copy_from_slice(&value[66..old_len]);
+                key[8..64].copy_from_slice(other_duplicated);
+                directory_entry(r, &key[..old_len], tx.temp_mut(T_NEW))?;
+                tx.tree_insert(&mut volume, &old_tree, T_NEW)?;
+                super::short_names::publish(&mut tx, &mut volume, &old_tree, slot, &key[..old_len], other_alias)?;
             } else {
                 victim = Some(self.unlink_in_tx(
                     &mut tx,
@@ -307,12 +316,12 @@ impl Writer {
                 )?);
             }
         }
-        // Rewrite the file's $FILE_NAME in place, then drop the DOS alias.
-        // Removing a DOS partner leaves a standalone name, encoded in
-        // POSIX namespace. The native view still enforces Win32 naming and
-        // case-insensitive collision/lookup policy independently of this tag.
         let name_units = if exchange { &new_utf[..other_len - 66] } else { &new_utf[..new_n] };
-        let name_namespace = POSIX;
+        // Secondary hard links retain standalone names when moved.
+        let generate = self.short_names_enabled() && (namespace != POSIX || tx.namespace_name_count(file)? == 1);
+        let (name_namespace, new_alias) = super::short_names::select(
+            &mut tx, &mut volume, &new_tree, generate, name_units, &[],
+        )?;
         let new_len = 66 + name_units.len();
         key[..66].copy_from_slice(&value[..66]);
         key[..8].copy_from_slice(&new_parent.to_le_bytes());
@@ -323,17 +332,7 @@ impl Writer {
         key[8..64].copy_from_slice(duplicated);
         directory_entry(reference, &key[..new_len], tx.temp_mut(T_NEW))?;
         tx.tree_insert(&mut volume, &new_tree, T_NEW)?;
-        if let (true, Some(r)) = (exchange, other) {
-            let len = old_len;
-            key[..66].copy_from_slice(&other_value[..66]);
-            key[..8].copy_from_slice(&old_parent.to_le_bytes());
-            key[64] = value[64];
-            key[65] = POSIX;
-            key[66..len].copy_from_slice(&value[66..old_len]);
-            key[8..64].copy_from_slice(other_duplicated);
-            directory_entry(r, &key[..len], tx.temp_mut(T_NEW))?;
-            tx.tree_insert(&mut volume, &old_tree, T_NEW)?;
-        }
+        super::short_names::publish(&mut tx, &mut volume, &new_tree, file, &key[..new_len], new_alias)?;
         self.named_change(&mut tx, &mut volume, file, old_parent, &value[66..old_len], usn::OLD_NAME)?;
         self.named_change(&mut tx, &mut volume, file, new_parent, name_units, usn::NEW_NAME | usn::CLOSE)?;
         if let (true, Some(slot)) = (exchange, other_slot) {

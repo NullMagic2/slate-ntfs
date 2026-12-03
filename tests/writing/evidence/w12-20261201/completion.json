@@ -1,0 +1,243 @@
+{
+  "date": "2026-12-01",
+  "scope": "W12 NTFS 3.1 volume flag policy in the working source",
+  "windows_pe": "10.0.26100.9457",
+  "native_writable": [
+    {
+      "input": [
+        "0x0000",
+        "0x0000"
+      ],
+      "after_unmount": [
+        "0x0000",
+        "0x0000"
+      ],
+      "sha256": "f34c1b156ca9d2ab010298e8725870a6ca4fd84ef3b9463bd0447b14726586e0",
+      "witness": "W12-M",
+      "chkdsk_exit": 0
+    },
+    {
+      "input": [
+        "0x0008",
+        "0x0008"
+      ],
+      "after_unmount": [
+        "0x0000",
+        "0x0000"
+      ],
+      "sha256": "8e2ba448021e976bf592eb0171233d4ba517f4f1e27ccf0d118734b462c1c48a",
+      "witness": "W12-N",
+      "chkdsk_exit": 0
+    },
+    {
+      "input": [
+        "0x0040",
+        "0x0040"
+      ],
+      "after_unmount": [
+        "0x0000",
+        "0x0000"
+      ],
+      "sha256": "6d35d5b7acec523059f4a314ce31eca0ddf1758abdeb012d2e8571b23475bc69",
+      "witness": "W12-O",
+      "chkdsk_exit": 0
+    },
+    {
+      "input": [
+        "0x1000",
+        "0x1000"
+      ],
+      "after_unmount": [
+        "0x1000",
+        "0x1000"
+      ],
+      "sha256": "856563712c779c9eaec81aaf5a9a609a5d6839e4d1f514f0ffd867c0d529009e",
+      "witness": "W12-P",
+      "chkdsk_exit": 0
+    },
+    {
+      "input": [
+        "0x1048",
+        "0x1048"
+      ],
+      "after_unmount": [
+        "0x1000",
+        "0x1000"
+      ],
+      "sha256": "c2fd3d932cee00af7e25e430bcdc0e23654724b1c157626c70115b7c3b05fdf9",
+      "witness": "W12-Q",
+      "chkdsk_exit": 0
+    },
+    {
+      "input": [
+        "0x0041",
+        "0x0041"
+      ],
+      "after_unmount": [
+        "0x0101",
+        "0x0101"
+      ],
+      "sha256": "2b77dc6d4ab70a62128284e9af63ea6b56a66bbf3afba39b516fd61ab1d3cb04",
+      "witness": "W12-R",
+      "chkdsk_exit": 0
+    }
+  ],
+  "native_writable_with_change_journal": [
+    {
+      "input": [
+        "0x0000",
+        "0x0000"
+      ],
+      "after_unmount": [
+        "0x0000",
+        "0x0000"
+      ],
+      "sha256": "4c88a629d26afbcd2900e62e962b0ad5e88873b7ec166a945189fda77701f8e5",
+      "witness": "W12-M",
+      "chkdsk_exit": 0
+    },
+    {
+      "input": [
+        "0x0008",
+        "0x0008"
+      ],
+      "after_unmount": [
+        "0x0000",
+        "0x0000"
+      ],
+      "sha256": "c50c8398f4e62479174bd7c1c2b0f3c488d046f507bc0148c2fda8a67b2bd7ee",
+      "witness": "W12-N",
+      "chkdsk_exit": 0
+    },
+    {
+      "input": [
+        "0x1000",
+        "0x1000"
+      ],
+      "after_unmount": [
+        "0x1000",
+        "0x1000"
+      ],
+      "sha256": "0d14fd167c8d0f85ef6963d475aa52b582c0ef7bb2b79ada8bb60b1fed999be3",
+      "witness": "W12-O",
+      "chkdsk_exit": 0
+    }
+  ],
+  "readonly_windows_checks_after_slate": [
+    {
+      "input": "0008.img",
+      "output_flags": [
+        "0x0000",
+        "0x0000"
+      ],
+      "sha256": "dcf69bf9e164865191be857b7aea371df0b12a1804f68d943cb2c43d48790c74",
+      "chkdsk_exit": 0,
+      "readonly_hashes_verified": true
+    },
+    {
+      "input": "0040.img",
+      "output_flags": [
+        "0x0000",
+        "0x0000"
+      ],
+      "sha256": "dcf69bf9e164865191be857b7aea371df0b12a1804f68d943cb2c43d48790c74",
+      "chkdsk_exit": 0,
+      "readonly_hashes_verified": true
+    },
+    {
+      "input": "1000.img",
+      "output_flags": [
+        "0x1000",
+        "0x1000"
+      ],
+      "sha256": "708ab90f2b5445f8df2e8ac51d6a7192592bae87aced80fd3d83717b40cfddbe",
+      "chkdsk_exit": 0,
+      "readonly_hashes_verified": true
+    },
+    {
+      "input": "1048.img",
+      "output_flags": [
+        "0x1000",
+        "0x1000"
+      ],
+      "sha256": "708ab90f2b5445f8df2e8ac51d6a7192592bae87aced80fd3d83717b40cfddbe",
+      "chkdsk_exit": 0,
+      "readonly_hashes_verified": true
+    },
+    {
+      "input": "populated/0008.img",
+      "output_flags": [
+        "0x0000",
+        "0x0000"
+      ],
+      "sha256": "187fe572d47ff821534bae74e4b80f3dc209fe25bb590d70068a80beef9fa54c",
+      "chkdsk_exit": 0,
+      "readonly_hashes_verified": true
+    },
+    {
+      "input": "populated/1000.img",
+      "output_flags": [
+        "0x1000",
+        "0x1000"
+      ],
+      "sha256": "b439f03664f5041eaa7d438dd1881e2425246f77dbcd5596229bff50adf8f086",
+      "chkdsk_exit": 0,
+      "readonly_hashes_verified": true
+    }
+  ],
+  "linux_tests": {
+    "core": {
+      "passed": 177,
+      "ignored": 4
+    },
+    "tools": {
+      "passed": 194,
+      "ignored": 131
+    },
+    "nt4": {
+      "passed": 1,
+      "ignored": 0
+    },
+    "legacy": {
+      "passed": 1,
+      "ignored": 0
+    },
+    "writer": {
+      "passed": 1,
+      "ignored": 0
+    },
+    "refusal": {
+      "passed": 1,
+      "ignored": 0
+    }
+  },
+  "additional_dirty_nt4_crash_and_suppression_resume": "passed",
+  "tracked_quota_and_suppressed_logs": {
+    "input_flags": "0x1049",
+    "copy_result_flags": [
+      4097,
+      4097
+    ],
+    "quota_before": "0x0031",
+    "quota_after": "0x231",
+    "old_history_hole_bytes": 8192,
+    "retained_preallocation_bytes": 253952,
+    "logs": {
+      "empty-log-src.img": null,
+      "empty-log-result.img": null,
+      "1000.img": [
+        "$Config"
+      ],
+      "final-5.img": [
+        "$Config"
+      ],
+      "existing_before": "native_log_present=1 native_log_reset=0 native_log_unusable=0 native_log_discarded=0",
+      "existing_after": "native_log_present=1 native_log_reset=1 native_log_unusable=0 native_log_discarded=0"
+    },
+    "sha256_source": "515c3f5c5e63900f96facdcabb6e3b763734378f9dbea6cb361b89c320cd8649",
+    "sha256_result": "e7d63205c5997c388f6cfb926f524fb7840d9b03e7710241561edc817987d75e"
+  },
+  "flag_policy_cases": 65536,
+  "earlier_windows_case": "An allocated prefix in retired USN history failed the first read-only Windows check. Freeing the retired prefix and preserving the preallocated tail passed.",
+  "limits": "Windows guest checks used disposable images. Slate handles the NT4 and crash markers during offline structural repair. Ordinary USN event generation is tracked separately in W09."
+}

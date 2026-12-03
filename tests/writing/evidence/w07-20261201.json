@@ -1,0 +1,176 @@
+{
+  "behavior": "W07 • File table split across records",
+  "date": "2026-12-01",
+  "implementation_percent": 100,
+  "scope": "Growth of an admitted split $MFT beyond the former 16 transaction records or 16 KiB of mapping pairs. The bootstrap attribute-list limit is 8 KiB.",
+  "fixtures": {
+    "wide.img": {
+      "file": "wide.img",
+      "record_bytes": 1024,
+      "cluster_bytes": 4096,
+      "extension_records": 24,
+      "data_runs": 5353,
+      "physical_mapping_pair_bytes": 21436,
+      "attribute_list_bytes": 896,
+      "initialized_records": 21436
+    },
+    "resident/wide.img": {
+      "file": "wide.img",
+      "record_bytes": 1024,
+      "cluster_bytes": 1024,
+      "extension_records": 25,
+      "data_runs": 5353,
+      "physical_mapping_pair_bytes": 21436,
+      "attribute_list_bytes": 896,
+      "initialized_records": 5379
+    },
+    "final-host.img": {
+      "file": "final-host.img",
+      "record_bytes": 1024,
+      "cluster_bytes": 4096,
+      "extension_records": 25,
+      "data_runs": 5354,
+      "physical_mapping_pair_bytes": 21440,
+      "attribute_list_bytes": 928,
+      "initialized_records": 21504
+    },
+    "final-resident.img": {
+      "file": "final-resident.img",
+      "record_bytes": 1024,
+      "cluster_bytes": 1024,
+      "extension_records": 26,
+      "data_runs": 5354,
+      "physical_mapping_pair_bytes": 21441,
+      "attribute_list_bytes": 928,
+      "initialized_records": 5504
+    },
+    "mounted-final.img": {
+      "file": "mounted-final.img",
+      "record_bytes": 1024,
+      "cluster_bytes": 4096,
+      "extension_records": 25,
+      "data_runs": 5354,
+      "physical_mapping_pair_bytes": 21442,
+      "attribute_list_bytes": 928,
+      "initialized_records": 24128
+    },
+    "near-limit/wide.img": {
+      "file": "wide.img",
+      "record_bytes": 1024,
+      "cluster_bytes": 4096,
+      "extension_records": 251,
+      "data_runs": 6225,
+      "physical_mapping_pair_bytes": 25149,
+      "attribute_list_bytes": 8160,
+      "initialized_records": 24924
+    },
+    "near-limit/grown.img": {
+      "file": "grown.img",
+      "record_bytes": 1024,
+      "cluster_bytes": 4096,
+      "extension_records": 252,
+      "data_runs": 6226,
+      "physical_mapping_pair_bytes": 25153,
+      "attribute_list_bytes": 8192,
+      "initialized_records": 25024
+    }
+  },
+  "fixture_generators": [
+    "/home/x/Documents/Codex/w07-20261201/wide.py",
+    "/home/x/Documents/Codex/w07-20261201/resident/wide.py",
+    "/home/x/Documents/Codex/w07-20261201/near-limit/wide.py"
+  ],
+  "linux_guest": {
+    "kernel": "7.0.0-43-generic",
+    "module_sha256": "c6b134e938a24523053aae1dca229def115b2cf449823b6d4a8c98489b40d886",
+    "created_files": 23040,
+    "contents_read_after_remount": 23040,
+    "unmount": "passed",
+    "log": "/home/x/Documents/Codex/w07-20261201/guest.log"
+  },
+  "regressions": {
+    "cases": [
+      "grow, reopen, and create",
+      "refuse a failed staging write and preserve the original map",
+      "refuse a failed staging flush and preserve the original map"
+    ],
+    "variants": [
+      "nonresident MFT bitmap",
+      "resident MFT bitmap in a separate record",
+      "attribute list grown from 8,160 to 8,192 bytes"
+    ],
+    "logs": [
+      "/home/x/Documents/Codex/w07-20261201/final-wide.log",
+      "/home/x/Documents/Codex/w07-20261201/final-resident.log",
+      "/home/x/Documents/Codex/w07-20261201/final-limit.log"
+    ],
+    "core_and_kernel_adapter_suites": [
+      "ok. 177 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 1.43s",
+      "ok. 181 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 1.11s"
+    ]
+  },
+  "windows": {
+    "environment": "Windows 11 PE, read-only CHKDSK",
+    "results": [
+      {
+        "path": "/home/x/Documents/Codex/w07-20261201/wide.img",
+        "sha256": "21ec3efb8963a74916abfc56bf59c9d7f9c23fd550826f5de4a6854b4752e50b",
+        "exit": 0,
+        "source_unchanged": true,
+        "container_unchanged": true
+      },
+      {
+        "path": "/home/x/Documents/Codex/w07-20261201/resident/wide.img",
+        "sha256": "e12255eef6eb731d03530a42146b6f5ddd3a73616d67a6c07a9108ae53c53b8b",
+        "exit": 0,
+        "source_unchanged": true,
+        "container_unchanged": true
+      },
+      {
+        "path": "/home/x/Documents/Codex/w07-20261201/final-host.img",
+        "sha256": "40edad255bc015967ebf86db2669d026d163e34372f68213cc1597389ca85d42",
+        "exit": 0,
+        "source_unchanged": true,
+        "container_unchanged": true
+      },
+      {
+        "path": "/home/x/Documents/Codex/w07-20261201/final-resident.img",
+        "sha256": "8eea05d1def691ef5e6ef15346162d44739cf0087d0348efde8047998c2d370c",
+        "exit": 0,
+        "source_unchanged": true,
+        "container_unchanged": true
+      },
+      {
+        "path": "/home/x/Documents/Codex/w07-20261201/mounted-final.img",
+        "sha256": "11d9086a9268131c427a4dabc8b760e309e50e859350f04e970059cd7e302ca9",
+        "exit": 0,
+        "source_unchanged": true,
+        "container_unchanged": true
+      },
+      {
+        "path": "/home/x/Documents/Codex/w07-20261201/near-limit/wide.img",
+        "sha256": "0544bc05c5485d9626484afc8d1974ef5a222e19d476810ffb36caaf9f451491",
+        "exit": 0,
+        "source_unchanged": true,
+        "container_unchanged": true
+      },
+      {
+        "path": "/home/x/Documents/Codex/w07-20261201/near-limit/grown.img",
+        "sha256": "64b5b2c57e0fb711c50eb77b48b02c8a29b30bc43a3b41560b991bb0336487b1",
+        "exit": 0,
+        "source_unchanged": true,
+        "container_unchanged": true
+      }
+    ],
+    "final_logs": [
+      "/home/x/Documents/Codex/w07-20261201/windows-final/windows.log",
+      "/home/x/Documents/Codex/w07-20261201/windows-limit/windows.log"
+    ]
+  },
+  "earlier_verification": [
+    "15 extension records, seven outside records 16–23, with 4,489 extents. A scripted 200-segment table had a 6.5 KiB nonresident attribute list. Both allowed 3,000 new files in a guest.",
+    "Earlier saturated-table guest created 24,600 files. Windows and Slate both listed 35,851 entries, and Windows CHKDSK passed. A Windows-rearranged table also passed after further growth.",
+    "A metadata-only 931 GiB volume with 961,024 slots was mounted writable, walked twice (397,524 entries), and passed a 6,000-file create/delete cycle and the Slate checker."
+  ],
+  "verification_limit": "No new Windows check of the 931 GiB metadata-only copy."
+}

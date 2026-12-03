@@ -383,6 +383,9 @@ impl<'s> Tx<'s> {
             if entry.kind == 0x20 || reference_sequence(entry.file_reference) == 0 {
                 return Err(Error::InvalidAttributeList);
             }
+            if entry.kind == ATTR_DATA && !entry.name_utf16le.is_empty() {
+                self.load_upcase(volume)?;
+            }
             let slot = self.load_record(volume, entry.file_reference)?;
             let record = MftRecord::from_decoded(self.record(slot))?;
             if slot != base && record.base_file_reference()? != reference {
@@ -407,7 +410,8 @@ impl<'s> Tx<'s> {
                 }
                 let at = a.record_offset();
                 let n = record_edit::attr_len(self.record(slot), at)?;
-                record_edit::merge_attribute(image, &self.record(slot)[at..at + n])?;
+                let table = self.upcase_loaded.then_some(&*self.upcase);
+                record_edit::merge_attribute_ordered(image, &self.record(slot)[at..at + n], table)?;
                 seen[slot] |= 1u128 << index;
                 found = true;
             }
@@ -838,6 +842,9 @@ impl<'s> Tx<'s> {
         list_len: &mut usize,
         reach: u64,
     ) -> Result<()> {
+        if record_edit::attr_kind(attr, 0)? == ATTR_DATA && !record_edit::attr_name(attr, 0)?.is_empty() {
+            self.load_upcase(volume)?;
+        }
         let mut target = None;
         for slot in 0..MAX_RECORDS {
             if slot != base && (!used[slot] || self.record_number(slot) >= reach) {
@@ -845,7 +852,10 @@ impl<'s> Tx<'s> {
             }
             // A record can contain multiple segments, but our editor deliberately
             // keeps one segment per type/name in each published record.
-            match record_edit::insert(self.record_mut(slot), attr) {
+            let table = self.upcase_loaded.then_some(&*self.upcase);
+            let placement = record_edit::insertion_offset(self.record(slot), attr, table)
+                .and_then(|at| record_edit::insert_at(self.record_mut(slot), attr, at));
+            match placement {
                 Ok(at) => {
                     target = Some((slot, at));
                     break;

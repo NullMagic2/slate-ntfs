@@ -34,7 +34,7 @@ entry=$(awk -F '|' -v p="$profile" '$2 == p { print; count++ } END { if (count !
     echo "Unknown package profile: $profile" >&2; exit 1;
 }
 IFS='|' read -r _ _ label os_id os_version headers min_libc <<< "$entry"
-version=${SLATE_PACKAGE_VERSION:-"0.7.9~$profile"}
+version=${SLATE_PACKAGE_VERSION:-"0.8.0~$profile"}
 dpkg --validate-version "$version"
 prebuilt_library=0
 [[ "$profile" != ubuntu26.04 ]] || prebuilt_library=1
@@ -53,7 +53,7 @@ mkdir -p "$source_tree/src/tools"
 tar -C "$repo/src/tools" --exclude=target --exclude=__pycache__ -cf - . | \
     tar -C "$source_tree/src/tools" -xf -
 cp "$repo/kernel/Makefile" "$repo/kernel/vfs_bridge.c" \
-    "$repo/kernel/scan_snapshot.c" "$repo/kernel/scan_snapshot.h" \
+    "$repo/kernel/efs.c" "$repo/kernel/scan_snapshot.c" "$repo/kernel/scan_snapshot.h" \
     "$repo/kernel/core_fingerprint.sh" \
     "$repo/kernel/freestanding.rs" "$repo/kernel/ntfs_parser.rs" \
     "$repo/kernel/writer.rs" "$source_tree/kernel/"
@@ -119,7 +119,7 @@ if (( prebuilt_library )); then
 fi
 
 package="$stage/package"
-module_source="$package/usr/src/slate-ntfs-0.7.9"
+module_source="$package/usr/src/slate-ntfs-0.8.0"
 mkdir -p "$package/DEBIAN" "$(dirname "$module_source")" \
     "$package/usr/bin" "$package/usr/sbin" \
     "$package/usr/lib/slate-ntfs" \
@@ -133,6 +133,7 @@ cp -a "$source_tree" "$module_source"
 for tool in ntfs-inspect ntfs-checkfs ntfs-bitlocker; do
     install -m 0755 "$CARGO_TARGET_DIR/$target/release/$tool" "$package/usr/bin/$tool"
 done
+install -m 0755 "$repo/src/tools/ntfs-efs" "$package/usr/bin/ntfs-efs"
 for tool in ntfs-chkdsk; do
     install -m 0755 "$CARGO_TARGET_DIR/$target/release/$tool" "$package/usr/sbin/$tool"
 done
@@ -167,7 +168,7 @@ libdir=/usr/lib/$triplet
 includedir=/usr/include
 Name: ntfs_utils
 Description: Slate NTFS device and administration API
-Version: 0.7.9
+Version: 0.8.0
 Libs: -L\${libdir} -lntfs_utils
 Cflags: -I\${includedir}
 EOF
@@ -241,7 +242,7 @@ Section: kernel
 Priority: optional
 Architecture: $arch
 Maintainer: Slate NTFS contributors <slate-ntfs@example.invalid>
-Depends: python3, libgtk-3-0t64 | libgtk-3-0, pkexec | policykit-1, acl, udisks2, udev, util-linux, dkms, initramfs-tools, kmod, build-essential, binutils, dwarves, ca-certificates, $headers, libc6 (>= $min_libc), libgcc-s1$rust_dependencies
+Depends: python3, python3-cryptography, libkeyutils1, libgtk-3-0t64 | libgtk-3-0, pkexec | policykit-1, acl, udisks2, udev, util-linux, dkms, initramfs-tools, kmod, build-essential, binutils, dwarves, ca-certificates, $headers, libc6 (>= $min_libc), libgcc-s1$rust_dependencies
 Conflicts: ntfs-3g
 Description: Slate NTFS driver and tools for $label
  DKMS builds slate-ntfs for the running kernel and future kernel updates.

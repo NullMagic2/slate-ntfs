@@ -6,8 +6,6 @@
 
 //! Narrow C ABI for the shared allocation-free Rust write engine.
 use super::*;
-use core::ffi::{c_char, CStr};
-use core::sync::atomic::{AtomicU8, Ordering};
 use format::batch::BATCH_BYTES;
 use format::identity::MappedCaller;
 use format::resident_writer::{WriteIo, Writer, JOURNAL_MAP_WORDS, METADATA_SCRATCH_BYTES};
@@ -17,6 +15,7 @@ unsafe extern "C" {
     fn ntfs_rs_change_ranges(context: *mut c_void, count: usize) -> *mut format::change_journal::ChangedRange;
     fn ntfs_rs_change_status(context: *mut c_void, reference: u64, update: bool, reasons: *mut u32) -> bool;
     fn ntfs_rs_change_time() -> u64;
+    fn ntfs_rs_write_failure(context: *mut c_void, reason: *const u8, length: usize);
     fn ntfs_rs_mount_refusal(context: *mut c_void, reason: *const u8, length: usize);
     fn ntfs_rs_write_data_at(context: *mut c_void, at: u64, data: *const u8, len: usize) -> c_int;
     fn ntfs_rs_hold_at(context: *mut c_void, at: u64, data: *const u8, len: usize, first: c_int) -> c_int;
@@ -30,6 +29,10 @@ struct WritableDevice {
     flush: FlushCallback,
 }
 impl ReadAt for WritableDevice {
+    fn unwrap_efs_algorithm(&mut self, hash: &[u8], wrapped: &[u8], key: &mut [u8; format::efs::KEY_BYTES]) -> u32 {
+        self.read.unwrap_efs_algorithm(hash, wrapped, key)
+    }
+
     fn read_exact_at(&mut self, at: u64, bytes: &mut [u8]) -> Result<()> {
         self.read.read_exact_at(at, bytes)
     }
@@ -49,6 +52,13 @@ impl ReadAt for WritableDevice {
     }
 }
 impl WriteIo for WritableDevice {
+    #[cfg(not(test))]
+    fn wrap_new_efs(&mut self, guid: &mut [u8; format::efs::GUID_BYTES], hash: &mut [u8; format::efs::FINGERPRINT], out: &mut [u8]) -> Result<usize> {
+        extern "C" { fn ntfs_rs_efs_wrap(id: *mut u8, hash: *mut u8, wrapped: *mut u8, capacity: usize) -> i32; }
+        // SAFETY: the synchronous callback receives the exact GUID, hash and RSA output spans.
+        let size = unsafe { ntfs_rs_efs_wrap(guid.as_mut_ptr(), hash.as_mut_ptr(), out.as_mut_ptr(), out.len()) };
+        usize::try_from(size).map_err(|_| Error::NotPermitted)
+    }
     fn change_ranges(&mut self, count: usize) -> Result<&mut [format::change_journal::ChangedRange]> {
         if count == 0 {
             return Ok(&mut []);
@@ -118,48 +128,41 @@ fn device(context: *mut c_void, read: ReadCallback, write: WriteCallback, flush:
     WritableDevice { read: Device { context, callback: read }, write, flush }
 }
 
+/// Report a session-ending engine error to C and translate it to EIO.
+/// Clean refusals (!writer.failed()) keep their specific errno and leave
+/// the write session healthy, including pre-write read Error::Io failures.
+fn write_result(context: *mut c_void, writer: &Writer, error: Error) -> c_int {
+    if !writer.failed() {
+        return super::ffi_error(error);
+    }
+    let reason = match error {
+        Error::Truncated => "Truncated",
+        Error::InvalidBoot => "InvalidBoot",
+        Error::InvalidGeometry => "InvalidGeometry",
+        Error::InvalidFixup => "InvalidFixup",
+        Error::InvalidRecord => "InvalidRecord",
+        Error::InvalidAttribute => "InvalidAttribute",
+        Error::InvalidAttributeList => "InvalidAttributeList",
+        Error::InvalidRunlist => "InvalidRunlist",
+        Error::InvalidSecurity => "InvalidSecurity",
+        Error::InvalidLog => "InvalidLog",
+        Error::InvalidIndex => "InvalidIndex",
+        Error::AccessDenied => "AccessDenied",
+        Error::Overflow => "Overflow",
+        Error::Io => "Io",
+        Error::Unsupported => "Unsupported",
+        Error::NoSpace => "NoSpace",
+        Error::Exists => "Exists",
+        Error::NotFound => "NotFound",
+        Error::NotPermitted => "NotPermitted",
+        Error::NotEmpty => "NotEmpty",
+    };
+    // C poisons the mount and logs the engine error while the lock is held.
+    unsafe { ntfs_rs_write_failure(context, reason.as_ptr(), reason.len()) };
+    super::ffi_error(Error::Io)
+}
+
 /// Leave the idle clean state before an operation that may change the volume.
-/// Returns 0, or a negative errno when the dirty marker cannot be published.
-/// The engine error behind the most recent refusal, kept so that the log can
-/// name what ended a write session: errno alone folds most causes into EINVAL.
-static LAST_REFUSAL: AtomicU8 = AtomicU8::new(NO_REFUSAL);
-const NO_REFUSAL: u8 = u8::MAX;
-
-fn ffi_error(error: Error) -> c_int {
-    LAST_REFUSAL.store(error as u8, Ordering::Relaxed);
-    super::ffi_error(error)
-}
-
-/// Name of the engine error recorded since the previous call, as a C string.
-#[no_mangle]
-pub extern "C" fn ntfs_rs_writer_last_refusal() -> *const c_char {
-    // In the declaration order of `Error`.
-    const NAMES: [&CStr; 20] = [
-        c"Truncated",
-        c"InvalidBoot",
-        c"InvalidGeometry",
-        c"InvalidFixup",
-        c"InvalidRecord",
-        c"InvalidAttribute",
-        c"InvalidAttributeList",
-        c"InvalidRunlist",
-        c"InvalidSecurity",
-        c"InvalidLog",
-        c"InvalidIndex",
-        c"AccessDenied",
-        c"Overflow",
-        c"Io",
-        c"Unsupported",
-        c"NoSpace",
-        c"Exists",
-        c"NotFound",
-        c"NotPermitted",
-        c"NotEmpty",
-    ];
-    let code = LAST_REFUSAL.swap(NO_REFUSAL, Ordering::Relaxed);
-    NAMES.get(usize::from(code)).copied().unwrap_or(c"no engine error").as_ptr()
-}
-
 fn resume(
     writer: &mut Writer,
     context: *mut c_void,
@@ -168,7 +171,8 @@ fn resume(
     flush: FlushCallback,
     scratch: &mut [u8],
 ) -> c_int {
-    writer.resume(&mut device(context, read, write, flush), scratch).map_or_else(ffi_error, |()| 0)
+    writer.resume(&mut device(context, read, write, flush), scratch)
+        .map_or_else(|error| write_result(context, writer, error), |()| 0)
 }
 
 /// Borrow a C byte range; a null pointer is only valid for length zero.
@@ -256,7 +260,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_init(
         // SAFETY: C lends JOURNAL_MAP_WORDS aligned words until after the
         // writer is finished, and nothing else uses them meanwhile.
         writer.attach_journal_map(unsafe { core::slice::from_raw_parts_mut(journal_map, JOURNAL_MAP_WORDS) });
-        writer.prepare_in(&mut io, BootSector::parse(boot)?, scratch, |reason| {
+        let admission = writer.prepare_mount(&mut io, BootSector::parse(boot)?, scratch, |reason| {
             // Static strings; C consumes the bounded bytes synchronously.
             unsafe { ntfs_rs_mount_refusal(context, reason.as_ptr(), reason.len()) };
         })?;
@@ -264,9 +268,17 @@ pub unsafe extern "C" fn ntfs_rs_writer_init(
         // SAFETY: mount owns this arena until after the writer is finished.
         let arena = unsafe { core::slice::from_raw_parts_mut(arena, BATCH_BYTES) };
         writer.attach_batch(arena)?;
-        writer.initialize(&mut io, scratch)
+        Ok(admission)
     })();
-    result.map_or_else(ffi_error, |_| 0)
+    let admission = match result {
+        Ok(admission) => admission,
+        Err(error) => return super::ffi_error(error),
+    };
+    // SAFETY: this call initialized the writer storage before preparing it.
+    let writer = unsafe { &mut *state };
+    writer
+        .initialize_mount(&mut io, admission, scratch)
+        .map_or_else(|error| write_result(context, writer, error), |()| 0)
 }
 
 /// Work the periodic drain still owes the device: pending structures, user
@@ -310,7 +322,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_drain(
     }
     let mut io = device(context, read, write, flush);
     (if checkpoint != 0 { writer.checkpoint(&mut io, scratch) } else { writer.drain(&mut io, scratch) })
-        .map_or_else(ffi_error, |_| 0)
+        .map_or_else(|error| write_result(context, writer, error), |_| 0)
 }
 
 /// Net clusters this session's transactions have allocated; see
@@ -344,7 +356,8 @@ pub unsafe extern "C" fn ntfs_rs_writer_make_room(
     if writer.parked() {
         return 0;
     }
-    writer.make_room(&mut device(context, read, write, flush), scratch).map_or_else(ffi_error, |_| 0)
+    writer.make_room(&mut device(context, read, write, flush), scratch)
+        .map_or_else(|error| write_result(context, writer, error), |_| 0)
 }
 
 #[no_mangle]
@@ -372,7 +385,8 @@ pub unsafe extern "C" fn ntfs_rs_writer_write(
     }
     let data = unsafe { core::slice::from_raw_parts(data, length) };
     let mut io = WritableDevice { read: Device { context, callback: read }, write, flush };
-    writer.write(&mut io, reference, offset, data, scratch).map_or_else(ffi_error, |_| 0)
+    writer.write(&mut io, reference, offset, data, scratch)
+        .map_or_else(|error| write_result(context, writer, error), |_| 0)
 }
 
 /// Same exclusive state, callback and scratch lifetimes as writer_write.
@@ -398,7 +412,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_resize(
         return status;
     }
     let mut io = WritableDevice { read: Device { context, callback: read }, write, flush };
-    writer.resize(&mut io, reference, size, scratch).map_or_else(ffi_error, |_| 0)
+    writer.resize(&mut io, reference, size, scratch).map_or_else(|error| write_result(context, writer, error), |_| 0)
 }
 
 #[no_mangle]
@@ -424,16 +438,23 @@ pub unsafe extern "C" fn ntfs_rs_writer_trim(
     let writer = unsafe { &mut *state };
     let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, METADATA_SCRATCH_BYTES) };
     let mut io = device(context, read, write, flush);
+    let mut close_error = None;
     if close_usn {
         if let Err(err) = writer.close_changes(&mut io, reference, scratch) {
-            return ffi_error(err);
+            if writer.failed() {
+                return write_result(context, writer, err);
+            }
+            close_error = Some(err);
         }
     }
     // An idle session already has a durable checkpoint and nothing to write.
     if writer.parked() {
-        return 0;
+        return close_error.map_or(0, |err| write_result(context, writer, err));
     }
-    writer.trim(&mut device(context, read, write, flush), reference, scratch).map_or_else(ffi_error, |_| 0)
+    match writer.trim(&mut device(context, read, write, flush), reference, scratch) {
+        Ok(()) => close_error.map_or(0, |err| write_result(context, writer, err)),
+        Err(error) => write_result(context, writer, error),
+    }
 }
 
 /// Rename or move one name. C holds both directory locks, the inode locks
@@ -459,7 +480,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_finish(
         return 0;
     }
     let mut io = WritableDevice { read: Device { context, callback: read }, write, flush };
-    writer.finish(&mut io, scratch).map_or_else(ffi_error, |_| 0)
+    writer.finish(&mut io, scratch).map_or_else(|error| write_result(context, writer, error), |_| 0)
 }
 
 /// Rename/move one name. target is 0 (destination absent), 1 (replace
@@ -512,7 +533,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_rename(
     let mut edits = [format::ea::Edit { name: &[], value: None, flags: 0 }; 16];
     let count = match packed_eas(eas, &mut edits) {
         Ok(n) => n,
-        Err(error) => return ffi_error(error),
+        Err(error) => return super::ffi_error(error),
     };
     if matches!(target, 3 | 4) {
         if mapping.is_null() || sd_len > format::security::MAX_STORED_DESCRIPTOR || linux_compatibility == 0 {
@@ -534,7 +555,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_rename(
         })();
         match result {
             Ok(n) => descriptor_len = n,
-            Err(e) => return ffi_error(e),
+            Err(e) => return super::ffi_error(e),
         }
     }
     let target = match target {
@@ -576,7 +597,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_rename(
             unsafe { outcome.write(code) };
             0
         }
-        Err(error) => ffi_error(error),
+        Err(error) => write_result(context, writer, error),
     }
 }
 
@@ -646,7 +667,8 @@ pub unsafe extern "C" fn ntfs_rs_writer_set_security(
     }
     let descriptor = unsafe { core::slice::from_raw_parts(descriptor, length) };
     let mut io = WritableDevice { read: Device { context, callback: read }, write, flush };
-    writer.set_security(&mut io, reference, descriptor, &policy, scratch).map_or_else(ffi_error, |_| 0)
+    writer.set_security(&mut io, reference, descriptor, &policy, scratch)
+        .map_or_else(|error| write_result(context, writer, error), |_| 0)
 }
 
 /// Linux chown: replace owner (uid != u32::MAX) and/or group (gid !=
@@ -695,7 +717,8 @@ pub unsafe extern "C" fn ntfs_rs_writer_chown(
         return status;
     }
     let mut io = WritableDevice { read: Device { context, callback: read }, write, flush };
-    writer.set_owner(&mut io, reference, owner, group, &policy, scratch).map_or_else(ffi_error, |_| 0)
+    writer.set_owner(&mut io, reference, owner, group, &policy, scratch)
+        .map_or_else(|error| write_result(context, writer, error), |_| 0)
 }
 
 /// Create a regular file (kind 0), directory (1) or symbolic link (2).
@@ -801,7 +824,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_create(
             unsafe { *result = reference };
             0
         }
-        Err(error) => ffi_error(error),
+        Err(error) => write_result(context, writer, error),
     }
 }
 
@@ -823,7 +846,29 @@ pub unsafe extern "C" fn ntfs_rs_writer_park(
     // SAFETY: C holds the volume transaction lock and owns the scratch.
     let writer = unsafe { &mut *state };
     let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, METADATA_SCRATCH_BYTES) };
-    writer.park(&mut device(context, read, write, flush), scratch).map_or_else(ffi_error, |()| 0)
+    writer.park(&mut device(context, read, write, flush), scratch)
+        .map_or_else(|error| write_result(context, writer, error), |()| 0)
+}
+
+/// Resume a protected remount. Returns 1 on reuse, 0 for full admission, or -errno.
+#[no_mangle]
+pub unsafe extern "C" fn ntfs_rs_writer_resume_mount(
+    state: *mut Writer,
+    context: *mut c_void,
+    read: ReadCallback,
+    write: WriteCallback,
+    flush: FlushCallback,
+    scratch: *mut u8,
+) -> c_int {
+    if state.is_null() || scratch.is_null() {
+        return super::ffi_error(Error::InvalidRecord);
+    }
+    // SAFETY: C owns this writer under the volume lock and retained its device claim.
+    let writer = unsafe { &mut *state };
+    let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, METADATA_SCRATCH_BYTES) };
+    writer
+        .resume_mount(&mut device(context, read, write, flush), scratch)
+        .map_or_else(|error| write_result(context, writer, error), c_int::from)
 }
 
 /// Retain confirmed scan damage through the shared journaled flag publisher.
@@ -839,14 +884,14 @@ pub unsafe extern "C" fn ntfs_rs_writer_require_check(
     expected_serial: u64,
 ) -> c_int {
     if state.is_null() || scratch.is_null() {
-        return ffi_error(Error::InvalidRecord);
+        return super::ffi_error(Error::InvalidRecord);
     }
     // SAFETY: the bridge owns the writer and its full transaction scratch.
     let writer = unsafe { &mut *state };
     let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, METADATA_SCRATCH_BYTES) };
     writer
         .require_offline_check(&mut device(context, read, write, flush), expected_serial, scratch)
-        .map_or_else(ffi_error, c_int::from)
+        .map_or_else(|error| write_result(context, writer, error), c_int::from)
 }
 
 /// A value that advances with every journaled change, and whether the
@@ -888,15 +933,8 @@ pub unsafe extern "C" fn ntfs_rs_writer_reserve(
     let mut io = device(context, read, write, flush);
     match writer.ensure_free_records(&mut io, format::tx::MAX_RECORDS as u64, scratch) {
         Ok(_) => 0,
-        Err(error) => ffi_error(error),
+        Err(error) => write_result(context, writer, error),
     }
-}
-
-/// Whether an earlier error has ended the write session.
-#[no_mangle]
-pub unsafe extern "C" fn ntfs_rs_writer_failed(state: *const Writer) -> c_int {
-    // SAFETY: C holds the volume transaction lock for this read.
-    c_int::from(!state.is_null() && unsafe { &*state }.failed())
 }
 
 /// Remove one name. With orphan set, a last name leaves a marked orphan
@@ -945,7 +983,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_unlink(
             unsafe { outcome.write(code) };
             0
         }
-        Err(error) => ffi_error(error),
+        Err(error) => write_result(context, writer, error),
     }
 }
 
@@ -971,7 +1009,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_reclaim(
         return status;
     }
     let mut io = device(context, read, write, flush);
-    writer.reclaim_orphan(&mut io, reference, scratch).map_or_else(ffi_error, |_| 0)
+    writer.reclaim_orphan(&mut io, reference, scratch).map_or_else(|error| write_result(context, writer, error), |_| 0)
 }
 
 /// One bounded step of ntfs_rs_writer_reclaim, so C can drop its locks
@@ -998,38 +1036,8 @@ pub unsafe extern "C" fn ntfs_rs_writer_reclaim_step(
         return status;
     }
     let mut io = device(context, read, write, flush);
-    writer.reclaim_orphan_step(&mut io, reference, scratch).map_or_else(ffi_error, c_int::from)
-}
-
-/// Crash recovery at writable mount: free every marked orphan.
-#[no_mangle]
-pub unsafe extern "C" fn ntfs_rs_writer_reclaim_orphans(
-    state: *mut Writer,
-    context: *mut c_void,
-    read: ReadCallback,
-    write: WriteCallback,
-    flush: FlushCallback,
-    scratch: *mut u8,
-    count: *mut u64,
-) -> c_int {
-    if state.is_null() || scratch.is_null() || count.is_null() {
-        return -22;
-    }
-    // SAFETY: C calls this once after initialization, before publishing root.
-    let writer = unsafe { &mut *state };
-    let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, METADATA_SCRATCH_BYTES) };
-    let status = resume(writer, context, read, write, flush, &mut scratch[..]);
-    if status != 0 {
-        return status;
-    }
-    let mut io = device(context, read, write, flush);
-    match writer.reclaim_orphans(&mut io, scratch) {
-        Ok(n) => {
-            unsafe { count.write(n) };
-            0
-        }
-        Err(error) => ffi_error(error),
-    }
+    writer.reclaim_orphan_step(&mut io, reference, scratch)
+        .map_or_else(|error| write_result(context, writer, error), c_int::from)
 }
 
 /// Set (or with remove delete) one EA; flags holds XATTR_CREATE (1) /
@@ -1077,9 +1085,8 @@ pub unsafe extern "C" fn ntfs_rs_writer_set_ea(
     let mode = (mode != u32::MAX).then_some(mode);
     match writer.edit_eas(&mut io, reference, &[edit], mode, scratch) {
         Ok(()) => 0,
-        Err(Error::NotFound) => -61, // ENODATA
-        Err(Error::NoSpace) => -28,
-        Err(error) => ffi_error(error),
+        Err(Error::NotFound) if !writer.failed() => -61, // ENODATA
+        Err(error) => write_result(context, writer, error),
     }
 }
 
@@ -1106,7 +1113,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_repair_ea(
     }
     writer
         .repair_ea_summary(&mut device(context, read, write, flush), reference, scratch)
-        .map_or_else(ffi_error, i32::from)
+        .map_or_else(|error| write_result(context, writer, error), i32::from)
 }
 
 /// Recompute a derived EA summary for the current MFT sequence of a numbered
@@ -1132,7 +1139,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_repair_ea_number(
     }
     writer
         .repair_ea_summary_number(&mut device(context, read, write, flush), number, scratch)
-        .map_or_else(ffi_error, i32::from)
+        .map_or_else(|error| write_result(context, writer, error), i32::from)
 }
 
 /// Mounted allocation repair while the C bridge owns the freeze.
@@ -1157,7 +1164,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_repair_allocation_sector(
     }
     writer
         .repair_allocation_sector(&mut device(context, read, write, flush), logical, scratch)
-        .map_or_else(ffi_error, i32::from)
+        .map_or_else(|error| write_result(context, writer, error), i32::from)
 }
 
 /// Mounted allocation/cross-link repair while the C bridge owns the freeze.
@@ -1182,7 +1189,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_repair_data(
     }
     writer
         .repair_data(&mut device(context, read, write, flush), reference, scratch)
-        .map_or_else(ffi_error, |flags| flags as c_int)
+        .map_or_else(|error| write_result(context, writer, error), |flags| flags as c_int)
 }
 
 /// Update $STANDARD_INFORMATION: bit i of valid selects times[i]
@@ -1221,7 +1228,8 @@ pub unsafe extern "C" fn ntfs_rs_writer_set_times(
     }
     let mut io = device(context, read, write, flush);
     let attributes = (attribute_mask != 0).then_some((attribute_mask, attributes));
-    writer.set_std_info(&mut io, reference, selected, attributes, scratch).map_or_else(ffi_error, |_| 0)
+    writer.set_std_info(&mut io, reference, selected, attributes, scratch)
+        .map_or_else(|error| write_result(context, writer, error), |_| 0)
 }
 
 /// C serializes this operation and checks ownership plus native WRITE_DAC.
@@ -1246,7 +1254,8 @@ pub unsafe extern "C" fn ntfs_rs_writer_mode(
         return status;
     }
     let mut io = WritableDevice { read: Device { context, callback: read }, write, flush };
-    writer.set_unix_mode(&mut io, reference, mode, scratch).map_or_else(ffi_error, |_| 0)
+    writer.set_unix_mode(&mut io, reference, mode, scratch)
+        .map_or_else(|error| write_result(context, writer, error), |_| 0)
 }
 
 #[no_mangle]
@@ -1278,7 +1287,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_link(
         .with_compatibility(linux_compatibility != 0, |writer| {
             writer.hard_link(&mut io, reference, parent, name, scratch)
         })
-        .map_or_else(ffi_error, |_| 0)
+        .map_or_else(|error| write_result(context, writer, error), |_| 0)
 }
 
 /// Allocation/range operations; the returned size is published by the VFS.
@@ -1312,7 +1321,7 @@ pub unsafe extern "C" fn ntfs_rs_writer_allocate(
             }
             0
         }
-        Err(error) => ffi_error(error),
+        Err(error) => write_result(context, writer, error),
     }
 }
 
@@ -1355,5 +1364,28 @@ pub unsafe extern "C" fn ntfs_rs_writer_set_label(
         return status;
     }
     let mut io = device(context, read, write, flush);
-    writer.set_volume_label(&mut io, &units[..count], scratch).map_or_else(ffi_error, |()| 0)
+    writer.set_volume_label(&mut io, &units[..count], scratch)
+        .map_or_else(|error| write_result(context, writer, error), |()| 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_result_maps_failed_sessions_to_eio_and_preserves_clean_refusals() {
+        let mut writer = Writer::BLANK;
+        let mut dummy = 0u8;
+        let ctx = (&mut dummy as *mut u8).cast();
+
+        writer.set_state_for_test(true, false);
+        assert_eq!(write_result(ctx, &writer, Error::NoSpace), -28);
+        assert_eq!(write_result(ctx, &writer, Error::Unsupported), -95);
+        assert_eq!(write_result(ctx, &writer, Error::Io), -5);
+
+        writer.set_state_for_test(true, true);
+        assert_eq!(write_result(ctx, &writer, Error::NoSpace), -5);
+        assert_eq!(write_result(ctx, &writer, Error::InvalidLog), -5);
+        assert_eq!(write_result(ctx, &writer, Error::Io), -5);
+    }
 }

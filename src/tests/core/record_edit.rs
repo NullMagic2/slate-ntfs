@@ -235,3 +235,16 @@ fn extension_formatter_retains_owner_and_generation_without_zero_sequence() {
     assert_eq!(format_extension(&mut record, number, owner, 0), Err(Error::InvalidRecord));
     assert_eq!(record, before);
 }
+
+#[test]
+fn empty_record_preserves_the_full_addressable_number() {
+    use super::super::mft::{FILE_RECORD_CAPACITY, FILE_REFERENCE_NUMBER_MASK};
+    let mut record = empty();
+    for number in [u64::from(u32::MAX), u64::from(u32::MAX) + 1, FILE_REFERENCE_NUMBER_MASK] {
+        format_empty(&mut record, number).unwrap();
+        assert_eq!(MftRecord::from_decoded(&record).unwrap().physical_record_number().unwrap(), Some(number));
+    }
+    let before = record;
+    assert_eq!(format_empty(&mut record, FILE_RECORD_CAPACITY), Err(Error::InvalidRecord));
+    assert_eq!(record, before);
+}

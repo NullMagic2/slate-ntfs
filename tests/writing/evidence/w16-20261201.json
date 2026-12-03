@@ -1,0 +1,173 @@
+{
+  "date": "2026-12-01",
+  "scope": "W16 rename and hard links",
+  "windows_build": "10.0.26100.9457",
+  "cases": [
+    {
+      "image": "native-final.img.before",
+      "sha256": "c580e35c8b9775c64be96b1c524fa07e9193d2b2720c8bda560ab5f67ef50b57",
+      "chkdsk_exit": 0,
+      "source_hash_unchanged": true,
+      "checked_names_and_payloads": 15,
+      "windows_file_ids": {
+        "\\North\\Original.txt": "0x100000000001d",
+        "\\South\\Other.txt": "0x100000000001e",
+        "\\South\\OtherKeep.txt": "0x100000000001e",
+        "\\South\\alias-01-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-02-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-03-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-04-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-05-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-06-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-07-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-08-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-09-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-10-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-11-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\CASE.txt": "0x100000000001d"
+      },
+      "hard_link_list_count": 13,
+      "case_sensitive_listing_matches": true
+    },
+    {
+      "image": "linux-final.img.before",
+      "sha256": "c580e35c8b9775c64be96b1c524fa07e9193d2b2720c8bda560ab5f67ef50b57",
+      "chkdsk_exit": 0,
+      "source_hash_unchanged": true,
+      "checked_names_and_payloads": 15,
+      "windows_file_ids": {
+        "\\North\\Original.txt": "0x100000000001d",
+        "\\South\\Other.txt": "0x100000000001e",
+        "\\South\\OtherKeep.txt": "0x100000000001e",
+        "\\South\\alias-01-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-02-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-03-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-04-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-05-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-06-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-07-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-08-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-09-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-10-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-11-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\CASE.txt": "0x100000000001d"
+      },
+      "hard_link_list_count": 13,
+      "case_sensitive_listing_matches": true
+    },
+    {
+      "image": "native-final.img",
+      "sha256": "5519e7552d372df2f9c697051f727f67c522ce0a33ed253c849c4f44bd86d9a5",
+      "chkdsk_exit": 0,
+      "source_hash_unchanged": true,
+      "checked_names_and_payloads": 14,
+      "windows_file_ids": {
+        "\\North\\Original.txt": "0x100000000001d",
+        "\\South\\Other.txt": "0x100000000001d",
+        "\\South\\OtherKeep.txt": "0x100000000001e",
+        "\\South\\alias-01-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-02-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-03-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-04-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-05-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-06-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-07-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-08-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-09-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-10-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-11-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d"
+      },
+      "hard_link_list_count": 13,
+      "case_sensitive_listing_matches": true
+    },
+    {
+      "image": "linux-final.img",
+      "sha256": "5519e7552d372df2f9c697051f727f67c522ce0a33ed253c849c4f44bd86d9a5",
+      "chkdsk_exit": 0,
+      "source_hash_unchanged": true,
+      "checked_names_and_payloads": 14,
+      "windows_file_ids": {
+        "\\North\\Original.txt": "0x100000000001d",
+        "\\South\\Other.txt": "0x100000000001d",
+        "\\South\\OtherKeep.txt": "0x100000000001e",
+        "\\South\\alias-01-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-02-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-03-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-04-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-05-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-06-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-07-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-08-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-09-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\North\\alias-10-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d",
+        "\\South\\alias-11-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.txt": "0x100000000001d"
+      },
+      "hard_link_list_count": 13,
+      "case_sensitive_listing_matches": true
+    },
+    {
+      "image": "geometry/imported-root-true-false-moved.img",
+      "sha256": "639c4d33b341ff0acec3c9ee79523c8ffffdfc350cf68dccfa41cc4dec3a1503",
+      "chkdsk_exit": 0,
+      "source_hash_unchanged": true,
+      "moved_directory_found": true,
+      "old_name_absent": true
+    },
+    {
+      "image": "geometry/imported-root-false-false-moved.img",
+      "sha256": "296d81108017c1fbd10de06c29dda29e2bb45b685dbb5fb3165205f1c9e01a9d",
+      "chkdsk_exit": 0,
+      "source_hash_unchanged": true,
+      "moved_directory_found": true,
+      "old_name_absent": true
+    },
+    {
+      "image": "parent-names/imported-root-true-true-moved.img",
+      "sha256": "1bbfcd3f4c1a746f06ee745944b620b0004b8a29a4532cfeec267549aa583fda",
+      "chkdsk_exit": 0,
+      "source_hash_unchanged": true,
+      "moved_directory_found": true,
+      "old_name_absent": true
+    },
+    {
+      "image": "mounted-ntfs.img",
+      "sha256": "dc68b41d0f967cfbde21f6375c0131c2fbb54847211388c01000c0c1206502dc",
+      "linux_mount_mode": "ntfs",
+      "ordinary_unmount": "passed",
+      "windows_file_ids": {
+        "NAME": "0x00000000000000000001000000000022",
+        "alias": "0x00000000000000000001000000000022",
+        "saved": "0x00000000000000000001000000000023"
+      },
+      "windows_file_contents": "matched",
+      "chkdsk_exit": 0,
+      "unchanged_readonly_hashes": true
+    },
+    {
+      "image": "mounted-linux.img",
+      "sha256": "970869722c5e471bc37de14d4fa54c3d73e543270393b4db04482901d3ada327",
+      "linux_mount_mode": "linux",
+      "ordinary_unmount": "passed",
+      "windows_file_ids": {
+        "NAME": "0x00000000000000000001000000000022",
+        "alias": "0x00000000000000000001000000000022",
+        "saved": "0x00000000000000000001000000000023"
+      },
+      "windows_file_contents": "matched",
+      "chkdsk_exit": 0,
+      "unchanged_readonly_hashes": true
+    }
+  ],
+  "host_tests_passed": {
+    "core": 177,
+    "probe-fixed": 181,
+    "hardlinks": 1,
+    "large": 1,
+    "case": 1,
+    "links": 1,
+    "external-name": 1
+  },
+  "regression": "Cross-directory move with an attribute-list ancestor returned Unsupported before the change. Base and extension parent names passed afterwards. Moving an ancestor into its descendant returned InvalidIndex.",
+  "limits": "Disposable virtual volumes and one Windows build. Automatic DOS short-name assignment is evaluated separately under W20.",
+  "mounted_linux": "7.0.0-43-generic, freshly built module. rename, case-only rename, link, exchange, replacement, descendant refusal, stable inode and contents in both compatibility modes."
+}

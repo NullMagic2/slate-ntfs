@@ -1100,6 +1100,7 @@ fn extension_names_and_fresh_index_crashes() {
 /// with a durable drain. Enough names for several crowded batches.
 const ROOM_DRAIN_NAMES: usize = 60;
 const ROOM_DRAIN_ACK_EVERY: usize = 25;
+const ROOM_DRAIN_BATCH_NAMES: usize = 8;
 
 /// Indices of the root folder's names made by the room-drain matrix.
 fn room_drain_names(path: &Path, boot: BootSector) -> Vec<usize> {
@@ -1155,7 +1156,9 @@ fn room_drains_keep_commit_order_durable() {
     // (trace length when acknowledged, names acknowledged by then)
     let mut acknowledgments = Vec::new();
     for index in 0..ROOM_DRAIN_NAMES {
-        if writer.crowded() {
+        // Larger MFT capacity can avoid crowded batches. Explicit drains
+        // still exercise deferred commits between durable acknowledgments.
+        if writer.crowded() || (index > 0 && index % ROOM_DRAIN_BATCH_NAMES == 0) {
             writer.make_room(&mut image, &mut scratch).unwrap();
             room_drains += 1;
             unflushed_seen |= writer.log_unflushed();

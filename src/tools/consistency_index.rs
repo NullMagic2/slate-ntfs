@@ -256,11 +256,11 @@ fn check_entry(entry: Entry, record: Option<&Record>, links: &mut DiskInventory,
             }) {
                 if target > 15
                     && record.canonical.is_some_and(|canonical| {
-                        !super::super::super::recovery_io::duplicated_name_equal(&canonical, &entry.name.duplicate)
+                        !entry.name.duplicate.starts_with(crate::recovery_io::cached_name_fields(&canonical))
                     })
                 {
                     out.report(
-                        "index-duplicate-information",
+                        super::STALE_DIRECTORY_ENTRY,
                         Some(target),
                         format!("parent {owner} index metadata differs from current file metadata"),
                         false,

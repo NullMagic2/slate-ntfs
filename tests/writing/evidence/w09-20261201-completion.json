@@ -1,0 +1,109 @@
+{
+  "matrix": "W09",
+  "date": "2026-12-01",
+  "scope": "Ordinary file changes, final close and modified-range tracking on an active NTFS change journal.",
+  "module_sha256": "0164348401ddd7563890eeddf0408fe90a3ea375e5513e8616a4056ecc30d2e4",
+  "windows": [
+    {
+      "fixture": "range-large",
+      "sha256": "1f52c81d80f0499eb2ec316563f6b0485dfb40de51ae14cd6c1a6efa9c5bbbc2",
+      "mounted_workload": "passed",
+      "offline_clean": true,
+      "chkdsk_exit": 0,
+      "validation_source_unchanged": true,
+      "windows_queryjournal_exit": 0,
+      "windows_readjournal_exit": 0,
+      "windows_named_records": 353,
+      "range_records_extents_and_remaining": [
+        [
+          1,
+          0
+        ],
+        [
+          2,
+          0
+        ],
+        [
+          32,
+          2
+        ],
+        [
+          2,
+          0
+        ]
+      ]
+    },
+    {
+      "fixture": "hole-tail",
+      "sha256": "b62a838ab60c9a9961803f9e60891fc5db978bfab54690371d40cc4bcdf78236",
+      "mounted_workload": "passed",
+      "offline_clean": true,
+      "chkdsk_exit": 0,
+      "validation_source_unchanged": true,
+      "windows_queryjournal_exit": 0,
+      "windows_readjournal_exit": 0,
+      "windows_named_records": 352
+    },
+    {
+      "fixture": "small",
+      "sha256": "3a49473cd43c5fe14f0515b2d970cbbf785974c2be73180ab53352153b06d191",
+      "mounted_workload": "passed",
+      "offline_clean": true,
+      "chkdsk_exit": 0,
+      "validation_source_unchanged": true,
+      "windows_queryjournal_exit": 0,
+      "windows_readjournal_exit": 0,
+      "windows_named_records": 112
+    },
+    {
+      "fixture": "split-growth",
+      "sha256": "f3c957e9e2045420000cab9f5db262ff6d0d11713a4315322c982156ba70d4b6",
+      "mounted_workload": "passed",
+      "offline_clean": true,
+      "chkdsk_exit": 0,
+      "validation_source_unchanged": true,
+      "windows_queryjournal_exit": 0,
+      "windows_readjournal_exit": 0,
+      "windows_named_records": 352
+    },
+    {
+      "fixture": "empty",
+      "sha256": "55a1b95f11125f53a1f899ecc5eb7c1c24dd9fe2bb78e9bebeb63a4d937bcca6",
+      "mounted_workload": "passed",
+      "offline_clean": true,
+      "chkdsk_exit": 0,
+      "validation_source_unchanged": true,
+      "windows_queryjournal_exit": 0,
+      "windows_readjournal_exit": 0,
+      "windows_named_records": 366
+    },
+    {
+      "fixture": "normal",
+      "sha256": "383a61d68d51efe0928303c9b461b05f8e3a908177b4facb58001bff8d3189d0",
+      "mounted_workload": "passed",
+      "offline_clean": true,
+      "chkdsk_exit": 0,
+      "validation_source_unchanged": true,
+      "windows_queryjournal_exit": 0,
+      "windows_readjournal_exit": 0,
+      "windows_named_records": 352
+    },
+    {
+      "fixture": "nojournal",
+      "sha256": "bd46e74df743b2da435118a6d172a899ad515ab290001d1e4a12fb5d41137f6d",
+      "mounted_workload": "passed",
+      "offline_clean": true,
+      "chkdsk_exit": 0,
+      "validation_source_unchanged": true,
+      "windows_queryjournal_exit": 1,
+      "windows_readjournal_exit": 1
+    }
+  ],
+  "malformed_journal": "Writable admission refused. The image remained byte-identical.",
+  "fault_injection": "Injected backing write and flush failures on a cross-cluster overwrite. Both preserved the visible file data and journal history.",
+  "verification_limit": "Disposable virtual disks. No physical power-cut or production-volume trial.",
+  "regressions": [
+    "Failed backing write and flush preserve file data and USN history",
+    "Sparse preallocation preserves earlier and newly written records for Windows readers"
+  ]
+}

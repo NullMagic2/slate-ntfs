@@ -34,6 +34,12 @@ pub fn fold_unit(bytes: &[u8], unit: u16) -> u16 {
     super::bytes::u16_at(bytes, usize::from(unit) * CODE_UNIT_BYTES).unwrap_or(unit)
 }
 
+/// Compare attribute names using the volume's code-unit mapping.
+pub(crate) fn compare_utf16le(table: &[u8], a: &[u8], b: &[u8]) -> Ordering {
+    let fold = |unit| fold_unit(table, unit);
+    super::bytes::units(a).map(fold).cmp(super::bytes::units(b).map(fold))
+}
+
 /// Protect the exact volume mapping without selecting a host Unicode version.
 pub fn information_checksum(bytes: &[u8]) -> u64 {
     let mut crc = u64::MAX;

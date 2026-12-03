@@ -349,6 +349,11 @@ impl Writer {
                 Ok(())
             },
         )?;
+        if patch.mft {
+            super::replay::validate_mft_record_header(patch.after, 512)?;
+        } else if patch.attribute_kind == 0xa0 {
+            validate_index_header(patch.after)?;
+        }
         Ok(())
     }
 
@@ -458,22 +463,28 @@ impl Writer {
                 return Err(error);
             }
         }
-        let verify = &mut scratch[..4096];
+        const _: () = assert!(MAX_PATCHES * 64 <= COMMIT_SCRATCH_BYTES - 4096);
+        let (verify, heads) = scratch.split_at_mut(4096);
         let index_vcn_bytes = self.boot.index_vcn_bytes();
-        for patch in patches.iter() {
+        for (i, patch) in patches.iter().enumerate() {
             match self.batch.classify(patch, u64::from(self.boot.cluster_bytes)) {
                 Fit::Merge(e) => {
                     if !self.matches_pending(patch, e, verify)? {
                         return Err(Error::InvalidRecord);
                     }
                 }
-                _ => Self::check_preimage(io, patch, index_vcn_bytes, u64::from(self.boot.cluster_bytes), verify)?,
+                _ => {
+                    Self::check_preimage(io, patch, index_vcn_bytes, u64::from(self.boot.cluster_bytes), verify)?;
+                    if (patch.mft || patch.attribute_kind == 0xa0) && !patch.fresh {
+                        io.read_exact_at(patch.physical, &mut heads[i * 64..(i + 1) * 64])?;
+                    }
+                }
             }
         }
         // Everything is valid; failures from here on poison the session.
         let mirror = self.boot.mft_mirror_lcn * u64::from(self.boot.cluster_bytes);
         let result = (|| {
-            for patch in patches.iter_mut() {
+            for (i, patch) in patches.iter_mut().enumerate() {
                 let structured = patch.mft || patch.attribute_kind == 0xa0;
                 let first = match self.batch.classify(patch, u64::from(self.boot.cluster_bytes)) {
                     Fit::Merge(e) => {
@@ -486,9 +497,7 @@ impl Writer {
                         self.batch.push(patch, patch.before)?;
                         if structured && !patch.fresh {
                             let e = self.batch.count() - 1;
-                            let head = &mut verify[..64];
-                            io.read_exact_at(patch.physical, head)?;
-                            self.batch.refresh_stamp(e, head)?;
+                            self.batch.refresh_stamp(e, &heads[i * 64..(i + 1) * 64])?;
                         }
                         true
                     }
@@ -1191,14 +1200,19 @@ impl Writer {
     }
 }
 
-fn protect_index(b: &mut [u8]) -> Result<()> {
+fn validate_index_header(b: &[u8]) -> Result<()> {
     if b.len() != 4096 || b.get(..4) != Some(b"INDX") || u16_at(b, 6)? != 9 {
         return Err(Error::InvalidIndex);
     }
     let usa = u16_at(b, 4)? as usize;
-    if usa < 40 || usa + 18 > 64 {
+    if usa < 40 || usa + 18 > 64 || usa % 2 != 0 {
         return Err(Error::InvalidFixup);
     }
+    Ok(())
+}
+
+fn protect_index(b: &mut [u8]) -> Result<()> {
+    validate_index_header(b)?;
     super::mft::protect_fixups(b)
 }
 

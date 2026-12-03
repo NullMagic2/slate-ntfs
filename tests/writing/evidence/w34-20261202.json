@@ -1,0 +1,229 @@
+{
+  "row": "W34",
+  "date": "2026-12-02",
+  "implementation_percent": 100,
+  "status": "complete",
+  "change": "Reuse the writable admission scan to skip orphan discovery when there are no possible deletion orphans. Where candidates exist, start discovery at the earliest candidate. Keep strict validation of allocated file records and their log sequence numbers.",
+  "benchmark": "Linux 7.0.0-44 in QEMU TCG. Two disposable 2 GiB fixtures, the same virtual device per before/after pair, 120 MiB/s device read cap, cold guest caches, and three samples per driver and fixture in the final run.",
+  "results": [
+    {
+      "case": "million initialized slots, few live records",
+      "runs": {
+        "before": [
+          {
+            "seconds": 0.06214237499999964,
+            "cpu_seconds": 0.04631199999999999,
+            "read_requests": 15,
+            "read_bytes": 2162688
+          },
+          {
+            "seconds": 0.051269625999999846,
+            "cpu_seconds": 0.04289599999999999,
+            "read_requests": 15,
+            "read_bytes": 2162688
+          },
+          {
+            "seconds": 0.05584701999999986,
+            "cpu_seconds": 0.044937000000000005,
+            "read_requests": 15,
+            "read_bytes": 2162688
+          }
+        ],
+        "after": [
+          {
+            "seconds": 0.05735186600000031,
+            "cpu_seconds": 0.041608000000000006,
+            "read_requests": 13,
+            "read_bytes": 1966080
+          },
+          {
+            "seconds": 0.05555542799999991,
+            "cpu_seconds": 0.042686,
+            "read_requests": 14,
+            "read_bytes": 2031616
+          },
+          {
+            "seconds": 0.05747206299999963,
+            "cpu_seconds": 0.041464999999999974,
+            "read_requests": 13,
+            "read_bytes": 1966080
+          }
+        ]
+      },
+      "median": {
+        "before": {
+          "seconds": 0.05584701999999986,
+          "cpu_seconds": 0.044937000000000005,
+          "read_requests": 15,
+          "read_bytes": 2162688
+        },
+        "after": {
+          "seconds": 0.05735186600000031,
+          "cpu_seconds": 0.041608000000000006,
+          "read_requests": 13,
+          "read_bytes": 1966080
+        }
+      },
+      "elapsed_reduction_percent": -2.7
+    },
+    {
+      "case": "32768 files in 128 directories",
+      "runs": {
+        "before": [
+          {
+            "seconds": 0.4889022299999999,
+            "cpu_seconds": 0.47507600000000005,
+            "read_requests": 523,
+            "read_bytes": 43581440
+          },
+          {
+            "seconds": 0.4857480040000004,
+            "cpu_seconds": 0.47149399999999986,
+            "read_requests": 523,
+            "read_bytes": 43581440
+          },
+          {
+            "seconds": 0.5239732099999994,
+            "cpu_seconds": 0.50888,
+            "read_requests": 523,
+            "read_bytes": 43581440
+          }
+        ],
+        "after": [
+          {
+            "seconds": 0.30388935199999967,
+            "cpu_seconds": 0.2895960000000002,
+            "read_requests": 523,
+            "read_bytes": 43581440
+          },
+          {
+            "seconds": 0.3030854810000001,
+            "cpu_seconds": 0.28453399999999984,
+            "read_requests": 523,
+            "read_bytes": 43581440
+          },
+          {
+            "seconds": 0.299322587999999,
+            "cpu_seconds": 0.2833389999999998,
+            "read_requests": 523,
+            "read_bytes": 43581440
+          }
+        ]
+      },
+      "median": {
+        "before": {
+          "seconds": 0.4889022299999999,
+          "cpu_seconds": 0.47507600000000005,
+          "read_requests": 523,
+          "read_bytes": 43581440
+        },
+        "after": {
+          "seconds": 0.3030854810000001,
+          "cpu_seconds": 0.28453399999999984,
+          "read_requests": 523,
+          "read_bytes": 43581440
+        }
+      },
+      "elapsed_reduction_percent": 38.0
+    }
+  ],
+  "checks": [
+    "Mounted populated witness matched its expected bytes each time.",
+    "Both images ended clean.",
+    "Mount initialization on a Windows-formatted fixture reclaimed a durable marked orphan and latched failure when that cleanup could not finish.",
+    "Admission still refused a malformed allocated record at the former million-slot limit."
+  ],
+  "limits": "A fresh mount or device without continuous protection must still validate the allocated file table. The fast path is for the same superblock and unchanged whole block device under a kernel raw-write restriction. No timings were taken on a physical drive.",
+  "module_sha256": {
+    "baseline": "a9e28af9c49cf35f0a4cc6b5013e696434c41c4cf72f01412402bc4d39df1cdc",
+    "optimized": "a64a6b904300e43b96483a46d79b3d515fe6314c2f06d32dd0843e9e3d49ba6c"
+  },
+  "protected_remount": {
+    "method": "Linux 7.0.0-44 in QEMU TCG with a 120 MiB/s virtio read cap. Three read-only to writable remounts per run after dropping guest caches, using copies of the populated 32,768-file image.",
+    "baseline": "Previous one-scan release candidate with raw writes to mounted block devices disabled in the kernel.",
+    "protected": "Updated driver with the same kernel restriction and a whole block device.",
+    "unprotected": "Updated driver with kernel raw-write restriction disabled, to verify the conservative full-admission path.",
+    "cases": {
+      "baseline": {
+        "runs": [
+          {
+            "seconds": 0.26125389099999996,
+            "read_requests": 521,
+            "read_bytes": 43450368
+          },
+          {
+            "seconds": 0.26201323300000023,
+            "read_requests": 521,
+            "read_bytes": 43450368
+          },
+          {
+            "seconds": 0.26672747100000027,
+            "read_requests": 521,
+            "read_bytes": 43450368
+          }
+        ],
+        "median_ms": 262.01323300000024,
+        "median_read_bytes": 43450368,
+        "median_read_requests": 521
+      },
+      "protected": {
+        "runs": [
+          {
+            "seconds": 0.018686326000000086,
+            "read_requests": 5,
+            "read_bytes": 524288
+          },
+          {
+            "seconds": 0.018458200000000424,
+            "read_requests": 5,
+            "read_bytes": 524288
+          },
+          {
+            "seconds": 0.01689919900000003,
+            "read_requests": 5,
+            "read_bytes": 524288
+          }
+        ],
+        "median_ms": 18.458200000000424,
+        "median_read_bytes": 524288,
+        "median_read_requests": 5
+      },
+      "unprotected": {
+        "runs": [
+          {
+            "seconds": 0.2649677059999993,
+            "read_requests": 521,
+            "read_bytes": 43450368
+          },
+          {
+            "seconds": 0.2637314919999998,
+            "read_requests": 521,
+            "read_bytes": 43450368
+          },
+          {
+            "seconds": 0.2666234009999995,
+            "read_requests": 521,
+            "read_bytes": 43450368
+          }
+        ],
+        "median_ms": 264.9677059999993,
+        "median_read_bytes": 43450368,
+        "median_read_requests": 521
+      }
+    },
+    "tests": {
+      "raw_write_open": "Refused on a protected mounted device and permitted on the unprotected control. No raw data was written.",
+      "fresh_mount": "A full scan took place on the first mount and after clean unmount in all runs.",
+      "partition": "The partition control retained full admission even with its raw-write restriction.",
+      "preflight": "Changed volume flags, an outstanding check request or a new journal checkpoint prevented reuse. The refused reuse made no writes.",
+      "high_record": "Initial admission still rejected a malformed allocated record at the former million-slot boundary.",
+      "repaired_state": "Writes on all cycles persisted. The protected output passed a full offline audit with zero errors and dirty=0.",
+      "kernel_probe": "193 passed, four ignored."
+    },
+    "tested_module_sha256": {
+      "baseline": "a64a6b904300e43b96483a46d79b3d515fe6314c2f06d32dd0843e9e3d49ba6c",
+      "optimized": "debc94c32dfa55c7c12e5b2b8cbdeeda995330cae2eef6c1fa68dd1036831e1a"
+    },
+    "kernel_policy_reference": "https://raw.githubusercontent.com/torvalds/linux/v7.0/block/bdev.c"
+  }
+}

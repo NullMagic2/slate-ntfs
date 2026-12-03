@@ -1,0 +1,10 @@
+{
+  "uid": 1000,
+  "private_linux_mutation": true,
+  "host_native_policy_retained": true,
+  "output": "W36_PRIVATE_LINUX_MUTATION_PASSED\n",
+  "date": "2026-12-03",
+  "installed_host_version": "0.7.8",
+  "scope": "Unprivileged terminal invocation creates and removes a trailing-dot name in its private Linux view; global native policy remains enforced",
+  "isolated_old_module_unmount": "Three private views closed; exclusive device open, clean status and normal module unload passed"
+}

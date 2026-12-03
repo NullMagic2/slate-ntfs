@@ -1045,7 +1045,8 @@ fn colliding_extension_claim_removal_preserves_alias_and_family_metadata() {
     f.family(24, 25);
     f.save();
     let mut plan = RepairPlan::new(f.image.len() as u64).unwrap();
-    remove_colliding_filename(&f.path, f.boot, &mut plan, (1u64 << 48) | 24, (1u64 << 48) | 25, removed).unwrap();
+    remove_colliding_filename(&f.path, f.boot, &mut plan, (1u64 << 48) | 24, (1u64 << 48) | 25, removed, true)
+        .unwrap();
     let logical = f.logical(&plan, 24);
     let record = MftRecord::from_decoded(&logical).unwrap();
     let filename = record.local_attribute(0x30, &[]).unwrap().unwrap();

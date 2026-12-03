@@ -22,6 +22,15 @@ use super::{Error, Result};
 /// A caller-owned, read-only device or image. Implementations must fill the
 /// whole destination or return Error::Io.
 pub trait ReadAt {
+    /// The default reader has no EFS credentials.
+    fn unwrap_efs(&mut self, _fingerprint: &[u8], _wrapped: &[u8], _key: &mut [u8; super::efs::KEY_BYTES]) -> bool {
+        false
+    }
+
+    fn unwrap_efs_algorithm(&mut self, fingerprint: &[u8], wrapped: &[u8], key: &mut [u8; super::efs::KEY_BYTES]) -> u32 {
+        if self.unwrap_efs(fingerprint, wrapped, key) { super::efs::AES_256 } else { 0 }
+    }
+
     fn read_exact_at(&mut self, offset: u64, output: &mut [u8]) -> Result<()>;
 
     /// A reader that outlives single operations may keep the decoded map of
@@ -41,6 +50,14 @@ pub trait ReadAt {
 }
 
 impl<T: ReadAt + ?Sized> ReadAt for &mut T {
+    fn unwrap_efs(&mut self, fingerprint: &[u8], wrapped: &[u8], key: &mut [u8; super::efs::KEY_BYTES]) -> bool {
+        (**self).unwrap_efs(fingerprint, wrapped, key)
+    }
+
+    fn unwrap_efs_algorithm(&mut self, hash: &[u8], wrapped: &[u8], key: &mut [u8; super::efs::KEY_BYTES]) -> u32 {
+        (**self).unwrap_efs_algorithm(hash, wrapped, key)
+    }
+
     fn read_exact_at(&mut self, offset: u64, output: &mut [u8]) -> Result<()> {
         (**self).read_exact_at(offset, output)
     }
@@ -114,7 +131,7 @@ struct Frame {
     after_child: bool,
 }
 
-/// Bitmap bytes one span of `Volume::scan_mft_records` covers at most.
+/// Bitmap bytes per read, shared across consecutive record spans.
 const MFT_SCAN_BITMAP_BYTES: usize = 64;
 
 /// Largest attribute list of $MFT that the table loader assembles: room
@@ -309,20 +326,28 @@ impl<R: ReadAt> Volume<R> {
         let bitmap = mft.stream(ATTR_BITMAP, &[])?;
         let bitmap_bytes = bitmap.data_size()?;
         let records = (data.initialized_size()? / record_bytes as u64).min(bitmap_bytes.saturating_mul(8));
-        // Spans start on a bitmap byte, so each has whole bytes of its own.
-        let mut base = first / 8 * 8;
+        // One bitmap read covers multiple record-buffer loads. Empty ranges
+        // cost no MFT data I/O, even on a large table with few live files.
+        let bits_per_byte = u8::BITS as usize;
+        let mut base = first / u64::from(u8::BITS) * u64::from(u8::BITS);
         while base < records {
-            let count = (span_records as u64).min(records - base) as usize;
-            let bit_bytes = count.div_ceil(8);
-            self.read_attribute(bitmap, base / 8, &mut bits[..bit_bytes])?;
-            if bits[..bit_bytes].iter().any(|byte| *byte != 0) {
-                self.read_attribute(data, base * record_bytes as u64, &mut span[..count * record_bytes])?;
-                for index in 0..count {
-                    let number = base + index as u64;
-                    if number < first || bits[index / 8] & (1 << (index % 8)) == 0 {
+            let count = (records - base).min((bits.len() * bits_per_byte) as u64) as usize;
+            let bit_bytes = count.div_ceil(bits_per_byte);
+            self.read_attribute(bitmap, base / u64::from(u8::BITS), &mut bits[..bit_bytes])?;
+            for (group, flags) in bits[..bit_bytes].chunks(span_records / bits_per_byte).enumerate() {
+                if flags.iter().all(|&byte| byte == 0) {
+                    continue;
+                }
+                let index = group * span_records;
+                let start = base + index as u64;
+                let n = (count - index).min(span_records);
+                self.read_attribute(data, start * record_bytes as u64, &mut span[..n * record_bytes])?;
+                for local in 0..n {
+                    let number = start + local as u64;
+                    if number < first || flags[local / bits_per_byte] & (1 << (local % bits_per_byte)) == 0 {
                         continue;
                     }
-                    if !visit(number, &mut span[index * record_bytes..(index + 1) * record_bytes])? {
+                    if !visit(number, &mut span[local * record_bytes..(local + 1) * record_bytes])? {
                         return Ok(number + 1);
                     }
                 }
@@ -356,14 +381,14 @@ impl<R: ReadAt> Volume<R> {
         if chunk.is_empty() {
             return Err(Error::InvalidGeometry);
         }
-        self.read_mft_zero(mft_buffer)?;
-        let mft = MftRecord::parse(mft_buffer, self.boot.bytes_per_sector)?;
-        self.read_mft_record(&mft, 6, bitmap_record_buffer)?;
+        let mft = self.load_mft(mft_buffer)?;
+        let record_number = super::mft::system_record::BITMAP;
+        self.read_mft_record(&mft, record_number, bitmap_record_buffer)?;
         let bitmap = MftRecord::parse(bitmap_record_buffer, self.boot.bytes_per_sector)?;
         if bitmap.flags()? & 1 == 0 || bitmap.base_file_reference()? != 0 {
             return Err(Error::InvalidRecord);
         }
-        self.visit_unnamed_data(&mft, &bitmap, 6, extension_buffer, |_, attr| {
+        self.visit_unnamed_data(&mft, &bitmap, record_number, extension_buffer, |_, attr| {
             if attr.flags()? != 0 {
                 return Err(Error::Unsupported);
             }
@@ -378,7 +403,7 @@ impl<R: ReadAt> Volume<R> {
         })?;
         let clusters = self.boot.total_sectors / u64::from(self.boot.sectors_per_cluster);
         let needed = clusters.checked_add(7).ok_or(Error::Overflow)? / 8;
-        let bitmap_size = self.data_size_resolved(&mft, &bitmap, 6, extension_buffer)?;
+        let bitmap_size = self.data_size_resolved(&mft, &bitmap, record_number, extension_buffer)?;
         if bitmap_size < needed {
             return Err(Error::InvalidAttribute);
         }
@@ -386,7 +411,7 @@ impl<R: ReadAt> Volume<R> {
         let mut offset = 0_u64;
         while offset < needed {
             let amount = usize::try_from((needed - offset).min(chunk.len() as u64)).map_err(|_| Error::Overflow)?;
-            self.read_data_resolved(&mft, &bitmap, 6, extension_buffer, offset, &mut chunk[..amount])?;
+            self.read_data_resolved(&mft, &bitmap, record_number, extension_buffer, offset, &mut chunk[..amount])?;
             for (index, byte) in chunk[..amount].iter().enumerate() {
                 let byte_number = offset.checked_add(index as u64).ok_or(Error::Overflow)?;
                 let valid = if byte_number == needed - 1 && clusters % 8 != 0 {
@@ -436,6 +461,7 @@ impl<R: ReadAt> Volume<R> {
 
     pub fn read_attribute(&mut self, attribute: Attribute<'_>, offset: u64, output: &mut [u8]) -> Result<()> {
         let end = offset.checked_add(output.len() as u64).ok_or(Error::Overflow)?;
+        if attribute.flags()? & super::mft::attribute_layout::ENCRYPTED != 0 { return Err(Error::NotPermitted); }
         if end > attribute.data_size()? {
             return Err(Error::InvalidAttribute);
         }
@@ -680,7 +706,7 @@ impl<R: ReadAt> Volume<R> {
         output: &mut [u8],
         scratch: &mut [u8],
     ) -> Result<()> {
-        self.resolve_record_projection(mft, base, output, scratch, true, true, None)
+        self.resolve_record_projection(mft, base, output, scratch, true, true, None).map(|_| ())
     }
 
     /// Resolve a family at its known MFT slot. A legacy base must match a fresh
@@ -738,7 +764,7 @@ impl<R: ReadAt> Volume<R> {
                 return Err(Error::InvalidRecord);
             }
         }
-        self.resolve_record_projection(mft, base, output, scratch, true, all_names, Some(reference))
+        self.resolve_record_projection(mft, base, output, scratch, true, all_names, Some(reference)).map(|_| ())
     }
 
     /// Resolve what describes a file rather than names it: every attribute
@@ -752,6 +778,18 @@ impl<R: ReadAt> Volume<R> {
         output: &mut [u8],
         scratch: &mut [u8],
     ) -> Result<()> {
+        self.resolve_record_attributes_with_alias_count(mft, base, output, scratch).map(|_| ())
+    }
+
+    /// Return the number of DOS names omitted from the stat projection. This lets
+    /// the VFS calculate the visible link count during the same family traversal.
+    pub fn resolve_record_attributes_with_alias_count(
+        &mut self,
+        mft: &MftRecord<'_>,
+        base: &MftRecord<'_>,
+        output: &mut [u8],
+        scratch: &mut [u8],
+    ) -> Result<u32> {
         self.resolve_record_projection(mft, base, output, scratch, false, false, None)
     }
 
@@ -764,7 +802,7 @@ impl<R: ReadAt> Volume<R> {
         output: &mut [u8],
         scratch: &mut [u8],
     ) -> Result<()> {
-        self.resolve_record_projection(mft, base, output, scratch, true, false, None)
+        self.resolve_record_projection(mft, base, output, scratch, true, false, None).map(|_| ())
     }
 
     /// Resolve orphan metadata without assembling DATA heads or continuations.
@@ -776,7 +814,7 @@ impl<R: ReadAt> Volume<R> {
         output: &mut [u8],
         scratch: &mut [u8],
     ) -> Result<()> {
-        self.resolve_record_projection(mft, base, output, scratch, false, true, None)
+        self.resolve_record_projection(mft, base, output, scratch, false, true, None).map(|_| ())
     }
 
     fn resolve_record_projection(
@@ -788,7 +826,7 @@ impl<R: ReadAt> Volume<R> {
         all_data: bool,
         all_names: bool,
         mapped_reference: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         use super::{bytes::u16_at, record_edit as edit};
         let mut list = None;
         for a in base.attributes() {
@@ -806,7 +844,7 @@ impl<R: ReadAt> Volume<R> {
         output[..source.len()].copy_from_slice(source);
         edit::p32(output, 28, output.len() as u32)?;
         if list.is_none() {
-            return Ok(());
+            return Ok(0);
         }
         let start = usize::from(u16_at(output, 20)?);
         output[start..].fill(0);
@@ -817,6 +855,7 @@ impl<R: ReadAt> Volume<R> {
             Some(reference) => reference,
             None => file_reference(base.physical_record_number()?.ok_or(Error::Unsupported)?, base.sequence_number()?)?,
         };
+        let mut skipped_aliases = 0;
         self.visit_record_family_reference(mft, base, base_reference, scratch, |holder, a| {
             if !all_data
                 && a.kind == ATTR_DATA
@@ -825,11 +864,15 @@ impl<R: ReadAt> Volume<R> {
                 return Ok(());
             }
             if !all_names && a.kind == super::mft::ATTR_FILE_NAME && holder != base_reference {
+                if a.resident_value()?.get(super::filename::NAMESPACE_OFFSET) == Some(&super::filename::DOS) {
+                    skipped_aliases += 1;
+                }
                 return Ok(());
             }
             edit::merge_attribute(output, a.raw())
         })?;
-        edit::validate(output)
+        edit::validate(output)?;
+        Ok(skipped_aliases)
     }
 
     /// Read the parent shared by a directory's long names and DOS aliases,

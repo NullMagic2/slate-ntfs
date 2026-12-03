@@ -100,7 +100,7 @@ impl LogWindow {
 
 /// Restore sector protection on a caller-owned, already USA-decoded FILE
 /// record. This does not write to storage or make a torn record repairable.
-pub fn protect_mft_record(raw: &mut [u8], sector: u16) -> Result<()> {
+pub fn validate_mft_record_header(raw: &[u8], sector: u16) -> Result<()> {
     let sector = usize::from(sector);
     if sector < 512 || !sector.is_power_of_two() || raw.len() % sector != 0 || raw.get(..4) != Some(b"FILE") {
         return Err(Error::InvalidRecord);
@@ -119,6 +119,11 @@ pub fn protect_mft_record(raw: &mut [u8], sector: u16) -> Result<()> {
     {
         return Err(Error::InvalidFixup);
     }
+    Ok(())
+}
+
+pub fn protect_mft_record(raw: &mut [u8], sector: u16) -> Result<()> {
+    validate_mft_record_header(raw, sector)?;
     super::mft::protect_fixups(raw)
 }
 

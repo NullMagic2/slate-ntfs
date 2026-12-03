@@ -19,6 +19,17 @@ from test_kernel_writes import ROOT, MAPPING, run, denied
 sys.path.insert(0, str(ROOT / 'ntfs_utils/python'))
 import ntfs_utils
 
+
+def check_drive_links(mount):
+    prefix = mount / "wine-prefix"
+    drives = prefix / "dosdevices"
+    assert set(os.listdir(drives)) == {"c:", "z:"}
+    assert os.readlink(drives / "c:") == "../drive_c"
+    assert os.readlink(drives / "z:") == "/"
+    assert (drives / "c:" / "save.txt").read_bytes() == b"prefix save"
+    assert (drives / "z:").samefile("/")
+
+
 def main():
     out = Path(sys.argv[1]).resolve(); out.mkdir(parents=True, exist_ok=False)
     mount = out / 'mount'; mount.mkdir()
@@ -84,6 +95,14 @@ def main():
         assert (other / 'mode').stat().st_ino == p.stat().st_ino
         run('umount', other); other_mounted = False
         for name in odd: (mount / name).unlink()
+        prefix = mount / "wine-prefix"
+        drives = prefix / "dosdevices"
+        drives.mkdir(parents=True)
+        (prefix / "drive_c").mkdir()
+        (drives / "c:").symlink_to("../drive_c")
+        (drives / "z:").symlink_to("/")
+        (drives / "c:" / "save.txt").write_bytes(b"prefix save")
+        check_drive_links(mount)
         directory_fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
         try: os.fsync(directory_fd)
         finally: os.close(directory_fd)
@@ -93,8 +112,11 @@ def main():
         mounted = True
         assert stat.S_IMODE(p.stat().st_mode) == 0o751
         assert os.getxattr(p, 'system.ntfs_security') == before
+        check_drive_links(mount)
+        print("PASS Wine-style drive symlinks and save data persist across remount", flush=True)
         run('umount', mount); mounted = False
         attach('ntfs'); mounted = True
+        check_drive_links(mount)
         # A stored POSIX name stays exact-case even in native mode.
         assert p.read_bytes() == b'hello mapping'
         native = mount / 'Native'; native.write_bytes(b'native')
@@ -113,7 +135,10 @@ def main():
         (mount / 'TeXto' / 'nota').unlink(); (mount / 'TeXto').rmdir()
         (mount / 'NATIVE').unlink()
         denied(lambda: os.chmod(p, 0o700), (errno.EOPNOTSUPP,))
-        denied(lambda: (mount / 'c:').touch(), (errno.EOPNOTSUPP,))
+        native_link = mount / "z:"
+        native_link.symlink_to("/")
+        assert native_link.samefile("/")
+        native_link.unlink()
         run('umount', mount); mounted = False
         assert run(ROOT / 'target/release/ntfs-chkdsk', '--status', image).stdout.strip() == b'dirty=0'
         assert run('ntfscat', '-f', image, '/mode').stdout == b'hello mapping'

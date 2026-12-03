@@ -64,6 +64,8 @@ fn insert_resident(rec: &mut [u8], kind: u32, name: &[u8], value: &[u8]) -> Resu
 #[derive(Clone, Copy)]
 pub enum NodeKind<'a> {
     File,
+    EncryptedFile,
+    EncryptedDirectory,
     /// Nameless file created already marked for orphan reclamation.
     Temporary,
     Directory,
@@ -265,30 +267,47 @@ impl Writer {
         }
         tx.load_upcase(volume)?;
         let tree = tx.open_tree(dir, IndexKind::Directory)?;
-        let (record_flags, attributes) = match kind {
-            NodeKind::File | NodeKind::Temporary | NodeKind::Special(..) => (1u16, std_info::ARCHIVE),
-            NodeKind::Directory => (3u16, 0),
+        let parent_bits = std_info::read(&MftRecord::from_decoded(tx.record(dir))?)?.attributes;
+        let encrypted = parent_bits & std_info::ENCRYPTED != 0
+            || matches!(kind, NodeKind::EncryptedFile | NodeKind::EncryptedDirectory);
+        let kind = match kind {
+            NodeKind::EncryptedFile => NodeKind::File,
+            NodeKind::EncryptedDirectory => NodeKind::Directory,
+            other => other,
+        };
+        if encrypted && !matches!(kind, NodeKind::File | NodeKind::Directory | NodeKind::Temporary) {
+            return Err(Error::Unsupported);
+        }
+        let (record_flags, mut attributes) = match kind {
+            NodeKind::File | NodeKind::EncryptedFile | NodeKind::Temporary | NodeKind::Special(..) => (1u16, std_info::ARCHIVE),
+            NodeKind::Directory | NodeKind::EncryptedDirectory => (3u16, 0),
             NodeKind::Symlink(_) => (1u16, std_info::ARCHIVE | std_info::REPARSE_POINT),
         };
+        if encrypted {
+            attributes |= std_info::ENCRYPTED | std_info::ARCHIVE;
+        } else if matches!(kind, NodeKind::File | NodeKind::Directory | NodeKind::Temporary) {
+            attributes |= parent_bits & std_info::COMPRESSED;
+        }
         fname.fill(0);
         p64(fname, 0, parent);
         for at in [8, 16, 24, 32] {
             p64(fname, at, timestamp);
         }
-        p32(fname, 56, if record_flags == 3 { DUP_INDEX_PRESENT } else { attributes });
+        p32(fname, 56, if record_flags == 3 { DUP_INDEX_PRESENT | attributes } else { attributes });
         if let Some((tag, _)) = link {
             p32(fname, 60, tag);
         }
         fname[64] = (name_len / 2) as u8;
-        // Encode a name without a generated DOS partner as standalone POSIX.
-        // Native naming and case-folding policy is enforced independently.
-        fname[65] = 0;
+        fname[super::filename::NAMESPACE_OFFSET] = super::filename::POSIX;
         fname[66..66 + name_len].copy_from_slice(&utf[..name_len]);
         let fname_len = 66 + name_len;
         directory_entry(0, &fname[..fname_len], tx.temp_mut(T_NEW))?;
         if !temporary && tx.tree_name_taken(volume, &tree, T_NEW)? {
             return Err(Error::Exists);
         }
+        let generate = !temporary && self.short_names_enabled();
+        let (namespace, alias) = super::short_names::select(tx, volume, &tree, generate, &utf[..name_len], &[])?;
+        fname[super::filename::NAMESPACE_OFFSET] = namespace;
         let file = tx.allocate_record(volume)?;
         let reference = tx.record_reference(file)?;
         let number = tx.record_number(file);
@@ -321,10 +340,32 @@ impl Writer {
                     p16(&mut root, 32 + 8, 16);
                     p16(&mut root, 32 + 12, 2);
                     insert_resident(rec, INDEX_ROOT, super::index_tree::I30, &root)?;
+                    let index_flags = if encrypted {
+                        af::ENCRYPTED
+                    } else if attributes & std_info::COMPRESSED != 0 {
+                        af::COMPRESSED
+                    } else {
+                        0
+                    };
+                    if index_flags != 0 {
+                        let at = record_edit::require(rec, INDEX_ROOT, super::index_tree::I30)?;
+                        record_edit::p16(rec, at + af::FLAGS_OFFSET, index_flags)?;
+                    }
                 }
                 _ => insert_resident(rec, DATA, &[], &[])?,
             }
             record_edit::validate(rec)?;
+        }
+        if encrypted {
+            let n = super::efs::new_metadata(&mut **volume.reader_mut(), stream)?;
+            let cluster = tx.cluster_bytes();
+            let count = (n as u64).div_ceil(cluster);
+            let lcn = tx.allocate_clusters(volume, count, None)?;
+            super::tx::stage_bytes(self, &mut **volume.reader_mut(), lcn * cluster, &stream[..n], work)?;
+            let run = super::runlist::Extent { vcn: 0, len: count, lcn: Some(lcn) };
+            let len = record_edit::build_nonresident(super::mft::ATTR_LOGGED_UTILITY_STREAM,
+                super::efs::STREAM, &[run], count * cluster, n as u64, n as u64, work)?;
+            record_edit::insert(tx.record_mut(file), &work[..len])?;
         }
         if let Some((_, data)) = link {
             let resident = if data.len() <= 700 {
@@ -397,6 +438,7 @@ impl Writer {
         if !temporary {
             directory_entry(reference, &fname[..fname_len], tx.temp_mut(T_NEW))?;
             tx.tree_insert(volume, &tree, T_NEW)?;
+            super::short_names::publish(tx, volume, &tree, file, &fname[..fname_len], alias)?;
             tx.tree_check(&tree)?;
         }
         if let Some((tag, _)) = link {
@@ -800,9 +842,18 @@ impl Writer {
         Ok(done)
     }
 
-    /// Reclaim every marked orphan (crash recovery at writable mount).
-    /// Returns the number of records freed.
+    /// Reclaim every marked orphan after replay. Returns records freed.
     pub fn reclaim_orphans<I: WriteIo>(&mut self, io: &mut I, scratch: &mut [u8]) -> Result<u64> {
+        self.reclaim_orphans_from(io, super::mft_growth::FIRST_USER_RECORD, scratch)
+    }
+
+    /// Start at the first allocated record that could contain our orphan marker.
+    pub(super) fn reclaim_orphans_from<I: WriteIo>(
+        &mut self,
+        io: &mut I,
+        mut next: u64,
+        scratch: &mut [u8],
+    ) -> Result<u64> {
         if !self.initialized || self.failed {
             return Err(Error::Io);
         }
@@ -810,7 +861,6 @@ impl Writer {
             return Err(Error::Truncated);
         }
         let mut freed = 0;
-        let mut next = super::mft_growth::FIRST_USER_RECORD;
         loop {
             let found = {
                 let record_bytes = self.boot.record_bytes as usize;
@@ -826,7 +876,7 @@ impl Writer {
                     let mut candidate = None;
                     next = volume.scan_mft_records(&mft, next, span, |number, bytes| {
                         let record = MftRecord::parse(bytes, 512)?;
-                        if record.flags()? & 1 == 0 || record.base_file_reference()? != 0 || record.link_count()? != 0 {
+                        if !orphan_candidate(&record)? {
                             return Ok(true);
                         }
                         candidate = Some(number);
@@ -947,7 +997,13 @@ impl Writer {
         }
         let n = policy_name(name, &mut value[66..], self.linux_compatibility)?;
         value[64] = (n / 2) as u8;
-        value[65] = 0; // No DOS alias is generated for a new hard link.
+        tx.load_upcase(&mut volume)?;
+        let tree = tx.open_tree(dir, IndexKind::Directory)?;
+        let generate = !named && self.short_names_enabled();
+        let name_start = super::filename::HEADER_BYTES;
+        let (namespace, alias) =
+            super::short_names::select(&mut tx, &mut volume, &tree, generate, &value[name_start..name_start + n], &[])?;
+        value[super::filename::NAMESPACE_OFFSET] = namespace;
         p64(value, 0, parent);
         if u16_at(tx.record(dir), 22)? != 3 {
             return Err(Error::InvalidRecord);
@@ -955,11 +1011,10 @@ impl Writer {
         let n = record_edit::build_resident(FILE_NAME, &[], &value[..66 + n], image)?;
         insert_link_name(&mut tx, &mut volume, file, last_owner, &image[..n])?;
         p16(tx.record_mut(file), 18, links + 1);
-        tx.load_upcase(&mut volume)?;
-        let tree = tx.open_tree(dir, IndexKind::Directory)?;
         let n = 66 + usize::from(value[64]) * 2;
         directory_entry(reference, &value[..n], tx.temp_mut(T_NEW))?;
         tx.tree_insert(&mut volume, &tree, T_NEW)?;
+        super::short_names::publish(&mut tx, &mut volume, &tree, file, &value[..n], alias)?;
         tx.tree_check(&tree)?;
         let reason = if named { usn::HARD_LINK } else { usn::CREATE };
         self.named_change(
@@ -1210,6 +1265,13 @@ fn check_reclaim_segment(attr: super::mft::Attribute<'_>) -> Result<()> {
 }
 
 /// A marked assembled orphan: in use, base, zero links, no names and our EA.
+/// Only an allocated, zero-link base record is eligible for recovery.
+pub(super) fn orphan_candidate(record: &MftRecord<'_>) -> Result<bool> {
+    use super::mft::record_layout::{IN_USE, NO_BASE_REFERENCE};
+
+    Ok(record.flags()? & IN_USE != 0 && record.base_file_reference()? == NO_BASE_REFERENCE && record.link_count()? == 0)
+}
+
 fn is_marked_orphan<R: ReadAt>(volume: &mut Volume<R>, record: &[u8], work: &mut [u8]) -> Result<bool> {
     let record = MftRecord::from_decoded(record)?;
     if record.flags()? & 1 == 0 || record.base_file_reference()? != 0 || record.link_count()? != 0 {

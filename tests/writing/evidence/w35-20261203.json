@@ -1,0 +1,49 @@
+{
+  "row": "W35",
+  "date": "2026-12-03",
+  "scope": "Wine and Proton prefix creation and use on Slate NTFS",
+  "environment": "Linux 7.0.0-44 Ubuntu guest, QEMU TCG, disposable NTFS images, no guest network",
+  "tested_module_sha256": "debc94c32dfa55c7c12e5b2b8cbdeeda995330cae2eef6c1fa68dd1036831e1a",
+  "checks": {
+    "Mounted compatibility suite": [
+      "PASS Linux filenames, exact case, mode preservation, private mmap and flock",
+      "PASS 220 creates/deletes through splitting trees and expanded MFT growth",
+      "PASS Wine-style drive symlinks and save data persist across remount",
+      "PASS persisted mode, native policy, simultaneous views and NTFS-3G readback",
+      "W35_GUEST_STATUS=0"
+    ],
+    "Wine Staging 11.21": [
+      "PASS wine /mnt: drive links, sharing, read and atomic save",
+      "PASS wine /mnt: drive links, sharing, read and atomic save",
+      "PASS wine /mnt: drive links, sharing, read and atomic save",
+      "audit_complete=1",
+      "allocated_records=2032 directories=171 directory_entries=2451 descriptors=1986",
+      "findings=0 omitted_findings=0 errors=0",
+      "dirty=0",
+      "PASS clean offline NTFS audit",
+      "W35_GUEST_STATUS=0"
+    ],
+    "Proton Experimental 11.0 (20261027b)": [
+      "PASS proton /mnt: drive links, sharing, read and atomic save",
+      "PASS proton /mnt: drive links, sharing, read and atomic save",
+      "PASS proton /mnt: drive links, sharing, read and atomic save",
+      "audit_complete=1",
+      "allocated_records=2215 directories=205 directory_entries=2701 descriptors=2170",
+      "findings=0 omitted_findings=0 errors=0",
+      "dirty=0",
+      "PASS clean offline NTFS audit",
+      "W35_GUEST_STATUS=0"
+    ],
+    "Drive fixtures": [
+      "The original NTFS input retained its SHA-256 after the guest runs."
+    ],
+    "Keyboard probe": [
+      "Wine received the test keystroke on the host ext4 control.",
+      "The Proton keyboard probe timed out in the Linux guest on both ext4 and Slate NTFS."
+    ]
+  },
+  "outside_scope": [
+    "Steam desktop client and game-specific keyboard issues",
+    "GPU rendering"
+  ]
+}

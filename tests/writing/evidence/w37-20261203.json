@@ -1,0 +1,62 @@
+{
+  "row": "W37",
+  "date": "2026-12-03",
+  "implementation_percent": 100,
+  "implementation_changes": "Existing recovery passed. The deferred-commit fixture now drains explicitly so its coverage is independent of initial MFT capacity. A retained QEMU test exercises eight parallel writers, hard power cuts, limited-memory recovery and a full offline audit.",
+  "power_cuts": [
+    {
+      "cut": 0,
+      "memory_mib": 256,
+      "result": "W37_PASS durable=256 observed=256 child_rss_kib=26156"
+    },
+    {
+      "cut": 4,
+      "memory_mib": 256,
+      "result": "W37_PASS durable=256 observed=280 child_rss_kib=26040"
+    },
+    {
+      "cut": 8,
+      "memory_mib": 256,
+      "result": "W37_PASS durable=256 observed=292 child_rss_kib=26680"
+    },
+    {
+      "cut": 16,
+      "memory_mib": 256,
+      "result": "W37_PASS durable=256 observed=371 child_rss_kib=26776"
+    },
+    {
+      "cut": 32,
+      "memory_mib": 256,
+      "result": "W37_PASS durable=256 observed=464 child_rss_kib=26112"
+    },
+    {
+      "cut": 64,
+      "memory_mib": 256,
+      "result": "W37_PASS durable=256 observed=753 child_rss_kib=26088"
+    },
+    {
+      "cut": 128,
+      "memory_mib": 256,
+      "result": "W37_PASS durable=256 observed=1258 child_rss_kib=26688"
+    },
+    {
+      "cut": 256,
+      "memory_mib": 256,
+      "result": "W37_PASS durable=256 observed=2381 child_rss_kib=26752"
+    }
+  ],
+  "qemu_lightning": "11.1.2, TCG, isolated Linux 7.0.0-44 guest, no network",
+  "fresh_repository_suite": "Three hard cuts at 0, 64 and 256 pending files, followed by one final-source cut at 8. All recovered, retained acknowledged data and passed a full audit.",
+  "torn_write_simulation": {
+    "deferred_commits": 7,
+    "persistence_states": 6552,
+    "passed": true
+  },
+  "native_replay": "34 independent interruption and refusal controls passed, including circular wrap and torn restart/checkpoint publication.",
+  "large_listing": [
+    "findings=6 omitted_findings=0 errors=0",
+    "dirty=0",
+    "W37_LARGE_LISTING entries=32898 python_rss_kib=17556"
+  ],
+  "scope": "A guest setup reproduced exhaustion while unpacking a large initramfs. Moving test tools to an ext4 disk allowed the actual recovery to run with 256 MiB RAM. The original historical OOM was not reproduced. Physical-drive power failure remains untested."
+}

@@ -7,14 +7,14 @@
 use slate_ntfs_tools::checker::consistency::{self, Audit, AuditOptions, IndexCachePasses, IndexCheck};
 use slate_ntfs_tools::checker::KIB;
 use slate_ntfs_tools::recovery_io::CompletionMode;
-use slate_ntfs_tools::{boot_repair, cancellation, checker, offline_check, recovery_io, recovery_journal};
+use slate_ntfs_tools::{boot_repair, cancellation, checker, offline_check, progress_display, recovery_io, recovery_journal};
 
 use ntfs_rs::hibernation::HibernationState;
 use ntfs_rs::logfile::LogState;
 use std::env;
 use std::ffi::OsString;
 use std::fmt::Display;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 const EXIT_FINDINGS: i32 = 4;
@@ -27,7 +27,7 @@ const HIBERNATION_SAMPLE_BYTES: usize = 4096;
 
 const USAGE: &str = "\
 usage: ntfs-chkdsk [--check|--audit|--status|--recovery-status|--log-inventory|--replay-plan|--validate-replay|--hibernation-page|--plan-hibernation-discard] <NTFS image or device>
-       ntfs-chkdsk [--force] [--log PATH] --repair UNMOUNTED_DEVICE (complete check and repair; exit 0 clean, 1 repaired, 4 unresolved)
+       ntfs-chkdsk [--force] [--log PATH] --auto|--repair UNMOUNTED_DEVICE (automatic check and repair; exit 0 clean, 1 repaired, 4 unresolved)
        ntfs-chkdsk [--force] --quick-repair UNMOUNTED_DEVICE (repair with reduced index checking)
        ntfs-chkdsk [--repair-storage DIRECTORY] --schedule-repair DEVICE (repair before its next boot-time mount)
        ntfs-chkdsk [--recover-data|--rescan-bad] [--security-cleanup] --schedule-repair DEVICE
@@ -78,13 +78,14 @@ Scheduled repair: --recover-data scans the full surface and may report file loss
        Surface recovery requires full index checking; --skip-cycles may omit the directory-cycle walk.
        --skip-cycles applies to checks, repairs and scans; success covers only the selected checks.
 Recovery: --rescan-bad reassesses recorded bad clusters after a full surface read; retain archive, loss map and journal to resume.
+Repair plans show their current phase automatically; --progress selects structured progress lines.
 Prefixes: --json for a read-only full check; --progress for check and offline repair phase/sector progress;
        --log PATH before --check, --audit, --online-check, or --online-scan saves all findings.
 ";
 
 const CAPABILITIES: &str = concat!(
     "{",
-    "\"version\":\"0.7.9\"",
+    "\"version\":\"0.8.0\"",
     ",\"check_json\":true",
     ",\"full_finding_report\":true",
     ",\"full_api_findings\":true",
@@ -312,6 +313,7 @@ fn main() {
     }
     let first = args.value();
     let command = match first.to_str().unwrap_or("") {
+        "--auto" => "--repair",
         "--quick-check" | "--quick-repair" => {
             check_options.index_check = IndexCheck::Quick;
             index_options_set = true;
@@ -336,6 +338,7 @@ fn main() {
         "--repair-plan",
         "--repair-in-place",
         "--resume-repair",
+        "--resume-current-repair",
         "--online-check",
         "--online-scan",
         "--recover-to",
@@ -366,6 +369,7 @@ fn main() {
                 | "--repair-plan"
                 | "--repair-in-place"
                 | "--resume-repair"
+                | "--resume-current-repair"
                 | "--repair"
                 | "--schedule-repair"
         )
@@ -441,6 +445,14 @@ fn main() {
     };
     let progress: &mut dyn FnMut(recovery_io::RepairProgress) = &mut progress;
     match command {
+        "--repair-plan" => {
+            let path = args.path();
+            args.end();
+            if force {
+                refuse("--force requires --repair UNMOUNTED_DEVICE");
+            }
+            show_repair_plan(&path, maintenance, show_progress);
+        }
         "--schedule-repair" => {
             let device = args.path();
             args.end();
@@ -454,7 +466,13 @@ fn main() {
                 "--cancel-scheduled-repair" => finish(boot_repair::cancel(&device), "cancel scheduled repair"),
                 "--boot-repair-locator" => finish(boot_repair::locator(&device), "scheduled storage"),
                 _ => {
-                    if finish(boot_repair::pending(&device), "scheduled repair guard") {
+                    if finish(boot_repair::pending(&device), "scheduled repair guard")
+                        || finish(
+                            recovery_journal::pending(&device, recovery_journal::JournalKind::Repair),
+                            "offline repair guard",
+                        )
+                        .is_some()
+                    {
                         std::process::exit(EXIT_FINDINGS);
                     }
                 }
@@ -751,12 +769,16 @@ fn main() {
                 println!("online_audit_complete={} errors={} writes_resumed=1", u8::from(audit.complete), audit.errors);
             });
         }
-        "--repair-in-place" | "--resume-repair" => {
+        "--repair-in-place" | "--resume-repair" | "--resume-current-repair" => {
             let source = args.path();
             let journal = args.path();
             args.end();
-            let resume = command == "--resume-repair";
-            finish(recovery_io::repair_in_place(&source, &journal, resume, progress, maintenance), "repair");
+            if command == "--resume-current-repair" {
+                finish(recovery_io::resume_current_repair(&source, &journal, progress, maintenance), "repair");
+            } else {
+                let resume = command == "--resume-repair";
+                finish(recovery_io::repair_in_place(&source, &journal, resume, progress, maintenance), "repair");
+            }
             println!(
                 "repair_complete=1 preimages_retained=1 directory_cycles_checked={}",
                 u8::from(!check_options.skip_directory_cycles)
@@ -803,8 +825,7 @@ fn main() {
                 | "--replay-plan"
                 | "--hibernation-page"
                 | "--plan-hibernation-discard"
-                | "--repair"
-                | "--repair-plan" => (command, args.path()),
+                | "--repair" => (command, args.path()),
                 _ => usage(),
             };
             args.end();
@@ -823,7 +844,7 @@ fn main() {
             if force {
                 refuse("--force requires --repair UNMOUNTED_DEVICE");
             }
-            inspect(mode, &path, log_path, check_options, maintenance, progress);
+            inspect(mode, &path, log_path, check_options, progress);
         }
     }
 }
@@ -833,6 +854,9 @@ fn recover_for_mount(source: PathBuf, progress: &mut dyn FnMut(recovery_io::Repa
     // device exclusively before planning or replaying retained work.
 
     let source = std::fs::canonicalize(&source)?;
+    if recovery_journal::pending(&source, recovery_journal::JournalKind::Repair)?.is_some() {
+        return Err(io::Error::other("unfinished offline repair blocks mount recovery; run ntfs-chkdsk --auto first"));
+    }
     let pending = recovery_journal::pending(&source, recovery_journal::JournalKind::Replay)?;
     let mut expected_serial = None;
     if pending.is_none() {
@@ -1052,23 +1076,32 @@ fn repair(
     std::process::exit(result)
 }
 
+fn show_repair_plan(path: &Path, options: recovery_io::RepairOptions, machine_progress: bool) {
+    let mut display = progress_display::ProgressDisplay::new(io::stderr(), io::stderr().is_terminal());
+    let result = recovery_io::describe_repair_with_progress(path, options, &mut |value| {
+        if machine_progress {
+            eprintln!("{value}");
+        } else {
+            // A closed diagnostic stream must not change the proposed plan.
+            let _ = display.update(value);
+        }
+    });
+    let _ = display.clear();
+    if let Err(error) = result {
+        eprintln!("repair_supported=0\nreason={error}");
+        std::process::exit(cancellation::exit_code().unwrap_or(EXIT_FINDINGS));
+    }
+}
+
 // Read-only inspection commands share one probe and recovery assessment.
 fn inspect(
     mode: &str,
     path: &std::path::Path,
     log_path: Option<PathBuf>,
     check_options: AuditOptions,
-    maintenance: recovery_io::RepairOptions,
     progress: &mut dyn FnMut(recovery_io::RepairProgress),
 ) {
     match mode {
-        "--repair-plan" => {
-            if let Err(error) = recovery_io::describe_repair(path, maintenance) {
-                eprintln!("repair_supported=0\nreason={error}");
-                std::process::exit(cancellation::exit_code().unwrap_or(EXIT_FINDINGS));
-            }
-            return;
-        }
         "--validate-replay" => {
             if let Err(error) = recovery_io::describe_plan(path) {
                 eprintln!("replay_supported=0\nreason={error}");

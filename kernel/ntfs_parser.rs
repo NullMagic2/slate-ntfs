@@ -66,7 +66,7 @@ const EA_SCRATCH_BYTES: usize =
 
 /// A listed name: bytes, length, file reference, ordinal and the entry's
 /// Linux file type (S_IFMT bits) as far as the index alone tells it, else 0.
-type EmitCallback = unsafe extern "C" fn(*mut c_void, *const u8, usize, u64, u64, u32) -> c_int;
+type EmitCallback = unsafe extern "C" fn(*mut c_void, *const u8, usize, u64, u64, u32, *const u8, usize) -> c_int;
 
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
@@ -103,6 +103,7 @@ pub unsafe extern "C" fn ntfs_rs_space(
     context: *mut c_void,
     callback: ReadCallback,
     scratch: *mut u8,
+    scratch_length: usize,
     output: *mut u64,
 ) -> c_int {
     if boot.is_null() || scratch.is_null() || output.is_null() {
@@ -110,12 +111,18 @@ pub unsafe extern "C" fn ntfs_rs_space(
     }
     let action = (|| {
         let boot = BootSector::parse(unsafe { core::slice::from_raw_parts(boot, 512) })?;
-        let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, 4 * BUFFER_BYTES) };
-        let (zero, rest) = scratch.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
-        let (bitmap, rest) = rest.split_at_mut(boot.record_bytes as usize);
-        let (extension, chunk) = rest.split_at_mut(boot.record_bytes as usize);
+        let record_bytes = boot.record_bytes as usize;
+        if scratch_length < read_scratch_bytes(record_bytes) {
+            return Err(Error::Truncated);
+        }
+        let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, scratch_length) };
+        // A workspace mismatch must return an error to statfs, never panic
+        // in a background desktop query or after a parser layout change.
+        let (table, rest) = scratch.split_at_mut_checked(mft_space_bytes(record_bytes)).ok_or(Error::Truncated)?;
+        let (bitmap, rest) = rest.split_at_mut_checked(record_bytes).ok_or(Error::Truncated)?;
+        let (extension, chunk) = rest.split_at_mut_checked(record_bytes).ok_or(Error::Truncated)?;
         let mut volume = Volume::new(Device { context, callback }, boot)?;
-        let used = volume.allocated_clusters(zero, bitmap, extension, chunk)?;
+        let used = volume.allocated_clusters(table, bitmap, extension, chunk)?;
         let total = boot.total_sectors / u64::from(boot.sectors_per_cluster);
         let free = total.checked_sub(used).ok_or(Error::InvalidAttribute)?;
         unsafe { core::slice::from_raw_parts_mut(output, 3) }.copy_from_slice(&[
@@ -273,7 +280,21 @@ struct Device {
     callback: ReadCallback,
 }
 
+#[cfg(not(test))]
+extern "C" {
+    fn ntfs_rs_resolve_efs(context: *mut c_void, hash: *const u8, wrapped: *const u8, length: usize, key: *mut u8) -> u32;
+}
+
 impl ReadAt for Device {
+    #[cfg(not(test))]
+    fn unwrap_efs_algorithm(&mut self, hash: &[u8], wrapped: &[u8], key: &mut [u8; format::efs::KEY_BYTES]) -> u32 {
+        // SAFETY: The synchronous resolver consumes exactly the supplied spans.
+        if hash.len() != format::efs::FINGERPRINT { return 0; }
+        unsafe {
+            ntfs_rs_resolve_efs(self.context, hash.as_ptr(), wrapped.as_ptr(), wrapped.len(), key.as_mut_ptr())
+        }
+    }
+
     fn read_exact_at(&mut self, offset: u64, output: &mut [u8]) -> Result<()> {
         // SAFETY: context is the live superblock for the duration of the
         // synchronous probe. C copies into this caller-owned slice and keeps
@@ -366,7 +387,9 @@ fn node_info(
     let listed = record.attributes().any(|a| a.is_ok_and(|a| a.kind == ATTR_ATTRIBUTE_LIST));
     // The names and mapping continuations in extension records are not
     // needed here, and a file with many of either exceeds one assembled record.
-    volume.resolve_record_attributes(&mft, &record, &mut resolved[..format::tx::RECORD_IMAGE], extension_space)?;
+    let extension_aliases = volume.resolve_record_attributes_with_alias_count(
+        &mft, &record, &mut resolved[..format::tx::RECORD_IMAGE], extension_space,
+    )?;
     let record = MftRecord::from_decoded(&resolved[..format::tx::RECORD_IMAGE])?;
     let sequence = record.sequence_number()?;
     let flags = record.flags()?;
@@ -378,8 +401,7 @@ fn node_info(
     let mut first_segment_size = None;
     let mut inline_descriptor = false;
     let mut allocated = 0;
-    let mut names = 0u32;
-    let mut dos_names = 0u32;
+    let mut dos_names = extension_aliases;
     for item in record.attributes() {
         let attribute = item?;
         if attribute.kind == ATTR_DATA && attribute.name_utf16le()?.is_empty() {
@@ -392,8 +414,8 @@ fn node_info(
                 first_segment_size = Some(size);
             }
             if attribute.nonresident && attribute.first_vcn()? == 0 {
-                allocated = if attribute.flags()? & 0x8000 != 0 {
-                    format::bytes::u64_at(attribute.raw(), 64)?
+                allocated = if attribute.flags()? & (format::mft::attribute_layout::SPARSE | format::mft::attribute_layout::COMPRESSED) != 0 {
+                    format::bytes::u64_at(attribute.raw(), format::mft::attribute_layout::COMPRESSED_SIZE_OFFSET)?
                 } else {
                     attribute.allocated_size()?
                 };
@@ -407,10 +429,9 @@ fn node_info(
         if attribute.kind == ATTR_SECURITY_DESCRIPTOR {
             inline_descriptor = true;
         }
-        if attribute.kind == 0x30 {
-            names += 1;
+        if attribute.kind == format::mft::ATTR_FILE_NAME {
             let value = attribute.resident_value()?;
-            if value.get(65) == Some(&2) {
+            if value.get(format::filename::NAMESPACE_OFFSET) == Some(&format::filename::DOS) {
                 dos_names += 1;
             }
         }
@@ -475,11 +496,7 @@ fn node_info(
     };
     // DOS 8.3 aliases are listed in the header count but are not Linux links.
     let header_links = u32::from(record.link_count()?);
-    let links = if has_attribute_list || names != header_links {
-        header_links
-    } else {
-        (names - dos_names).max(u32::from(names != 0))
-    };
+    let links = header_links.checked_sub(dos_names).ok_or(Error::InvalidRecord)?;
     Ok(NodeInfo {
         file_reference: file_reference(number, sequence)?,
         data_size,
@@ -596,6 +613,26 @@ const fn read_scratch_bytes(record_size: usize) -> usize {
     mft_space_bytes(record_size) + 2 * record_size + 2 * format::tx::RECORD_IMAGE
 }
 
+#[cfg(not(test))]
+fn with_encoded_workspace<T>(op: impl FnOnce(&mut [u8]) -> Result<T>) -> Result<T> {
+    extern "C" {
+        fn ntfs_rs_encoded_alloc(size: usize) -> *mut u8;
+        fn ntfs_rs_encoded_free(data: *mut u8, size: usize);
+    }
+    let size = format::efs::MAX_METADATA.max(format::encoded_stream::WORK);
+    // SAFETY: the C allocator returns a fresh kernel allocation of exactly size bytes.
+    let ptr = unsafe { ntfs_rs_encoded_alloc(size) };
+    if ptr.is_null() { return Err(Error::NoSpace); }
+    let result = op(unsafe { core::slice::from_raw_parts_mut(ptr,size) });
+    unsafe { ntfs_rs_encoded_free(ptr,size); }
+    result
+}
+
+#[cfg(test)]
+fn with_encoded_workspace<T>(op: impl FnOnce(&mut [u8]) -> Result<T>) -> Result<T> {
+    op(&mut std::vec![0; format::efs::MAX_METADATA])
+}
+
 fn read_file(
     boot_bytes: &[u8],
     context: *mut c_void,
@@ -604,6 +641,7 @@ fn read_file(
     reference: u64,
     offset: u64,
     output: &mut [u8],
+    keyed: bool,
 ) -> Result<()> {
     let boot = BootSector::parse(boot_bytes)?;
     let record_size = boot.record_bytes as usize;
@@ -624,6 +662,17 @@ fn read_file(
     if record.sequence_number()? != reference_sequence(reference) || record.flags()? & 3 != 1 {
         return Err(Error::InvalidRecord);
     }
+    let attributes = format::std_info::read(&record)?.attributes;
+    if keyed && attributes & format::std_info::ENCRYPTED == 0 { return Err(Error::NotPermitted); }
+    let data = record.local_attribute(ATTR_DATA, &[])?;
+    if let Some(attr) = data {
+        let flags = attr.flags()?;
+        if flags & (format::mft::attribute_layout::COMPRESSED | format::mft::attribute_layout::ENCRYPTED) != 0 || attributes & (format::std_info::ENCRYPTED | format::std_info::COMPRESSED) != 0 {
+            if flags & format::mft::attribute_layout::ENCRYPTED != 0 && !keyed { return Err(Error::NotPermitted); }
+            return with_encoded_workspace(|work| format::encoded_stream::read(&mut volume,&record,attr,offset,output,work,keyed));
+        }
+    }
+    if attributes & format::std_info::ENCRYPTED != 0 { return Err(Error::NotPermitted); }
     volume.read_data_resolved(&mft, &record, number, &mut extension_space[..boot.record_bytes as usize], offset, output)
 }
 
@@ -634,19 +683,12 @@ fn lookup_name(
     scratch: &mut [u8],
     parent_reference: u64,
     requested: &[u8],
-    escaped: bool,
     cached_upcase: Option<&[u8]>,
 ) -> Result<Option<u64>> {
     let mut requested_units = [0_u16; format::linux_names::MAX_UNITS];
     let mut encoded = [0_u8; format::filename_metadata::MAX_NAME_BYTES];
-    let unit_count = if escaped {
-        format::linux_names::encode_linux(requested, &mut encoded)?
-    } else {
-        format::linux_names::encode(requested, &mut encoded)?
-    } / 2;
-    for (unit, value) in requested_units.iter_mut().zip(format::bytes::units(&encoded[..unit_count * 2])) {
-        *unit = value;
-    }
+    let length = format::linux_names::encode_linux(requested, &mut encoded)?;
+    let key = &encoded[..length];
     let boot = BootSector::parse(boot_bytes)?;
     let mut volume = Volume::new(Device { context, callback }, boot)?;
     let reserve = if cached_upcase.is_some() { 0 } else { UPCASE_RESERVE };
@@ -673,20 +715,28 @@ fn lookup_name(
             &upcase_space[..UPCASE_BYTES]
         }
     })?;
-    let requested_units = &requested_units[..unit_count];
-    let mut exact = None;
-    // Every spelling of the name collates Equal, so the search still sees
-    // each candidate and each conflicting duplicate.
-    let order = |entry: &format::index::IndexEntry<'_>| Ok(table.collate(requested_units, entry.name));
-    volume.search_directory(&parent, &mut index_space[..], order, |entry| {
-        if entry.name.code_units().eq(requested_units.iter().copied()) {
-            if exact.replace(entry.file_reference).is_some() {
-                return Err(Error::InvalidIndex);
-            }
+    let requested_units = &mut requested_units[..length / 2];
+    for spelling in format::linux_names::spellings(key) {
+        for (slot, unit) in requested_units.iter_mut().zip(spelling.units(key)) {
+            *slot = unit;
         }
-        Ok(())
-    })?;
-    Ok(exact)
+        let mut exact = None;
+        // Every spelling of the name collates Equal, so the search still sees
+        // each candidate and each conflicting duplicate.
+        let order = |entry: &format::index::IndexEntry<'_>| Ok(table.collate(requested_units, entry.name));
+        volume.search_directory(&parent, &mut index_space[..], order, |entry| {
+            if entry.name.code_units().eq(requested_units.iter().copied()) {
+                if exact.replace(entry.file_reference).is_some() {
+                    return Err(Error::InvalidIndex);
+                }
+            }
+            Ok(())
+        })?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+    }
+    Ok(None)
 }
 
 /// The caller's in-memory copy of $UpCase, if it keeps one.
@@ -804,9 +854,8 @@ fn enumerate_directory(
     // Resuming after a name keeps a reader's place when earlier entries were
     // deleted meanwhile (rm -r unlinks each batch before reading the next);
     // an ordinal would then skip as many entries as were removed.
-    let mut resume_key = [0_u8; format::filename_metadata::MAX_NAME_BYTES];
     let resume = match resume {
-        Some(name) => {
+        Some(key) => {
             let table = match cached_upcase {
                 Some(table) => table,
                 None => {
@@ -818,8 +867,7 @@ fn enumerate_directory(
                     &upcase_space[..UPCASE_BYTES]
                 }
             };
-            let length = format::linux_names::encode_linux(name, &mut resume_key)?;
-            Some((&resume_key[..length], table))
+            Some((key, table))
         }
         None => None,
     };
@@ -869,7 +917,18 @@ fn enumerate_directory(
             // SAFETY: name is live for the synchronous C callback,
             // which copies it into the VFS directory context.
             let kind = listed_type(entry.file_name_value, attributes)?;
-            let result = unsafe { emit(emit_context, name.as_ptr(), length, entry.file_reference, ordinal, kind) };
+            let result = unsafe {
+                emit(
+                    emit_context,
+                    name.as_ptr(),
+                    length,
+                    entry.file_reference,
+                    ordinal,
+                    kind,
+                    entry.name.utf16le.as_ptr(),
+                    entry.name.utf16le.len(),
+                )
+            };
             if result > 0 {
                 full = true;
             } else if result < 0 {
@@ -1193,6 +1252,38 @@ pub unsafe extern "C" fn ntfs_rs_read_file(
     output: *mut u8,
     output_length: usize,
 ) -> c_int {
+    unsafe { read_file_abi(data,length,context,callback,scratch,scratch_length,reference,offset,output,output_length,false) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ntfs_rs_read_efs(
+    data: *const u8,
+    length: usize,
+    context: *mut c_void,
+    callback: ReadCallback,
+    scratch: *mut u8,
+    scratch_length: usize,
+    reference: u64,
+    offset: u64,
+    output: *mut u8,
+    output_length: usize,
+) -> c_int {
+    unsafe { read_file_abi(data,length,context,callback,scratch,scratch_length,reference,offset,output,output_length,true) }
+}
+
+unsafe fn read_file_abi(
+    data: *const u8,
+    length: usize,
+    context: *mut c_void,
+    callback: ReadCallback,
+    scratch: *mut u8,
+    scratch_length: usize,
+    reference: u64,
+    offset: u64,
+    output: *mut u8,
+    output_length: usize,
+    keyed: bool,
+) -> c_int {
     if data.is_null()
         || context.is_null()
         || scratch.is_null()
@@ -1207,7 +1298,7 @@ pub unsafe extern "C" fn ntfs_rs_read_file(
     let boot = unsafe { core::slice::from_raw_parts(data, length) };
     let space = unsafe { core::slice::from_raw_parts_mut(scratch, scratch_length) };
     let bytes = unsafe { core::slice::from_raw_parts_mut(output, output_length) };
-    match read_file(boot, context, callback, space, reference, offset, bytes) {
+    match read_file(boot, context, callback, space, reference, offset, bytes, keyed) {
         Ok(()) => 0,
         Err(error) => ffi_error(error),
     }
@@ -1247,12 +1338,7 @@ pub unsafe extern "C" fn ntfs_rs_lookup_name(
     let requested = unsafe { core::slice::from_raw_parts(name, name_length) };
     // SAFETY: a non-null table is the caller's validated copy, live for the call.
     let cached = unsafe { cached_upcase(upcase) };
-    // Win32-forbidden characters are stored escaped. A name stored before
-    // that convention holds them unchanged: find it too.
-    let found = match lookup_name(boot, context, callback, space, parent_reference, requested, true, cached) {
-        Ok(None) => lookup_name(boot, context, callback, space, parent_reference, requested, false, cached),
-        found => found,
-    };
+    let found = lookup_name(boot, context, callback, space, parent_reference, requested, cached);
     match found {
         Ok(Some(reference)) => {
             // SAFETY: C provided a writable, aligned u64.
@@ -1293,6 +1379,8 @@ pub unsafe extern "C" fn ntfs_rs_readdir(
         || emit_context.is_null()
         || length != 512
         || (scratch_length != needed && scratch_length != LOOKUP_SCRATCH_BYTES)
+        || resume_length > format::filename_metadata::MAX_NAME_BYTES
+        || resume_length % 2 != 0
         || (resume_length != 0 && resume.is_null())
     {
         return -22;

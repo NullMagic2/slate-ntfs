@@ -5,7 +5,7 @@
 
 [package]
 name = "slate-ntfs"
-version = "0.7.9"
+version = "0.8.0"
 edition = "2021"
 license = "MIT"
 description = "Pure Rust NTFS on-disk validation core"
@@ -37,3 +37,7 @@ std = []
 [profile.release]
 overflow-checks = true
 
+
+[dependencies]
+des = { version = "=0.8.1", default-features = false, features = ["zeroize"] }
+md-5 = { version = "=0.10.6", default-features = false, features = ["force-soft"] }

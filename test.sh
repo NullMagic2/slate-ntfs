@@ -26,6 +26,7 @@ No selector (or --list) lists choices without running tests. No implicit all.
   checker:consistency  Allocation/graph/security/mirror diagnostics
   checker:broader      Attribute-list ownership, collation and security inventory
   checker:repair       Copy-only allocation repair and interrupted publication
+  checker:plan-progress --image IMAGE [--pending-image IMAGE] Automatic repair-plan phase reporting
   checker:filename-cache Cached filename preservation and genuine bitmap repair
   checker:semantic     Quota/object-ID repair and reserved bitmap reconstruction
   checker:objects --all|--cases CASE[,CASE]  Object-ID and reparse repair controls
@@ -60,6 +61,8 @@ No selector (or --list) lists choices without running tests. No implicit all.
   writer:offline-check Retained dirty/full-check flags, park/resume and failure boundaries
   writer:current-checkpoint Empty LFS 2.0 checkpoint handoff and interruption
   writer:foreign-checkpoint Nonzero-client checkpoint handoff and interruption
+  writer:efs-streams   Verify encrypted file, directory and stream creation on an image
+  writer:efs-mapping   Verify mapped I/O on a disposable mount and revoke its test key
   writer:lifecycle     Core creation/deletion on SLATE_LIFECYCLE_SOURCE copy
   writer:metadata [DIR] B-tree rename/move, native ACLs, $MFT growth, crash matrix (root)
   writer:namespace-safety DIR Direct-engine descendant-move refusal
@@ -69,6 +72,7 @@ No selector (or --list) lists choices without running tests. No implicit all.
   format:admin         Formatter/permission APIs (root, disposable images)
   format:geometry      Formatter geometry matrix
   kernel:probe         FFI tests; set NTFS_RS_TEST_IMAGE for image checks
+  kernel:space-vm      Reproduce and prevent statfs panics in a private TCG guest (--help)
   kernel:images        Disposable parser/FFI read images
   kernel:mount         Live read-only module test (root, matching kernel)
   kernel:permissions   Live permission test (root)
@@ -87,10 +91,17 @@ No selector (or --list) lists choices without running tests. No implicit all.
   kernel:namespace DIR Live rename and multi-page transaction interruption tests
   kernel:lifecycle DIR Live file creation/deletion and allocation reuse tests
   kernel:lifecycle-crashes DIR Creation/MFT-growth/deletion interruption recovery
+  kernel:parallel-crash-vm Private VM parallel creation, power cuts and low-memory recovery (--help)
+  writing:report --output DIR Regenerate the writing matrix and linked recorded evidence
+  writing:windows --help Native Windows fixture checks through an existing guest agent
+  writing:access-vm --help Build mounted ACL and WSL metadata fixtures in a private VM
+  writing:compaction --help Capture, recover and judge every tail-compaction boundary
+  writing:prefix --help Wine/Proton keyboard, save and optional installed-game controls
   kernel:acl DIR       Live system.ntfs_security, chown and rename test (root, new directory)
   kernel:volume-flags DIR Journaled mount/unmount flag interruption and mirror recovery
   kernel:compatibility DIR Linux/native policies, modes, names and tree lifecycle
   kernel:application-views DIR Shared writable views and per-application launcher
+  kernel:mapped-writeback  Exercise mapped writes on a disposable mount and verify after remount
   kernel:vfs           Full mounted VFS regression (root, disposable image)
   kernel:shutdown      write_inode/freeze/remount-ro/full-sync shutdown lifecycle
   kernel:geometry-vm   Geometry, scattered metadata and full-volume deletion (--help)
@@ -223,6 +234,7 @@ case "$selector" in
     recovery:bitmap) exec python3 src/tests/recovery/test_bitmap_replay.py "$@" ;;
     recovery:advanced) exec python3 src/tests/recovery/test_advanced_replay.py "$@" ;;
     checker:consistency) exec python3 src/tests/checker/test_consistency.py "$@" ;;
+    checker:plan-progress) exec python3 src/tests/checker/test_plan_progress.py "$@" ;;
     checker:repair) exec python3 src/tests/checker/test_repair.py "$@" ;;
     checker:filename-cache) exec python3 src/tests/checker/test_filename_cache.py "$@" ;;
     checker:semantic) exec python3 src/tests/checker/test_semantic_repair.py "$@" ;;
@@ -284,6 +296,8 @@ case "$selector" in
     writer:offline-check) exec cargo test --test writer_lifecycle --locked offline_check_request "$@" ;;
     writer:current-checkpoint) exec cargo test --test writer_lifecycle --locked checked_markers::current_lfs_checkpoint "$@" ;;
     writer:checked-markers) exec cargo test --test writer_lifecycle --locked checked_markers::checked_log_handoff "$@" ;;
+    writer:efs-mapping) exec /usr/bin/python3 src/tests/writer/test_efs_mapping.py "$@" ;;
+    writer:efs-streams) exec /usr/bin/python3 src/tests/writer/test_efs_stream.py "$@" ;;
     writer:lifecycle) exec cargo test --test writer_lifecycle --locked "$@" ;;
     writer:metadata) exec python3 src/tests/writer/test_metadata_writer.py "$@" ;;
     writer:namespace-safety) exec python3 src/tests/writer/test_namespace_safety.py "$@" ;;
@@ -293,6 +307,7 @@ case "$selector" in
     format:admin) exec python3 ntfs_utils/tests/test_format_admin.py "$@" ;;
     format:geometry) exec python3 ntfs_utils/tests/test_format_geometries.py "$@" ;;
     kernel:probe) exec cargo test --test kernel_probe --locked "$@" ;;
+    kernel:space-vm) exec python3 kernel/tests/test_space_vm.py "$@" ;;
     kernel:images) exec bash kernel/tests/test_image_reads.sh "$@" ;;
     kernel:mount) exec bash kernel/tests/test_wsl_module.sh "$@" ;;
     kernel:permissions) exec bash kernel/tests/test_kernel_permissions.sh "$@" ;;
@@ -330,10 +345,17 @@ case "$selector" in
     kernel:namespace) exec python3 kernel/tests/test_kernel_namespace.py "$@" ;;
     kernel:lifecycle) exec python3 kernel/tests/test_kernel_lifecycle.py "$@" ;;
     kernel:lifecycle-crashes) exec python3 kernel/tests/test_kernel_lifecycle_crashes.py "$@" ;;
+    kernel:parallel-crash-vm) exec python3 kernel/tests/test_parallel_crash_vm.py "$@" ;;
+    writing:report) exec python3 tests/writing/report.py "$@" ;;
+    writing:windows) exec python3 tests/windows/guest_agent.py "$@" ;;
+    writing:access-vm) exec python3 kernel/tests/test_writing_access_vm.py "$@" ;;
+    writing:compaction) exec python3 tests/writing/compaction.py "$@" ;;
+    writing:prefix) exec python3 kernel/tests/test_wine_prefix.py "$@" ;;
     kernel:acl) exec python3 kernel/tests/test_kernel_acl.py "$@" ;;
     kernel:volume-flags) exec python3 kernel/tests/test_kernel_volume_flags.py "$@" ;;
     kernel:compatibility) exec python3 kernel/tests/test_linux_compatibility.py "$@" ;;
     kernel:application-views) exec python3 kernel/tests/test_application_views.py "$@" ;;
+    kernel:mapped-writeback) exec python3 kernel/tests/test_mapped_writeback.py "$@" ;;
     kernel:vfs) exec python3 kernel/tests/test_kernel_vfs.py "$@" ;;
     kernel:shutdown) exec python3 kernel/tests/test_kernel_shutdown.py "$@" ;;
     kernel:geometry-vm) exec python3 kernel/tests/test_geometry_vm.py "$@" ;;

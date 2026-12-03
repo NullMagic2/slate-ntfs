@@ -304,3 +304,219 @@ fn confirmed_cancellation_retains_resumable_repair() {
     assert_eq!(std::fs::read(&source).unwrap(), original);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+#[ignore = "requires the full-volume marked-orphan fixture from writer_lifecycle"]
+fn full_volume_orphan_completion_resumes_without_free_clusters() {
+    let source = std::path::PathBuf::from(std::env::var_os("SLATE_FULL_ORPHAN_RECOVERY_SOURCE").unwrap());
+    let output = std::path::PathBuf::from(std::env::var_os("SLATE_FULL_ORPHAN_RECOVERY_OUTPUT").unwrap());
+    std::fs::create_dir(&output).unwrap();
+    let image = output.join("recovered.img");
+    let journal = output.join("replay.journal");
+    let original = std::fs::read(&source).unwrap();
+    std::fs::write(&image, &original).unwrap();
+    let open_image = || OpenOptions::new().read(true).write(true).open(&image).unwrap();
+    let operation = InPlaceOperation::Replay(CompletionMode::Replay(None));
+    let number = std::env::var("SLATE_FULL_ORPHAN_REFERENCE").unwrap().parse::<u64>().unwrap();
+    let boot = checker::probe(&source).unwrap().boot;
+    let changes = completion_plan(&source, CompletionMode::Replay(None)).unwrap();
+    let mut volume = Volume::new(Image::open(&source).unwrap(), boot).unwrap();
+    let zero = checker::consistency::mft_image(&mut volume).unwrap();
+    let mft = MftRecord::from_decoded(&zero).unwrap();
+    let mut raw = vec![0; boot.record_bytes as usize];
+    volume.read_mft_record(&mft, ntfs_rs::mft::reference_number(number), &mut raw).unwrap();
+    let record = MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+    let list = record.attributes().map(|result| result.unwrap()).find(|attr| attr.kind == ntfs_rs::mft::ATTR_ATTRIBUTE_LIST).unwrap();
+    let mut list_ranges = Vec::new();
+    plan_nonresident_overwrite(list, boot, 0, list.initialized_size().unwrap(), |span| {
+        list_ranges.push(span.physical_offset..span.physical_offset + span.length);
+        Ok(())
+    })
+    .unwrap();
+    let overwrite = changes.iter().map(|result| result.unwrap()).position(|patch| {
+        patch.before != patch.after && list_ranges.iter().any(|span| patch.physical < span.end && span.start < patch.physical + patch.after.len() as u64)
+    })
+    .expect("recovery must rewrite the original list allocation");
+    // The journal sync and flag guards precede the first changed list patch.
+    let interruption = (overwrite as u64) + JOURNAL_FLAG_GUARDS + 2;
+    let interrupted = apply_in_place_journal(
+        open_image(),
+        &journal,
+        false,
+        None,
+        operation,
+        Some(interruption),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(interrupted.to_string().contains("injected in-place repair interruption"));
+    assert!(journal.exists());
+    apply_in_place_journal(open_image(), &journal, true, None, operation, None, &mut |_| {}).unwrap();
+    let report = checker::check_device(&image, Default::default(), None).unwrap();
+    assert!(report.passed() && report.write_ready());
+    assert_eq!(report.volume_flags & ntfs_rs::volume_info::VOLUME_IS_DIRTY, 0);
+    assert!(!journal.exists() && output.join("replay.journal.completed").exists());
+    assert!(std::fs::read(&source).unwrap() == original);
+}
+
+#[test]
+#[ignore = "requires SLATE_CURRENT_REPAIR_SOURCE pointing to an owned clean disposable image"]
+fn obsolete_repair_preserves_current_bytes_and_replaces_journal_durably() {
+    use ntfs_rs::mft::system_record;
+    const CURRENT_BYTE: u8 = 0x33;
+    const OLD_BYTE: u8 = 0x11;
+    const OBSOLETE_BYTE: u8 = 0x22;
+    const BITS_PER_BYTE: u64 = u8::BITS as u64;
+    const JOURNAL_ENTRY_COUNT: u64 = 5;
+    let source = std::path::PathBuf::from(std::env::var_os("SLATE_CURRENT_REPAIR_SOURCE").unwrap());
+    let original = std::fs::read(&source).unwrap();
+    let boot = checker::probe(&source).unwrap().boot;
+    let mut volume = Volume::new(Image::open(&source).unwrap(), boot).unwrap();
+    let zero = checker::consistency::mft_image(&mut volume).unwrap();
+    let mft = MftRecord::from_decoded(&zero).unwrap();
+    let mut bitmap_raw = vec![0; boot.record_bytes as usize];
+    volume.read_mft_record(&mft, system_record::BITMAP, &mut bitmap_raw).unwrap();
+    let bitmap_record = MftRecord::parse(&mut bitmap_raw, boot.bytes_per_sector).unwrap();
+    let bitmap = bitmap_record.stream(ATTR_DATA, &[]).unwrap();
+    let clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
+    let free = (0..clusters)
+        .find(|cluster| {
+            let mut byte = [0];
+            volume.read_attribute(bitmap, cluster / BITS_PER_BYTE, &mut byte).unwrap();
+            byte[0] & (1 << (cluster % BITS_PER_BYTE)) == 0
+        })
+        .expect("fixture needs one unallocated cluster");
+    let physical = free * u64::from(boot.cluster_bytes);
+    let mut current = original.clone();
+    current[physical as usize] = CURRENT_BYTE;
+    let mut raw = vec![0; boot.record_bytes as usize];
+    volume.read_mft_record(&mft, system_record::VOLUME, &mut raw).unwrap();
+    let record = MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+    let info = ntfs_rs::volume_info::VolumeInfo::from_record(&record).unwrap();
+    let attribute = record.stream(ntfs_rs::volume_info::ATTR_VOLUME_INFORMATION, &[]).unwrap();
+    let offset = attribute.record_offset()
+        + attribute.resident_value_offset().unwrap()
+        + ntfs_rs::volume_info::VOLUME_FLAGS_OFFSET;
+    let before = info.flags.to_le_bytes().to_vec();
+    let dirty = (info.flags | ntfs_rs::volume_info::VOLUME_IS_DIRTY).to_le_bytes().to_vec();
+    let mut guards = Vec::new();
+    plan_nonresident_overwrite(
+        mft.stream(ATTR_DATA, &[]).unwrap(),
+        boot,
+        system_record::VOLUME * u64::from(boot.record_bytes) + offset as u64,
+        before.len() as u64,
+        |span| {
+            guards.push(Patch::new(span.physical_offset, before.clone(), dirty.clone()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    guards.push(Patch::new(
+        boot.mft_mirror_lcn * u64::from(boot.cluster_bytes)
+            + system_record::VOLUME * u64::from(boot.record_bytes)
+            + offset as u64,
+        before.clone(),
+        dirty.clone(),
+    ));
+    let mut encoded = InPlaceOperation::Repair.magic().to_vec();
+    for word in [0, original.len() as u64, boot.serial_number, JOURNAL_ENTRY_COUNT] {
+        encoded.extend_from_slice(&word.to_le_bytes());
+    }
+    let changes = guards
+        .iter()
+        .cloned()
+        .chain([Patch::new(physical, vec![OLD_BYTE], vec![OBSOLETE_BYTE])])
+        .chain(guards.iter().rev().map(|guard| Patch::new(guard.physical, dirty.clone(), before.clone())));
+    for change in changes {
+        encoded.extend_from_slice(&change.physical.to_le_bytes());
+        encoded.extend_from_slice(&(change.before.len() as u64).to_le_bytes());
+        encoded.extend_from_slice(&change.before);
+        encoded.extend_from_slice(&change.after);
+    }
+    encoded.extend_from_slice(&repair_checksum(0, &encoded).to_le_bytes());
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("slate-current-repair-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    const LAST_REPLACEMENT_BOUNDARY: u64 = 11;
+    for boundary in std::iter::once(None).chain((1..=LAST_REPLACEMENT_BOUNDARY).map(Some)) {
+        let case = directory.join(format!("boundary-{boundary:?}"));
+        std::fs::create_dir(&case).unwrap();
+        let image = case.join("volume.img");
+        let journal = case.join("repair.journal");
+        std::fs::write(&image, &current).unwrap();
+        std::fs::write(&journal, &encoded).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(crate::linux::PRIVATE_FILE_MODE)).unwrap();
+        let open = || OpenOptions::new().read(true).write(true).open(&image).unwrap();
+        assert!(checker::consistency::audit(&image, boot, Default::default()).unwrap().passed());
+        let error = apply_in_place_journal(open(), &journal, true, None, InPlaceOperation::Repair, None, &mut |_| {})
+            .unwrap_err();
+        assert!(error.to_string().contains("preimage conflict"));
+        assert_eq!(std::fs::read(&image).unwrap(), current);
+        let result = apply_repair_journal(
+            open(),
+            &journal,
+            true,
+            None,
+            InPlaceOperation::Repair,
+            boundary,
+            &mut |_| {},
+            ResumePolicy::Current,
+        );
+        if let Err(error) = result {
+            assert!(error.to_string().contains("injected in-place repair interruption"));
+            if journal.exists() {
+                apply_repair_journal(
+                    open(),
+                    &journal,
+                    true,
+                    None,
+                    InPlaceOperation::Repair,
+                    None,
+                    &mut |_| {},
+                    ResumePolicy::Current,
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(std::fs::read(&image).unwrap(), current);
+        let archived: Vec<_> = std::fs::read_dir(&case)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "superseded"))
+            .collect();
+        assert!(!archived.is_empty());
+        for path in archived {
+            assert_eq!(std::fs::read(path).unwrap(), encoded);
+        }
+        assert!(journal.with_extension("journal.completed").exists());
+        assert!(!journal.exists());
+    }
+    let refused = directory.join("refused");
+    std::fs::create_dir(&refused).unwrap();
+    let image = refused.join("volume.img");
+    let journal = refused.join("repair.journal");
+    let mut damaged = current.clone();
+    let mft_offset = (boot.mft_lcn * u64::from(boot.cluster_bytes)) as usize;
+    damaged[mft_offset] = b'X';
+    std::fs::write(&image, &damaged).unwrap();
+    std::fs::write(&journal, &encoded).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(crate::linux::PRIVATE_FILE_MODE)).unwrap();
+    let result = apply_repair_journal(
+        OpenOptions::new().read(true).write(true).open(&image).unwrap(),
+        &journal,
+        true,
+        None,
+        InPlaceOperation::Repair,
+        None,
+        &mut |_| {},
+        ResumePolicy::Current,
+    );
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&journal).unwrap(), encoded);
+    assert_eq!(std::fs::read(&image).unwrap(), damaged);
+    assert_eq!(std::fs::read_dir(&refused).unwrap().count(), 2);
+    std::fs::remove_dir_all(directory).unwrap();
+    assert_eq!(std::fs::read(source).unwrap(), original);
+}

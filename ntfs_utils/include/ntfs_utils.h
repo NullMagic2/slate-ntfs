@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 #define NTFS_UTILS_ABI_VERSION 2u
 #define NTFS_UTILS_KIND_ALL 0u
@@ -53,6 +54,26 @@ typedef struct ntfs_device_info_v3 {
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Transfer plaintext through io_fd. A write requires an exclusive working image copy. */
+typedef bool (*ntfs_efs_unlock)(const uint8_t *thumbprint, const uint8_t *wrapped, size_t length, uint8_t *key);
+int ntfs_utils_efs_transfer(int image_fd, const char *path, int io_fd, bool write, ntfs_efs_unlock unlock, char *message, size_t length);
+/* Stream creation requires a UTF-8 stream name. File and directory creation require NULL. */
+enum ntfs_efs_operation {
+    NTFS_EFS_READ = 0,
+    NTFS_EFS_REPLACE = 1,
+    NTFS_EFS_CREATE = 2,
+    NTFS_EFS_CREATE_FILE = 3,
+    NTFS_EFS_CREATE_DIRECTORY = 4
+};
+int ntfs_utils_efs_transfer_stream(int image_fd, const char *path, const char *stream, int io_fd, uint32_t operation,
+                                   ntfs_efs_unlock unlock, char *message, size_t length);
+
+/* Return the EFS algorithm identifier on success or zero on failure. The key buffer holds 32 bytes. */
+typedef uint32_t (*ntfs_efs_unlock_algorithm)(const uint8_t *thumbprint, const uint8_t *wrapped, size_t length, uint8_t *key);
+typedef size_t (*ntfs_efs_wrap)(uint8_t *guid, uint8_t *thumbprint, uint8_t *wrapped, size_t capacity);
+int ntfs_utils_efs_transfer_with_key(int image_fd, const char *path, const char *stream, int io_fd, uint32_t operation,
+                                     ntfs_efs_unlock_algorithm unlock, ntfs_efs_wrap wrap, char *message, size_t length);
 
 int ntfs_utils_probe_v3(const char *path, ntfs_device_info_v3 *out,
     size_t out_size, char *error_buffer, size_t error_length);
@@ -156,17 +177,15 @@ typedef struct ntfs_repair_progress {
 /* Rescue target is an external archive, never a mountable image. Good sectors
  * carry original offsets and checksums; unresolved sectors have no payload.
  * Resume retries missing sectors, keeping durable good copies. */
-/* Phases: 0 plan, 1 MFT scan, 2 families, 3 directories, 4 allocation,
- * 5 security, 6 audit, 7 copy, 8 replay, 9 external journal, 10 repair writes,
- * 11 verification, 12 publication, 13 complete, 14 failed.
- * Counts are phase-relative work coverage, not device I/O traffic or an
- * estimated overall percentage. Revalidation can repeat a scan phase.
- * Copy counts advance on transfer; repair counts advance after flush. Only
- * phase 13 means the requested operation finished. For rescue it means all
- * sectors were preserved, not that NTFS structures are valid. Rescue counts
- * advance after archive fsync; phase 14 can mean unresolved sectors remain. */
+/* Phases: 0 plan, 1 MFT, 2 families, 3 directories, 4 allocation, 5 security,
+ * 6 audit, 7 copy, 8 replay, 9 journal, 10 writes, 11 verify, 12 publish,
+ * 13 complete, 14 failed, 15 metadata indexes. Only 13 means requested work
+ * finished; rescue completion means sectors preserved, not NTFS validity. */
 int ntfs_utils_repair_start(const char *source, const char *target, uint32_t mode,
                     ntfs_repair_job **out, char *error_buffer, size_t error_length);
+/* Counts are phase-relative coverage, not I/O traffic or an overall estimate.
+ * Scan phases may repeat. Copy counts advance on transfer, repairs after
+ * flush, rescue after archive fsync. Phase 14 may mean unresolved sectors. */
 int ntfs_utils_repair_progress(const ntfs_repair_job *job,
                     ntfs_repair_progress *out, size_t out_size, uint32_t *finished);
 /* wait returns NTFS_ADMIN_*, is repeatable and may run alongside progress.

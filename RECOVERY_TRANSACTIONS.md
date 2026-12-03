@@ -698,15 +698,36 @@ Run the existing native-replay and repair crash matrices, plus:
 
 ## One-command offline check
 
+`ntfs-chkdsk --repair-plan SOURCE` displays its current phase automatically,
+including journal replay, record scanning, directory and metadata-index checks,
+and the final audit. Known totals show phase-relative progress. Explicit
+`--progress` selects structured progress lines; the plan summary stays on stdout.
+
 `offline_check` is one sequence shared by
-`ntfs-chkdsk --repair DEVICE` and `fsck.ntfsrs`. Each step runs as a child
+`ntfs-chkdsk --auto DEVICE`, its alias `--repair`, and `fsck.ntfsrs`.
+Automatic mode checks and repairs without a confirmation prompt, including
+resuming retained work. A volume marked clean with an empty journal keeps the
+existing fast path; `--force --auto` requests a full check regardless.
+Pending ordinary repair journals fence desktop mounts and mount-time replay,
+including installations without scheduled boot jobs. A valid interrupted plan
+resumes directly. An authenticated obsolete ordinary plan may be replaced only
+after a complete current-state audit finds no owning-metadata errors; stale
+object-ID lookup rows may be rebuilt from surviving file identities. The full
+replacement candidate must also pass its audit. Its durable journal replaces
+the active name atomically after the previous journal has a durable backup.
+Corrupt journals, scheduled jobs and unresolved structural conflicts retain
+strict recovery requirements. The existing `--resume-repair` backend stays exact;
+the automatic runner uses `--resume-current-repair` for ordinary work.
+Each step runs as a child
 `ntfs-chkdsk` process with `--progress` and is followed by a full check:
 
 1. Resolve the device, take `/run/slate-ntfs/offline-MAJOR:MINOR.lock` for the
    whole run. The mount helper takes the same lock, so an automounter cannot
-   claim the device between two steps. A read-write mount is refused. A
-   read-only mount, which the helper leaves when it could not recover the
-   volume, is unmounted by a repair run if nothing is using it; a check-only
+   claim the device between two steps. Both holders publish their active phase
+   to `/run/slate-ntfs/offline-MAJOR:MINOR.status` so a waiting repair reports
+   what the mount helper is doing as its phase changes. A read-write mount is
+   refused. A read-only mount, which the helper leaves when it could not recover
+   the volume, is unmounted by a repair run if nothing is using it; a check-only
    run refuses it.
 2. Report a volume clean without a scan when nothing asks for work: no check or
    work-request flag, no unsupported flag, no unreplayed or unreviewed journal,

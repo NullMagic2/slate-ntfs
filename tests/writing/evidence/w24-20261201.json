@@ -1,0 +1,65 @@
+{
+  "matrix": "W24",
+  "date": "2026-12-01",
+  "scope": "Directory listing sizes and four timestamps in offline repair",
+  "windows": "Windows PE 10.0.26100.9457",
+  "windows_first_enumeration": {
+    "api": "FindFirstFileW / FindNextFileW, before any target file opens",
+    "paths": [
+      "Slate hard link filename.txt",
+      "destination/Slate renamed long file.txt",
+      "compressed long filename.txt"
+    ],
+    "before_sizes": [
+      0,
+      0,
+      0
+    ],
+    "after_sizes": [
+      8,
+      8,
+      32768
+    ],
+    "after_last_write_times_matched": true,
+    "read_only_chkdsk_exits": [
+      0,
+      0
+    ],
+    "sources_unchanged": true
+  },
+  "linux": {
+    "audit_stale_before": 19,
+    "audit_stale_after": 0,
+    "fixture_entries": 12,
+    "index_types": [
+      "resident $INDEX_ROOT",
+      "nonresident $INDEX_ALLOCATION"
+    ],
+    "corrected": "both sizes, all four timestamps including last-access-only staleness, both parents of a hard link, long and DOS names",
+    "geometry_bytes_per_sector": [
+      512,
+      4096
+    ],
+    "with_allocation_error": "cleared stale summaries and repaired a missing cluster bit",
+    "with_pending_journal": "committed redo and unfinished undo verified by ntfscat",
+    "normal_in_place_cli": "ntfs-chkdsk --force --repair returned 1 then 0 on each of two isolated guest disks",
+    "second_image_repair_ranges": 0,
+    "tools_library_suite": "195 passed, 131 ignored; one ignored image regression exercised separately"
+  },
+  "fixtures": [
+    {
+      "path": "/home/x/Documents/Codex/w24-implementation/final/stale.img",
+      "sha256": "fe4c30179e9e13c1c8a5ece3e62aa6dc91bd7036b68001609c5d15a40602ab59",
+      "container_before": "d95c39ea568ea0b640a68b16203415cf4e4ec7ff50746aa7012f7dcc7beb17de",
+      "source_unchanged": true,
+      "container_unchanged": true
+    },
+    {
+      "path": "/home/x/Documents/Codex/w24-implementation/final/repaired.img",
+      "sha256": "57dd3aab77fe5e0f066b0170f238024fc78bc8fc4b4a7912f85a9359fc0afed6",
+      "container_before": "10016b3ca7573809707b86d80bca1759aff623e9d9b0f9426f0ac1762322aa51",
+      "source_unchanged": true,
+      "container_unchanged": true
+    }
+  ]
+}

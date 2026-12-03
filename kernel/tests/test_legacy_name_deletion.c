@@ -69,12 +69,41 @@ static void child_path(const char *folder, char *path, const char *expected)
     require(closedir(directory) == 0 && count == 1, "legacy enumeration");
 }
 
+/* Return one dirent per call so the legacy key is also a resume position. */
+static void check_legacy_cursor(const char *folder, const char *legacy, const char *neighbor)
+{
+    enum { DIRENT_BYTES = 32 };
+    struct dirent64 entry;
+    char path[PATH_MAX];
+    unsigned legacy_count = 0, neighbor_count = 0;
+    ssize_t bytes;
+
+    join(path, folder, neighbor);
+    int file = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, FILE_MODE);
+    require(file >= 0 && close(file) == 0, "create adjacent directory key");
+    int directory = open(folder, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    require(directory >= 0, "open directory for paginated listing");
+    while ((bytes = syscall(SYS_getdents64, directory, &entry, DIRENT_BYTES)) > 0) {
+        require(bytes == entry.d_reclen, "one directory entry per read");
+        legacy_count += !strcmp(entry.d_name, legacy);
+        neighbor_count += !strcmp(entry.d_name, neighbor);
+        require(legacy_count <= 1 && neighbor_count <= 1, "duplicate directory entry");
+    }
+    require(bytes == 0 && legacy_count == 1 && neighbor_count == 1, "resume after the original stored key");
+    require(close(directory) == 0 && unlink(path) == 0, "remove adjacent directory key");
+}
+
 static void legacy_case(const char *folder, size_t ordinal)
 {
     char path[PATH_MAX], renamed[PATH_MAX], normalized[PATH_MAX];
 
     child_path(folder, path, NULL);
     contents(path, legacy_data);
+    const char *name = strrchr(path, '/') + 1;
+    if (!strcmp(name, "trailing?."))
+        check_legacy_cursor(folder, name, "trailingA");
+    if (!strcmp(name, "trailing: "))
+        check_legacy_cursor(folder, name, "trailing:Z");
     if (ordinal % 2) {
         join(renamed, folder, "Normalized");
         join(normalized, folder, "normalized");

@@ -33,13 +33,19 @@ The checks belong to these boundaries:
 | `automount:unit` | User-manager execution, direct invocation and process credential dropping |
 | `permissions:unit` | Policy conversion, write intent, remount outcomes, state verification and translations |
 | `kernel:permission-callback` | Real C callbacks with kernel API test doubles: granted/denied read, execute and directory probes; internal-open credential scope and error unwind in all three open API variants; public mmap identity, noexec and shared-write gates |
+| `kernel:probe space::` / `kernel:space-vm` | Reject short statfs workspaces, propagate read errors, reproduce the legacy buffer panic in a private guest and verify corrected read-only/read-write free-space queries |
+| `writing:compaction` | Export every compaction write/flush boundary with a live tail record, validate native replay and audit, and optionally judge each recovered copy in Windows |
+| `writing:access-vm` / `writing:windows` | Build inherited ACL, overwritten/truncated data and WSL metadata fixtures in a private Linux guest; judge native Windows access, content and metadata through an existing guest agent |
+| `writing:report` | Regenerate the existing writing matrix and copy its recorded evidence without rerunning test suites |
+| `checker:plan-progress` | Disposable images: automatic repair-plan phases, explicit machine progress, unchanged plans and refusal diagnostics |
+| `writing:prefix` | Run keyboard delivery, sharing, atomic save and reopen controls in private Wine/Proton prefixes; optionally capture an installed-game copy under Wine for review |
 | `kernel:desktop-permissions` | Disposable mounted image: GIO capabilities, create/write/rename/delete, group rights, read-only transitions and attribute notifications |
 | `kernel:hidden-moves` / `kernel:hidden-chooser` | Disposable mount: complete GIO moves, default display hiding and GTK show-hidden toggles |
 | `kernel:file-deletion` | Disposable mounted image: GIO Trash, permanent deletion, DOS aliases, compressed streams and subsequent writes |
 | `kernel:hard-link-deletion DIR` | Disposable mounted image: cross-parent hard links, surviving content, last-link removal and retained Windows witnesses |
 | `kernel:legacy-name-deletion DIR` | Disposable legacy-name fixture: deletion, rename, exchange, replacement and canonical/legacy collision precedence |
 | `kernel:deletion-matrix-vm` | Private mounted image: nonempty/open directories, open unlink, Trash, native EFS/ADS/sparse/reparse retirement, DELETE/DELETE_CHILD ACLs, groups, sticky/immutable/append flags and read-only refusal |
-| `kernel:boot-repair-vm` | Scheduled checks, mounted-volume fences, fsck/mount ordering, durable resume and pre-mount NTFS root repair |
+| `kernel:boot-repair-vm` | Scheduled checks, ordinary interrupted repair mount/replay fences, fsck/mount ordering, durable resume and pre-mount NTFS root repair; --cases prepare ordinary-repair selects ordinary recovery |
 | `kernel:shutdown-vm` | Private systemd/logind guest: logout with open deletion orphans, reboot, USB removal, recovered mounts and surviving content |
 | `kernel:reclaim-vm` | Private guest: concurrent creators/readers/deleters with fsync; trace entry/return proves uncached lookups progress during bounded reclamation |
 | `writer:lifecycle` | Real NTFS image creation/deletion and writer durability behavior |
@@ -63,9 +69,11 @@ idle parking and clean remount wait for that count to reach zero. Writeback and
 flush errors poison the session. The shutdown hook remounts surviving writable
 Slate mounts read-only, including data mounts with escaped names. Offline journal
 completion can stage cleanup of marked, zero-link deletion orphans through the
-same core reclaimer. A complete audit before cleanup must find no other class of
-error, and the final audit and writable admission still precede external journal
-publication. Unmarked lost files require separate structural repair.
+same core reclaimer. When the orphan’s attribute list has room for its shorter
+replacement, the private plan can reuse its allocation if fresh space is
+unavailable. The external journal protects that overwrite. A complete audit
+before cleanup must find no other class of error. Final audit and writable
+admission precede publication. Unmarked lost files require structural repair.
 
 The reclaim guest reuses the shutdown runner with a workload-specific helper and
 controller. It registers guest-only kprobes and trace markers, measures lookup
@@ -87,6 +95,12 @@ Shared security descriptor reads resolve the complete checked $Secure family,
 including named SDS runs and indexes in extension records. The permission reader
 and descriptor writer reuse that resolver and its bounded caller workspace;
 foreign or stale extension ownership remains an error.
+
+Free-space counting receives the actual workspace length from the C bridge and
+uses the shared MFT workspace calculation. Every split returns a checked error
+when the buffer is too short. The legacy fixed 256 KiB view could panic when
+the MFT workspace grew; the isolated statfs regression exercises that failure
+without loading the legacy module into the host kernel.
 
 Security repair reuses the core SII/SDH entry encoder and validates packed ID
 keys as well as hash keys. Header recovery requires agreeing complete indexes
@@ -133,7 +147,7 @@ together and their directory layout. Update both when merging or moving code.
 
 ## Current state
 
-Current package and kernel-module version: **0.7.9**. The kernel module is `slate-ntfs.ko`, loaded as `slate_ntfs`; before 0.7.1 it was `ntfs_rs`. The filesystem type stays `ntfsrs`. Both names register that type, so the package and `mount.ntfs` unload a loaded `ntfs_rs` before loading `slate_ntfs`, and the package deletes leftover `ntfs_rs.ko` builds.
+Current package and kernel-module version: **0.8.0**. The kernel module is `slate-ntfs.ko`, loaded as `slate_ntfs`; before 0.7.1 it was `ntfs_rs`. The filesystem type stays `ntfsrs`. Both names register that type, so the package and `mount.ntfs` unload a loaded `ntfs_rs` before loading `slate_ntfs`, and the package deletes leftover `ntfs_rs.ko` builds.
 
 BitLocker metadata parsing and protector unlock run in userspace. `ntfs-mount` builds a dm-crypt mapping for XTS, CBC or CBC-plus-diffuser sectors and a dm-linear view for the relocated NTFS boot region and reserved FVE areas, then mounts that view with the ordinary NTFS kernel driver. Fully encrypted idle volumes may be written; volumes still converting mount read-only. Direct `bitlocker_key=` mounts and the kernel AES bridge are removed. TPM-only unlock and BitLocker creation/removal remain open. Retained synthetic-image mounts and the Ubuntu 22.04 module build pass; real Windows BitLocker image, crash and interoperability validation remain open.
 
@@ -182,6 +196,13 @@ protected in either policy.
 
 The VFS implements mkdir/rmdir, reparse symlinks, Linux special files, temporary files, replacement/exchange/whiteout rename, durable orphans, buffered writes and shared writable mmap. Timestamp persistence, FIEMAP, copy/splice, export handles, leases, cross-view notifications, freeze, bidirectional read-only/writable remount and full-sync shutdown are wired.
 
+A read-only remount of a healthy writer can retain its admission state in the
+same superblock. The bridge requires a whole block device with the kernel's
+raw-write restriction active from admission onward and an unchanged media
+sequence. Before restoring writes, the writer checks both volume records,
+the clean restart pair and its empty checkpoint. Otherwise admission scans the
+allocated MFT records, as it does after unmount or on an unprotected device.
+
 The current source adds split DATA and external directory-index assembly/publication, resident and nonresident attribute lists, and nonresident reparse storage for symlink targets up to 4096 bytes. Admitted 1 KiB or 4 KiB MFT records remain on disk; ordinary record edits use a 16 KiB scratch image. The file table has a separate map sized from its attribute list. Family publication shares the existing transaction engine. Fallocate supports ordinary/KEEP_SIZE allocation, PUNCH_HOLE with KEEP_SIZE, ZERO_RANGE with optional KEEP_SIZE, aligned COLLAPSE_RANGE and INSERT_RANGE, and UNSHARE_RANGE with optional KEEP_SIZE. Parent resolution for exported handles includes extension records; A Rust-backed index scan supplies exportfs name lookup without opening directories.
 
 The writer reaches every journal page through a map of the journal's pieces on the device (`LogMap`), so a journal Windows left fragmented, as it does after growing one on a full volume, is written, wrapped and recovered like a contiguous one. The pieces live in storage the mount lends for the session, sized for as many mapping pairs as the journal's file record can hold, so the map has no limit of its own; only a journal with a hole is refused. A journal may be as large as its format allows, just under 4 GiB (`MAX_LOG_BYTES`), which is also the largest size Windows accepts; the one-time erase of a journal last used by Windows is written in spans of up to 1 MiB. Windows itself declines to grow a journal into free space fragmented below about a megabyte per run.
@@ -192,7 +213,7 @@ Kernel stacks are 16 KiB, and a metadata operation ends in the block layer and t
 
 A directory listing states each entry's file type from the index entry alone: directory or file from the duplicated attributes, link or special file from the duplicated reparse tag; a system-flagged file, which may be an older-style link, is left unknown for the caller to stat. Programs rely on this: GLib's trash code crashes on a listing that leaves types unknown.
 
-Both views accept the characters Windows forbids in a name (`" * : < > ? \ |` and control characters) by escaping them: each is stored as the private-use character U+F000 plus its code, the convention WSL uses, so the on-disk name stays legal for Windows and its checker, and a mounted view shows the original character again. `linux_names` owns this encoding. Lookup and namespace mutation recognize names stored unescaped before that convention, including names in extension records. A canonical exact spelling wins over its legacy spelling; exact spellings win before native case folding, and ambiguous best matches are refused. Removal uses the selected stored filename and index key; new names retain the current encoding policy. The NTFS view keeps refusing what escaping cannot express for new names: a trailing dot or space and the reserved device names.
+Both views accept the characters Windows forbids in a name (`" * : < > ? \ |` and control characters) by escaping them: each is stored as the private-use character U+F000 plus its code, the convention WSL uses, so the on-disk name stays legal for Windows and its checker, and a mounted view shows the original character again. `linux_names` owns this encoding. Lookup and namespace mutation recognize names stored unescaped before that convention, including names in extension records. A canonical exact spelling wins over its legacy spelling; exact spellings win before native case folding, and ambiguous best matches are refused. Removal uses the selected stored filename and index key; new names retain the current encoding policy. The Linux view also escapes the final dot or space as U+F02E or U+F020. Earlier dots and spaces stay literal. A terminal private-use character that would be interpreted as a suffix escape is quoted with U+F000. Lookup tries the current spelling, the earlier punctuation-only spelling and the raw spelling. Directory cursors retain the stored UTF-16 key across reads. The NTFS view still rejects new names ending in a dot or space and reserved device names.
 
 The 2026-09-29 merge adds WSL special-file/device metadata, temporary-file publication fixes, ACL callback wiring, export alias splicing and clean rw-to-ro writer finish. Stat exposes all four timestamps and allocated blocks; alternate-view atime changes reach the canonical inode. Leases share open/write accounting and cross-view break checks. Cached peer notifications cover namespace, data, access and attribute changes.
 
@@ -202,7 +223,7 @@ Full path-based cross-view fanotify routing uses the companion patch for the 6.1
 
 The core, tools, utility library and module build against Mint 22.3/22.1/21.3 kernel headers (6.14/6.8/5.15) and Debian 13/12/11 headers (6.12/6.1/5.10). Header probes select supported writeback, time and freeze APIs. The matching 6.18.33.2 WSL module has mounted and passed retained Ubuntu root boot, suspend and hibernate checks; the distribution builds are compile checks only. ARM64 userspace, freestanding Rust and the complete module cross-build against Ubuntu 6.14 ARM64 4 KiB and 64 KiB page headers pass; ARM64 runtime mount and boot remain unvalidated. Earlier VFS crash results and performance measurements do not validate every subsequent update. Network NFS remains untested.
 
-Ordinary mounted transactions use bounded record slots, 16 KiB logical record images and bounded log, bitmap and index buffers. A hard link loads only the records it changes (`load_namespace_family`) and puts the new name in the base record, the newest extension record holding names, or a new one, so a file keeps thousands of names; readers that do not need every name use the name-free projections (`resolve_record_attributes`, `resolve_record_streams`), and record validation checks attribute IDs past its 128-entry stack table by rescanning. Offline `$BadClus` runs spool to disk, but replacement descriptors and rebuilt family lists still grow in RAM; each encoded mapping segment must fit an MFT record, and extension publication needs free MFT slots. The mounted driver reads and writes a split `$MFT` whose extension records are reachable through earlier segments; it still refuses compression and per-file EFS encryption; full-volume BitLocker is handled below the NTFS parser. Offline mapping and physical relocation cover the validated cases described above. Capacity exhaustion fails the operation. In-place data writes and punch-hole edge zeroing can tear or survive an interrupted metadata operation; user data is not journaled. New layout publication, sparse-range transitions, native Windows replay and physical power loss require validation before use on valuable volumes.
+Ordinary mounted transactions use bounded record slots, 16 KiB logical record images and bounded log, bitmap and index buffers. A hard link loads only the records it changes (`load_namespace_family`) and puts the new name in the base record, the newest extension record holding names, or a new one, so a file keeps thousands of names; readers that do not need every name use the name-free projections (`resolve_record_attributes`, `resolve_record_streams`), and record validation checks attribute IDs past its 128-entry stack table by rescanning. Offline `$BadClus` runs spool to disk, but replacement descriptors and rebuilt family lists still grow in RAM; each encoded mapping segment must fit an MFT record, and extension publication needs free MFT slots. The mounted driver reads and writes a split `$MFT` whose extension records are reachable through earlier segments; the stream engine handles LZNT1 compression and RSA-protected EFS data. Mounted EFS uses the caller’s Linux keyring. An authorized mapping retains its file key for page faults and writeback. Full-volume BitLocker runs below the NTFS parser. Offline mapping and physical relocation cover the validated cases described above. Capacity exhaustion fails the operation. In-place data writes and punch-hole edge zeroing can tear or survive an interrupted metadata operation; user data is not journaled. New layout publication, sparse-range transitions, native Windows replay and physical power loss require validation before use on valuable volumes.
 
 Offline DATA recovery shares one authenticated archive classifier for copy and
 in-place publication. In-place recovery claims an unmounted device exclusively,
@@ -317,7 +338,11 @@ the storage preserves those edits so the cleared block bits are published.
 Eviction hands an orphan to a background reclaim worker, so unlink and close
 return at once; the worker frees it one transaction at a time, flushing the
 device before taking io_lock so lookups keep running. The periodic drain and
-sync_fs settle the device the same way. Only EIO poisons the writer.
+sync_fs settle the device the same way. Only engine-reported session failures
+(via `ntfs_rs_write_failure` when `writer.failed()` is set) and C-side flush or
+`sync_blockdev` I/O errors poison the mount; clean pre-write refusals, including
+pre-write read EIO and ENOSPC on close-time or idle preallocation trims, leave
+the session writable.
 
 `Volume::load_mft` is the one way to read `$MFT`'s record. When the table's
 attributes are spread over several records it assembles them into one logical
@@ -365,11 +390,14 @@ the volume lock between them. Timestamps written back for an inode join the
 pending journal batch; the caller that needs them durable (sync, fsync,
 commit_metadata) supplies the barrier, so sync(2) costs one flush sequence and
 not one per dirty inode. A write to a file with an empty page cache skips the
-write-back, unmap and invalidation walks. Writable admission and the orphan
-scan read the journal, the file table and its bitmap in 64 KiB spans through
-`Volume::scan_mft_records`, and blank file-record slots are formatted 256 at a
-time under one flush. The allocation cursor makes the next search start where
-the previous allocation ended, which serves as the free-space cache.
+write-back, unmap and invalidation walks. Writable admission reads the journal
+and file table in 64 KiB spans, skipping table spans with no allocated slots.
+The scan checks live record structure and bounds the journal generation. It
+also finds the earliest possible orphan, so usual mounts need only one pass.
+If a candidate exists, reclamation starts there and verifies the orphan marker
+and complete record family before freeing anything. Blank file-record slots
+are formatted 256 at a time under one flush. The allocation cursor makes the
+next search start where the previous allocation ended.
 
 An idle writable session parks. When a drain tick sees no journaled change
 since the previous tick, nothing pending, no file open for writing and no queued
@@ -420,7 +448,13 @@ later phase sees the volume as a Windows mount would leave it. `offline_check`
 sequences the steps for both `ntfs-chkdsk --repair` and `fsck.ntfsrs`; it
 holds `/run/slate-ntfs/offline-MAJOR:MINOR.lock` for its whole run and the mount
 helper takes the same lock, so an automounter cannot claim the device between
-two repair steps.
+two repair steps. While holding the lock, both publish their active phase to
+`/run/slate-ntfs/offline-MAJOR:MINOR.status`, so a waiting repair reports what
+the mount helper is doing and a refused mount logs the active offline phase.
+The mount helper requires the lock before mounting or replaying the journal.
+Offline repair uses the mount table to identify the device's views, including
+bind mounts. It can normally unmount a single read-only mount. Multiple
+mount points or busy handles require the caller to release the mounts first.
 
 `boot_repair` persists explicitly requested offline checks in protected per-volume
 jobs. `--schedule-repair`, `--schedule-status` and `--cancel-scheduled-repair` share
@@ -808,11 +842,13 @@ src/
 ├── lib.rs                      Public no_std library root
 ├── crypto/
 │   ├── aes.rs                  Portable constant-time bitsliced AES and key schedule
+│   ├── efs.rs                  RSA recipient metadata and AES-256, 3DES and DESX file sectors
 │   ├── aesni.rs                Userspace AES-NI blocks for offline operations
 │   ├── ccm.rs                  Authenticated VMK/FVEK unwrap
 │   ├── sector.rs               XTS/CBC/Elephant sector transforms
 │   └── sha256.rs               Password/recovery protector stretching
 ├── ondisk/
+│   ├── lznt1.rs                NTFS compression-unit encoding and decoding
 │   ├── attrlist.rs             Parse attribute lists and extension-record references
 │   ├── bitlocker.rs            FVE headers, protectors, unlock and logical sector view
 │   ├── boot.rs                 Parse boot sector and validate volume geometry
@@ -841,6 +877,7 @@ src/
 │   ├── replay.rs               Shared log-window and metadata replay primitives
 │   ├── change_journal.rs       Publish file USNs, change reasons and tracked byte extents
 │   ├── resident_writer.rs      Writer session, journal initialization, and clean finish
+│   ├── encoded_stream.rs       Transactional compression units and encrypted data streams
 │   ├── stream_writer.rs        Writes, append windows, resizing and sparse fallocate ranges
 │   ├── tx.rs                   Assemble/pack record families and stage multi-structure transactions
 │   └── write_plan.rs           Checked stream spans and bounded physical metadata maps
@@ -852,6 +889,7 @@ src/
 │   ├── index_tree.rs           Transactional $I30, $SII, and $SDH B-tree edits
 │   ├── linux_names.rs          Reversible Linux byte names and NTFS UTF-16 names
 │   ├── namespace_writer.rs     Journaled rename and move operations
+│   ├── short_names.rs          Per-volume DOS alias generation and transactional publication
 │   ├── security_create.rs      Inherit native descriptors for new objects
 │   ├── security_writer.rs      Journal descriptor changes and $Secure index updates
 │   ├── unix_metadata.rs        Linux mode and metadata in NTFS EAs
@@ -915,6 +953,7 @@ src/
 
 kernel/
 ├── freestanding.rs             no_std kernel static-library root
+├── efs.c                       Keyring lookup and RSA file-key wrapping for mounted I/O
 ├── ntfs_parser.rs              Read-side Rust/C ABI and shared core inclusion
 ├── writer.rs                   Write-side Rust/C ABI and persistent Writer session
 ├── vfs_bridge.c                Linux VFS callbacks and block-layer I/O
@@ -924,6 +963,14 @@ kernel/
 │   └── wsl-6.18-cross-view-fanotify.patch  Mount snapshots and projected fanotify paths
 ├── rust/                       Freestanding Rust crate manifest
 └── tests/                      Kernel adapter, mount, and crash test sources
+    ├── test_parallel_crash_vm.py QEMU power cuts and recovery with bounded guest RAM
+    ├── parallel_crash_guest.py  Concurrent file creation and durable-content verification
+    ├── test_writing_access_vm.py Private mounted ACL and WSL fixture generation
+    ├── test_space_vm.py        Isolated statfs panic reproduction and corrected query checks
+    ├── space.rs                Userspace FFI workspace and read-error regressions
+    ├── writing/access_guest.py Inherited access, mapped identities and file-content controls
+    ├── benchmark_physical.py   Verified temporary-file writes on an explicitly selected mount
+    ├── test_wine_prefix.py     Private Wine/Proton prefixes and isolated input controls
     ├── root_boot_init           Minimal Linux init stored on a reusable NTFS root image
     ├── test_boot_repair_vm.py   Scheduled data/root repair, interruption and stable-identity controls
     ├── test_root_boot.sh        Two QEMU boots through Ubuntu initramfs, with clean shutdown checks
@@ -932,6 +979,7 @@ kernel/
     ├── power_boot_guest.service Start the power probe after local filesystems mount
     ├── test_power_boot.py       Reuse Ubuntu root and swap images for S3 and hibernation checks
     ├── test_kernel_vfs.py      Disposable mounted VFS, extension, mmap and view checks
+    ├── test_mapped_writeback.py Shared mapped writes, range flushes and remount readback
     ├── test_permission_callback.py  Real C access-probe regression without root
     ├── test_desktop_permissions.py  Live GIO capabilities and permission remounts
     ├── test_hidden_moves.c          GIO display hints and complete recursive moves
@@ -978,6 +1026,11 @@ permissions/rust/               GTK permissions manager and privileged policy ba
             └── icons.rs        Interface icon and avatar loading
 
 tests/                         Integration support, Windows cases, and saved results
+├── writing/                   Matrix snapshot, renderer and compaction recovery runner
+├── windows/guest_agent.py      Private USB fixture attachment and native judge execution
+├── windows/writing_access.ps1 Native inherited-access, content and WSL metadata judge
+├── windows/compaction.ps1      Live-witness and CHKDSK judge for compaction cuts
+├── windows/prefix_probe.c      Native drive, sharing, atomic-save and keyboard witness
 └── windows/verify_repair_interop.ps1  Read-only staged-VHD and native CHKDSK checks
 examples/                      Benchmarks and example drivers
 ~~~

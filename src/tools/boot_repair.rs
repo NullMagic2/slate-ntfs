@@ -454,10 +454,6 @@ fn load(uuid: &str) -> io::Result<Option<Job>> {
     }
 }
 
-fn mount_path(text: &str) -> PathBuf {
-    PathBuf::from(text.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\"))
-}
-
 fn storage_identity(directory: &Path, target: &Path) -> io::Result<(String, String, PathBuf, PathBuf)> {
     let device = fs::metadata(directory)?.dev();
     if device == fs::metadata(target)?.rdev() {
@@ -486,7 +482,7 @@ fn storage_identity(directory: &Path, target: &Path) -> io::Result<(String, Stri
     for line in fs::read_to_string("/proc/self/mountinfo")?.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
         if let [_, _, _, _, point, _, ..] = fields.as_slice() {
-            let point = mount_path(point);
+            let point = crate::linux::mount_path(point.as_bytes());
             if directory.starts_with(&point)
                 && mount.as_ref().is_none_or(|old: &PathBuf| point.as_os_str().len() > old.as_os_str().len())
             {
@@ -988,7 +984,7 @@ fn mount_source(text: &str) -> PathBuf {
             return Path::new("/dev/disk").join(directory).join(value);
         }
     }
-    mount_path(text)
+    crate::linux::mount_path(text.as_bytes())
 }
 
 fn order_before(output: &Path, dependent: &str, repair: &str) -> io::Result<()> {
@@ -1044,7 +1040,7 @@ pub fn generate(output: &Path) -> io::Result<()> {
                     source.file_type().is_block_device() && source.rdev() == target.rdev()
                 });
             if matches {
-                order_before(output, &unit_path(&mount_path(entry_mount))?, &unit)?;
+                order_before(output, &unit_path(&crate::linux::mount_path(entry_mount.as_bytes()))?, &unit)?;
                 order_before(output, &fsck_unit(&source)?, &unit)?;
             }
         }

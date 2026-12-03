@@ -1,0 +1,70 @@
+{
+  "row": "W19",
+  "date": "2026-12-01",
+  "implementation_percent": 100,
+  "verification": "match on fixtures",
+  "scope": "Linux component names ending in an ASCII dot or space and access to canonical, punctuation-only, and raw historical spellings.",
+  "on_disk": "Only the final dot or space is mapped to U+F02E or U+F020. An extra U+F000 quotes a terminal literal escape (including a chain of quotes following it). Interior dots and spaces are unchanged. The stored index key is used for directory pagination.",
+  "compatibility": "The NTFS view continues to reject new names ending in ASCII dot or space. On both views, legacy source names can be renamed or deleted. Existing on-disk suffix codes are interpreted according to this convention.",
+  "windows_naming_reference": "https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file",
+  "linux": "Kernel 7.0.0-44-generic on private images. Exercised raw and mixed legacy names in both views, collision handling, a one-entry getdents64 buffer, file writes and readback after clean remount, directory rename and removal. The longest Linux name tested had 255 bytes.",
+  "windows": "An independent FindFirstFileW/FindNextFileW enumeration checked UTF-16 spellings, rejected unexpected entries and used CreateFileW/ReadFile to verify file contents. Read-only CHKDSK followed on each image.",
+  "images": [
+    {
+      "image": "legacy-linux.img",
+      "sha256": "61a6de89d89802b0951be66e75e565a595f346d43063d3e6d1655292ef01b4d8",
+      "windows_names_and_payloads": 13,
+      "chkdsk_exit": 0,
+      "read_only": true,
+      "slate_check_exit": 0
+    },
+    {
+      "image": "legacy-native.img",
+      "sha256": "7a5af99090f15183033d64b1e9609dcc3e99add4917f05ae206f8879bc5e0ff8",
+      "windows_names_and_payloads": 13,
+      "chkdsk_exit": 0,
+      "read_only": true,
+      "slate_check_exit": 0
+    },
+    {
+      "image": "fresh.img",
+      "sha256": "87e19bc1569f2d6439193cb1f23936b5c2322ea532ab5d640113ad63287c990f",
+      "windows_names_and_payloads": 13,
+      "chkdsk_exit": 0,
+      "read_only": true,
+      "slate_check_exit": 0
+    }
+  ],
+  "regressions": {
+    "regression": [
+      {
+        "passed": 181,
+        "ignored": 4
+      },
+      {
+        "passed": 185,
+        "ignored": 4
+      }
+    ],
+    "resume": [
+      {
+        "passed": 1,
+        "ignored": 0
+      }
+    ],
+    "legacy-final": [
+      {
+        "passed": 1,
+        "ignored": 0
+      }
+    ],
+    "native": [
+      {
+        "passed": 1,
+        "ignored": 0
+      }
+    ]
+  },
+  "module_sha256": "44cb4604910a889f98a67da0229633fb8c73893c457682214e8c4ae321abe3e0",
+  "logs": "/home/x/Documents/Codex/w19-20261201"
+}

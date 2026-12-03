@@ -35,8 +35,8 @@ fn cases() -> Vec<Vec<u8>> {
         b"legacy\x01control".to_vec(),
         b"legacy\xff?\x80".to_vec(),
         "café:旧🦀".as_bytes().to_vec(),
-        b"trailing.".to_vec(),
-        b"trailing ".to_vec(),
+        b"trailing?.".to_vec(),
+        b"trailing: ".to_vec(),
         b"NUL.txt".to_vec(),
     ]);
     names
@@ -184,7 +184,9 @@ fn legacy_names_remove_rename_exchange_and_replace() {
         writer.write(&mut image, legacy, 0, PAYLOAD, &mut scratch).unwrap();
         writer.finish(&mut image, &mut scratch).unwrap();
         for (index, (directory, file, name)) in entries.iter().enumerate() {
-            let owner = rename_stored_key(&mut image, boot, *file, *directory, name, name);
+            // Older writers escaped internal punctuation but left terminal spaces raw.
+            let stored = if name == b"trailing: " { "trailing\u{f03a} ".as_bytes() } else { name.as_slice() };
+            let owner = rename_stored_key(&mut image, boot, *file, *directory, name, stored);
             if index == 0 {
                 assert_ne!(owner, *file, "legacy target must live in a filename extension");
             }

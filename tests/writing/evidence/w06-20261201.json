@@ -1,0 +1,254 @@
+{
+  "row": "W06",
+  "date": "2026-12-01",
+  "scope": "Recover structurally supported dirty NTFS 3.1 volumes with complete native LFS 1.1/2.0 pending histories for writable admission.",
+  "operation_catalog": "https://github.com/torvalds/linux/blob/master/fs/ntfs3/fslog.c",
+  "dispatch_inventory": {
+    "0x00": {
+      "operation": "Noop",
+      "handler": "control and transaction analysis"
+    },
+    "0x01": {
+      "operation": "CompensationLogRecord",
+      "handler": "control and transaction analysis"
+    },
+    "0x02": {
+      "operation": "InitializeFileRecordSegment",
+      "handler": "FILE or resident index target"
+    },
+    "0x03": {
+      "operation": "DeallocateFileRecordSegment",
+      "handler": "FILE or resident index target"
+    },
+    "0x04": {
+      "operation": "WriteEndOfFileRecordSegment",
+      "handler": "FILE or resident index target"
+    },
+    "0x05": {
+      "operation": "CreateAttribute",
+      "handler": "FILE or resident index target"
+    },
+    "0x06": {
+      "operation": "DeleteAttribute",
+      "handler": "FILE or resident index target"
+    },
+    "0x07": {
+      "operation": "UpdateResidentValue",
+      "handler": "FILE or resident index target"
+    },
+    "0x08": {
+      "operation": "UpdateNonresidentValue",
+      "handler": "raw stream or INDX initialization"
+    },
+    "0x09": {
+      "operation": "UpdateMappingPairs",
+      "handler": "FILE or resident index target"
+    },
+    "0x0A": {
+      "operation": "DeleteDirtyClusters",
+      "handler": "dirty mapping lifetime and hotfix"
+    },
+    "0x0B": {
+      "operation": "SetNewAttributeSizes",
+      "handler": "FILE or resident index target"
+    },
+    "0x0C": {
+      "operation": "AddIndexEntryRoot",
+      "handler": "FILE or resident index target"
+    },
+    "0x0D": {
+      "operation": "DeleteIndexEntryRoot",
+      "handler": "FILE or resident index target"
+    },
+    "0x0E": {
+      "operation": "AddIndexEntryAllocation",
+      "handler": "INDX allocation target"
+    },
+    "0x0F": {
+      "operation": "DeleteIndexEntryAllocation",
+      "handler": "INDX allocation target"
+    },
+    "0x10": {
+      "operation": "WriteEndOfIndexBuffer",
+      "handler": "INDX allocation target"
+    },
+    "0x11": {
+      "operation": "SetIndexEntryVcnRoot",
+      "handler": "FILE or resident index target"
+    },
+    "0x12": {
+      "operation": "SetIndexEntryVcnAllocation",
+      "handler": "INDX allocation target"
+    },
+    "0x13": {
+      "operation": "UpdateFileNameRoot",
+      "handler": "FILE or resident index target"
+    },
+    "0x14": {
+      "operation": "UpdateFileNameAllocation",
+      "handler": "INDX allocation target"
+    },
+    "0x15": {
+      "operation": "SetBitsInNonresidentBitMap",
+      "handler": "bitmap interval"
+    },
+    "0x16": {
+      "operation": "ClearBitsInNonresidentBitMap",
+      "handler": "bitmap interval"
+    },
+    "0x17": {
+      "operation": "HotFix",
+      "handler": "dirty mapping lifetime and hotfix"
+    },
+    "0x18": {
+      "operation": "EndTopLevelAction",
+      "handler": "control and transaction analysis"
+    },
+    "0x19": {
+      "operation": "PrepareTransaction",
+      "handler": "control and transaction analysis"
+    },
+    "0x1A": {
+      "operation": "CommitTransaction",
+      "handler": "control and transaction analysis"
+    },
+    "0x1B": {
+      "operation": "ForgetTransaction",
+      "handler": "control and transaction analysis"
+    },
+    "0x1C": {
+      "operation": "OpenNonresidentAttribute",
+      "handler": "open binding and checkpoint tables"
+    },
+    "0x1D": {
+      "operation": "OpenAttributeTableDump",
+      "handler": "open binding and checkpoint tables"
+    },
+    "0x1E": {
+      "operation": "AttributeNamesDump",
+      "handler": "open binding and checkpoint tables"
+    },
+    "0x1F": {
+      "operation": "DirtyPageTableDump",
+      "handler": "open binding and checkpoint tables"
+    },
+    "0x20": {
+      "operation": "TransactionTableDump",
+      "handler": "open binding and checkpoint tables"
+    },
+    "0x21": {
+      "operation": "UpdateRecordDataRoot",
+      "handler": "FILE or resident index target"
+    },
+    "0x22": {
+      "operation": "UpdateRecordDataAllocation",
+      "handler": "INDX allocation target"
+    },
+    "0x23": {
+      "operation": "UpdateRelativeDataInIndex",
+      "handler": "FILE or resident index target"
+    },
+    "0x24": {
+      "operation": "UpdateRelativeDataInIndex2",
+      "handler": "INDX allocation target"
+    },
+    "0x25": {
+      "operation": "ZeroEndOfFileRecord",
+      "handler": "FILE or resident index target"
+    }
+  },
+  "fixed": [
+    "Replay an index entry or byte range in a later INDX block of a multi-block transfer. Verify all live LCNs, skip retired neighbours, and preserve all bytes outside the affected block.",
+    "Use the mounted writer workspace size for final replay validation when the root index spans an extension record.",
+    "Reject raw volume bitmap changes to padding past the last addressable cluster, including an already-persisted invalid transition."
+  ],
+  "current_tests": {
+    "native_replay_interruption_or_refusal_cases": 34,
+    "bitmap_replay_cases": 159,
+    "advanced_image_cases": 36,
+    "advanced_cases": [
+      "repeated-v1-True 5 durable boundaries",
+      "repeated-v1-False 7 durable boundaries",
+      "tail-v1 5 durable boundaries",
+      "group-v1 5 durable boundaries",
+      "repeated-v2-True 5 durable boundaries",
+      "repeated-v2-False 7 durable boundaries",
+      "tail-v2 5 durable boundaries",
+      "group-v2 5 durable boundaries",
+      "prepared-v1 5 durable boundaries",
+      "prepared-committed-v1 5 durable boundaries",
+      "prepared-forgotten-v1 5 durable boundaries",
+      "prepared-reused-v1 6 durable boundaries",
+      "prepared-v2 5 durable boundaries",
+      "prepared-committed-v2 5 durable boundaries",
+      "prepared-forgotten-v2 5 durable boundaries",
+      "prepared-reused-v2 6 durable boundaries",
+      "transaction-reuse 6 durable boundaries",
+      "interleaved-False 9 durable boundaries",
+      "interleaved-True 7 durable boundaries",
+      "delete-dirty-cluster 4 durable boundaries",
+      "delete-and-reuse-cluster 5 durable boundaries",
+      "hotfix-redirects-old-lcn 5 durable boundaries",
+      "completed-top-level-action 6 durable boundaries",
+      "checkpoint-spanning-v1 5 durable boundaries",
+      "checkpoint-prepared-v1 5 durable boundaries",
+      "checkpoint-spanning-v2 5 durable boundaries",
+      "checkpoint-prepared-v2 5 durable boundaries",
+      "displaced index committed",
+      "displaced index unfinished",
+      "displaced index interior",
+      "displaced index multi-cluster",
+      "displaced index retired-neighbour",
+      "displaced index retired-target",
+      "displaced index stale-lcn",
+      "displaced index stale-trailing-lcn",
+      "displaced index misaligned"
+    ],
+    "metadata_replay_tests": 14,
+    "disposable_mounted_cases": [
+      {
+        "case": "committed",
+        "source_sha256": "958467ee16952d1a008832899f3cf8a64f4c87c02b9b6f59e06611177ae4c0b5",
+        "recovered_sha256": "e515811e2d8e251785a6d74e2667c24ca22d6ac3626031c030a160f44d02dc12",
+        "mount_helper": "Writable mount after offline journal replay",
+        "write_readback": true,
+        "clean_unmount": true,
+        "readonly_windows_chkdsk_exit": 0,
+        "windows_preserved_image": true
+      },
+      {
+        "case": "active",
+        "source_sha256": "befe79778df73899be41c0518ce6c85ca8feaee1d75034a63a7398c42277f09f",
+        "recovered_sha256": "35940136a981251b9d5abe46955c1e1e13481c92b9cbf43425f19ac899bc4825",
+        "mount_helper": "Writable mount after offline journal replay",
+        "write_readback": true,
+        "clean_unmount": true,
+        "readonly_windows_chkdsk_exit": 0,
+        "windows_preserved_image": true
+      },
+      {
+        "case": "interior",
+        "source_sha256": "8a40aeb0e19d5d462f5ab3c71c08de0f2dd9438fc4f669d7d4f7a88b64f8a857",
+        "recovered_sha256": "c00861f035f8d3a060e8f2273905b90dcc09abf819afeada3d9237b9d823ea94",
+        "mount_helper": "Writable mount after offline journal replay",
+        "write_readback": true,
+        "clean_unmount": true,
+        "readonly_windows_chkdsk_exit": 0,
+        "windows_preserved_image": true
+      },
+      {
+        "case": "zero-tail",
+        "source_sha256": "64fa6afef6b517d2a6c13c9271f4e0c50a3537b9864df0544f71a0a6cf06cf97",
+        "recovered_sha256": "fa6ac93d6a2566312a6d8af3b295b2951c9ad5dbf5f0d5180c3e9aeda52aa34f",
+        "mount_helper": "Writable mount after offline journal replay",
+        "write_readback": true,
+        "clean_unmount": true,
+        "readonly_windows_chkdsk_exit": 0,
+        "windows_preserved_image": true
+      }
+    ]
+  },
+  "checker_sha256": "720f767aee88237b088c137f62faf5ac04a7b8cdfce93737f684562660ef73ca",
+  "previous_test_scope": "The preceding report records five Windows-generated power-cut histories with identical listings. It does not state their per-opcode frequency. The new fixtures independently encode missing coverage.",
+  "limits": "Four new images were checked with Windows CHKDSK after Slate recovery. They are synthetic histories on disposable virtual disks, not Windows-generated captures of every opcode. Unknown opcodes, broken histories and ambiguous targets remain grounds for refusal."
+}

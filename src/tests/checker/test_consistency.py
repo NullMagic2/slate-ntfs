@@ -62,8 +62,16 @@ def damage(path, kind):
             f.seek(mft+24*size+510); f.write(bytes(2))
         elif kind=='mft-mirror-mismatch':
             f.seek(u(boot,56,8)*cluster+510); f.write(bytes(2))
-        elif kind=='boot-mirror-mismatch':
-            f.seek(u(boot,40,8)*u(boot,11,2)+72); f.write(bytes(8))
+        elif kind in ('boot-mirror-mismatch', 'boot-geometry-mismatch'):
+            backup = u(boot, 40, 8) * u(boot, 11, 2)
+            if kind == 'boot-mirror-mismatch':
+                serial_offset = 72
+                f.seek(backup + serial_offset)
+                f.write((u(boot, serial_offset, 8) ^ 1).to_bytes(8, 'little'))
+            else:
+                mft_offset = 48
+                f.seek(backup + mft_offset)
+                f.write((u(boot, mft_offset, 8) + 1).to_bytes(8, 'little'))
         elif kind=='runlist-invalid':
             b=get(4); a=attr(b,0x80); b[a+u(b,a+32,2)]=0x99; save(4,b)
         else: raise AssertionError(kind)
@@ -73,7 +81,7 @@ def main():
     cases=['cluster-marked-free','unreferenced-clusters','mft-bitmap-free',
            'cross-linked-clusters','invalid-parent-reference','missing-directory-link',
            'stale-index-reference','security-invalid','mft-invalid',
-           'mft-mirror-mismatch','boot-mirror-mismatch','runlist-invalid','unreachable-record']
+           'mft-mirror-mismatch','boot-mirror-mismatch','boot-geometry-mismatch','runlist-invalid','unreachable-record']
     with tempfile.TemporaryDirectory(prefix='slate-consistency-') as tmp:
         d=pathlib.Path(tmp); base=d/'base.img'
         with base.open('wb') as f: f.truncate(64*1024*1024)
@@ -85,8 +93,15 @@ def main():
         for case in cases:
             image=d/(case+'.img'); shutil.copyfile(base,image); damage(image,case)
             original=digest(image)
-            p=run(CHECKER,'--audit',image,ok=False)
-            assert p.returncode==4 and ('finding='+case).encode() in p.stdout, (case,p.stdout,p.stderr)
+            serial_only = case == 'boot-mirror-mismatch'
+            p = run(CHECKER, '--audit', image, ok=serial_only)
+            expected = 'boot-mirror-mismatch' if case.startswith('boot-') else case
+            severity = 'info' if serial_only else 'error'
+            assert p.returncode == (0 if serial_only else 4), (case, p.stdout, p.stderr)
+            assert any(
+                f'finding={expected} '.encode() in line and f'severity={severity} '.encode() in line
+                for line in p.stdout.splitlines()
+            ), (case, p.stdout, p.stderr)
             assert digest(image)==original
         # Another formatter is a separate baseline, with inline metadata ACLs.
         other=d/'mkntfs.img'
@@ -123,9 +138,23 @@ def main():
             put(b,a+u(b,a+20,2)+52,0,4)
             for at in (mft,u(boot,56,8)*cluster):
                 f.seek(at); f.write(protect(b))
-        original=digest(unresolved); p=run(CHECKER,'--audit',unresolved,ok=False)
-        assert b'audit_complete=0' in p.stdout and b'finding=unsupported record=0 ' in p.stdout
-        assert b'finding=security-invalid record=0 ' not in p.stdout and digest(unresolved)==original
-    print(f'Consistency audit: 2 formatter baselines, default check, {len(cases)} corruption classes, legacy ACL cache and unsupported-security regressions, source preservation passed.')
+        original = digest(unresolved)
+        p = run(CHECKER, '--audit', unresolved)
+        assert b'audit_complete=1' in p.stdout and b'finding=security-invalid record=0 ' not in p.stdout
+        assert digest(unresolved) == original
+
+        with unresolved.open('r+b') as f:
+            f.seek(mft)
+            record = decode(f.read(1024))
+            standard = attr(record, 0x10)
+            security_id = standard + u(record, standard + 20, 2) + 52
+            put(record, security_id, 0xfffffffe, 4)
+            for at in (mft, u(boot, 56, 8) * cluster):
+                f.seek(at)
+                f.write(protect(record))
+        original = digest(unresolved)
+        p = run(CHECKER, '--audit', unresolved, ok=False)
+        assert b'finding=security-invalid record=0 ' in p.stdout and digest(unresolved) == original
+    print(f'Consistency audit: 2 formatter baselines, default check, {len(cases)} corruption classes, legacy ACL cache and implicit/unknown security IDs, source preservation passed.')
 
 if __name__=='__main__': main()

@@ -1,0 +1,267 @@
+{
+  "row": "W08",
+  "date": "2026-12-01",
+  "implementation_percent": 100,
+  "allocation": "Default soft MFT zone is one eighth of the volume. Ordinary file and directory streams can use fragmented space outside the zone. Each side can use the other region under space pressure. Adjacent MFT growth is preferred. The allocator honors pending and quarantined clusters.",
+  "reference": "https://learn.microsoft.com/en-us/troubleshoot/windows-server/backup-and-storage/ntfs-reserves-space-for-mft",
+  "earlier_result": "24,600 files created with a one-extent MFT. Slate and Windows CHKDSK passed.",
+  "pressure_tests": "512-byte and 4 KiB sectors. Ordinary allocation consumed all outside free clusters before using the reserve. With one free cluster, MFT growth returned NoSpace and left the MFT map and volume bitmap unchanged. After file deletion and remount the MFT grew into the released outside run.",
+  "guest_tests": {
+    "files_created_per_image": 23040,
+    "file_contents_verified_after_remount_per_image": 23040,
+    "images": [
+      "mounted.img",
+      "roomy-mounted.img",
+      "native-mounted.img"
+    ],
+    "kernel": "7.0.0-43-generic",
+    "module_sha256": "c2c96fcf18f71eb4c7e90399153e0cbd09f0f301d23900833bc5054c93b61533"
+  },
+  "layouts": {
+    "mounted.img": {
+      "sector_bytes": 512,
+      "cluster_bytes": 4096,
+      "record_bytes": 1024,
+      "volume_clusters": 24575,
+      "zone": [
+        4,
+        3075
+      ],
+      "mft_records": 25088,
+      "mft_runs": [
+        [
+          4,
+          3056
+        ],
+        [
+          4482,
+          400
+        ],
+        [
+          4939,
+          432
+        ],
+        [
+          5598,
+          496
+        ],
+        [
+          6229,
+          560
+        ],
+        [
+          6987,
+          624
+        ],
+        [
+          7863,
+          704
+        ]
+      ]
+    },
+    "roomy.img": {
+      "sector_bytes": 512,
+      "cluster_bytes": 4096,
+      "record_bytes": 1024,
+      "volume_clusters": 98303,
+      "zone": [
+        4,
+        12291
+      ],
+      "mft_records": 27,
+      "mft_runs": [
+        [
+          4,
+          7
+        ]
+      ]
+    },
+    "roomy-mounted.img": {
+      "sector_bytes": 512,
+      "cluster_bytes": 4096,
+      "record_bytes": 1024,
+      "volume_clusters": 98303,
+      "zone": [
+        4,
+        12291
+      ],
+      "mft_records": 25792,
+      "mft_runs": [
+        [
+          4,
+          6448
+        ]
+      ]
+    },
+    "windows-roomy.img": {
+      "sector_bytes": 512,
+      "cluster_bytes": 4096,
+      "record_bytes": 1024,
+      "volume_clusters": 98303,
+      "zone": [
+        32768,
+        45055
+      ],
+      "mft_records": 256,
+      "mft_runs": [
+        [
+          32768,
+          64
+        ]
+      ]
+    },
+    "native-mounted.img": {
+      "sector_bytes": 512,
+      "cluster_bytes": 4096,
+      "record_bytes": 1024,
+      "volume_clusters": 98303,
+      "zone": [
+        32768,
+        45055
+      ],
+      "mft_records": 25792,
+      "mft_runs": [
+        [
+          32768,
+          6448
+        ]
+      ]
+    },
+    "pressure-512.img": {
+      "sector_bytes": 512,
+      "cluster_bytes": 4096,
+      "record_bytes": 1024,
+      "volume_clusters": 24575,
+      "zone": [
+        4,
+        3075
+      ],
+      "mft_records": 192,
+      "mft_runs": [
+        [
+          4,
+          32
+        ],
+        [
+          3177,
+          16
+        ]
+      ]
+    },
+    "pressure-4kn.img": {
+      "sector_bytes": 4096,
+      "cluster_bytes": 4096,
+      "record_bytes": 4096,
+      "volume_clusters": 16383,
+      "zone": [
+        4,
+        2051
+      ],
+      "mft_records": 192,
+      "mft_runs": [
+        [
+          4,
+          64
+        ],
+        [
+          69,
+          64
+        ],
+        [
+          2659,
+          64
+        ]
+      ]
+    }
+  },
+  "regressions": {
+    "suites": [
+      {
+        "passed": 178,
+        "ignored": 4
+      },
+      {
+        "passed": 182,
+        "ignored": 4
+      }
+    ],
+    "enospc": [
+      {
+        "passed": 1,
+        "ignored": 0
+      }
+    ],
+    "enospc-4kn": [
+      {
+        "passed": 1,
+        "ignored": 0
+      }
+    ],
+    "scattered-index": [
+      {
+        "passed": 1,
+        "ignored": 0
+      }
+    ],
+    "w07": [
+      {
+        "passed": 2,
+        "ignored": 0
+      }
+    ],
+    "w07-limit": [
+      {
+        "passed": 2,
+        "ignored": 0
+      }
+    ],
+    "spill": [
+      {
+        "passed": 1,
+        "ignored": 0
+      }
+    ]
+  },
+  "read_only_windows_chkdsk": {
+    "windows-check": [
+      {
+        "image": "mounted.img",
+        "exit": 0,
+        "sha256": "01b613ddf56f8cfcdd49ba36161df4adb87d79b503ae835ed48ddaf3b736d490"
+      },
+      {
+        "image": "pressure-512.img",
+        "exit": 0,
+        "sha256": "e0580a0b567395d3e9f144cbfbc39d2b44d104f85fb90288851cde5d4fbae1d6"
+      },
+      {
+        "image": "pressure-4kn.img",
+        "exit": 0,
+        "sha256": "96484ac0293ab69dbb9ff1cd075b7c8895f5ab6c3ed13f5a826b293facaf29b1"
+      }
+    ],
+    "windows-baseline": [
+      {
+        "image": "roomy.img",
+        "exit": 3,
+        "sha256": "ec783f86779dcf791a4587acd0b4f5569dce15fda6754b39bfd41fe758aa4714"
+      }
+    ],
+    "windows-roomy": [
+      {
+        "image": "roomy-mounted.img",
+        "exit": 3,
+        "sha256": "d3f540d0acaf93edad2a349911f2856421dfa514adf5ddb3e4bc40b3fb426a13"
+      }
+    ],
+    "windows-native-final": [
+      {
+        "image": "native-mounted.img",
+        "exit": 0,
+        "sha256": "5f170a250d24eb704c4e0e8f96f484fc775cb69877feea5d39f71d4542f42eb6"
+      }
+    ]
+  },
+  "control": "On the 384 MiB mkntfs image, Windows requested a journal resize before and after Slate writes (exit 3). Windows formatted the independent 384 MiB control and returned 0 at format time and after the same mounted workload.",
+  "logs_directory": "/home/x/Documents/Codex/w08-20261201"
+}

@@ -241,9 +241,7 @@ fn open_copy(source: &str, tag: &str) -> (Image, std::path::PathBuf, BootSector)
 fn growth_step(boot: BootSector) -> u64 {
     ntfs_rs::mft_growth::GROWTH_RECORDS.max(cluster_of(boot) / record_of(boot) as u64)
 }
-/// Whether a table can be given thousands of extents on this volume: not
-/// where one cluster holds more records than a growth step, since the
-/// table then passes the writer's record limit first.
+/// Whether each growth step in the fragmentation fixture needs a new cluster.
 fn many_extents_fit(boot: BootSector) -> bool {
     cluster_of(boot) <= ntfs_rs::mft_growth::GROWTH_RECORDS * record_of(boot) as u64
 }
@@ -857,6 +855,61 @@ fn ea_value(stream: &[u8], name: &[u8]) -> Option<Vec<u8>> {
     ntfs_rs::ea::find(stream, name).unwrap().map(<[u8]>::to_vec)
 }
 
+fn failed_mount_orphan_read(source: &std::path::Path, reference: u64) {
+    use ntfs_rs::{
+        mft::{reference_number, ATTR_DATA},
+        volume::{mft_space_bytes, Volume},
+    };
+
+    struct UnreadableRecord<'a> {
+        image: &'a mut Image,
+        address: u64,
+    }
+    impl ReadAt for UnreadableRecord<'_> {
+        fn read_exact_at(&mut self, offset: u64, data: &mut [u8]) -> Result<()> {
+            if (offset..offset + data.len() as u64).contains(&self.address) {
+                return Err(Error::Io);
+            }
+            self.image.read_exact_at(offset, data)
+        }
+    }
+    impl WriteIo for UnreadableRecord<'_> {
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+            self.image.write_at(offset, data)
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            self.image.flush()
+        }
+    }
+
+    let (mut image, path, boot) = open_copy(source.to_str().unwrap(), "mount-orphan-read");
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    let mut table = vec![0; mft_space_bytes(record_of(boot))];
+    let mut volume = Volume::new(&mut image, boot).unwrap();
+    let mft = volume.load_mft(&mut table).unwrap();
+    let data = mft.stream(ATTR_DATA, &[]).unwrap();
+    let mut address = None;
+    let logical = reference_number(reference) * u64::from(boot.record_bytes);
+    ntfs_rs::write_plan::plan_nonresident_overwrite(data, boot, logical, 1, |span| {
+        address = Some(span.physical_offset);
+        Ok(())
+    })
+    .unwrap();
+
+    let mut writer = Writer::BLANK;
+    let admission = writer.prepare_mount(&mut image, boot, &mut scratch, |_| {}).unwrap();
+    let mut unreadable = UnreadableRecord { image: &mut image, address: address.unwrap() };
+    assert_eq!(writer.initialize_mount(&mut unreadable, admission, &mut scratch), Err(Error::Io));
+    assert!(writer.failed());
+    assert_eq!(writer.finish(&mut unreadable, &mut scratch), Err(Error::Io));
+    let (mft, rest) = scratch.split_at_mut(record_of(boot));
+    let info = Volume::new(&mut image, boot).unwrap().read_volume_info(mft, &mut rest[..record_of(boot)]).unwrap();
+    assert!(info.is_dirty());
+    drop(image);
+    std::fs::remove_file(path).unwrap();
+}
+
 /// mknod(2) and O_TMPFILE at the engine level: special files are ordinary
 /// records typed by $LXMOD (plus the WSL 8-byte $LXDEV for devices);
 /// temporary files are nameless marked orphans that hard_link publishes,
@@ -991,8 +1044,10 @@ fn special_files_and_temporary_files() {
     // nameless record carrying the orphan mark.
     writer.finish(&mut image, &mut scratch).unwrap();
     assert!(ea_value(&node(&mut image, boot, lost).eas, ORPHAN).is_some());
-    let mut writer = start(&mut image, boot, &mut scratch);
-    assert_eq!(writer.reclaim_orphans(&mut image, &mut scratch).unwrap(), 1);
+    failed_mount_orphan_read(&path, lost);
+    let mut writer = Writer::BLANK;
+    let admission = writer.prepare_mount(&mut image, boot, &mut scratch, |_| {}).unwrap();
+    writer.initialize_mount(&mut image, admission, &mut scratch).unwrap();
     assert_eq!(node(&mut image, boot, lost).flags & 1, 0);
     assert_eq!(node(&mut image, boot, published).links, 1);
     // Leave one of each special type for offline checkers (SLATE_KEEP_IMAGE).
@@ -1303,19 +1358,19 @@ fn set_volume_state(image: &mut Image, boot: BootSector, flags: u16, version: (u
     image.flush().unwrap();
 }
 
-fn assert_volume_flags(image: &mut Image, boot: BootSector, expected: u16) {
+/// Read the primary flags and check the mirrored copy independently.
+fn volume_flags(image: &mut Image, boot: BootSector) -> u16 {
     use ntfs_rs::{mft::MftRecord, volume::Volume, volume_info::VolumeInfo};
     let mut zero = vec![0u8; record_of(boot)];
     let mut raw = vec![0u8; record_of(boot)];
     let mut volume = Volume::new(&mut *image, boot).unwrap();
-    volume.read_mft_zero(&mut zero).unwrap();
-    let mft = MftRecord::parse(&mut zero, 512).unwrap();
-    volume.read_mft_record(&mft, 3, &mut raw).unwrap();
-    assert_eq!(VolumeInfo::from_record(&MftRecord::parse(&mut raw, 512).unwrap()).unwrap().flags, expected);
+    let flags = volume.read_volume_info(&mut zero, &mut raw).unwrap().flags;
     image
         .read_exact_at(boot.mft_mirror_lcn * cluster_of(boot) + VOLUME_RECORD * record_of(boot) as u64, &mut raw)
         .unwrap();
-    assert_eq!(VolumeInfo::from_record(&MftRecord::parse(&mut raw, 512).unwrap()).unwrap().flags, expected);
+    let mirror = MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+    assert_eq!(VolumeInfo::from_record(&mirror).unwrap().flags, flags);
+    flags
 }
 
 #[test]
@@ -1324,11 +1379,12 @@ fn offline_check_request_survives_parking_and_clean_shutdown() {
     let source =
         std::env::var("SLATE_LIFECYCLE_SOURCE").expect("Set SLATE_LIFECYCLE_SOURCE to a fresh disposable image");
     let (mut image, path, boot) = open_copy(&source, "offline-check-request");
+    let original_flags = volume_flags(&mut image, boot);
     let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
     let mut writer = start(&mut image, boot, &mut scratch);
     writer.require_offline_check(&mut image, boot.serial_number, &mut scratch).unwrap();
-    let flags = VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED;
-    assert_volume_flags(&mut image, boot, flags);
+    let flags = original_flags | VOLUME_IS_DIRTY | VOLUME_FULL_CHECK_REQUIRED;
+    assert_eq!(volume_flags(&mut image, boot), flags);
     let before = (image.writes, image.flushes);
     writer.require_offline_check(&mut image, boot.serial_number, &mut scratch).unwrap();
     assert_eq!((image.writes, image.flushes), before);
@@ -1339,13 +1395,50 @@ fn offline_check_request_survives_parking_and_clean_shutdown() {
     assert_eq!((image.writes, image.flushes), before);
     assert!(!writer.require_offline_check(&mut image, boot.serial_number, &mut scratch).unwrap());
     assert_eq!((image.writes, image.flushes), before);
+    assert!(!writer.resume_mount(&mut image, &mut scratch).unwrap());
+    assert_eq!((image.writes, image.flushes), before);
     assert!(writer.parked());
-    assert_volume_flags(&mut image, boot, flags);
+    assert_eq!(volume_flags(&mut image, boot), flags);
     writer.resume(&mut image, &mut scratch).unwrap();
     writer.set_volume_label(&mut image, &"pending check".encode_utf16().collect::<Vec<_>>(), &mut scratch).unwrap();
     writer.finish(&mut image, &mut scratch).unwrap();
-    assert_volume_flags(&mut image, boot, flags);
+    assert_eq!(volume_flags(&mut image, boot), flags);
     assert!(Writer::prepare(&mut image, boot, &mut scratch).is_err());
+    drop(image);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn protected_remount_reuses_only_the_unchanged_clean_checkpoint() {
+    use ntfs_rs::volume_info::SUPPORTED_NTFS_VERSION;
+
+    let source =
+        std::env::var("SLATE_LIFECYCLE_SOURCE").expect("Set SLATE_LIFECYCLE_SOURCE to a fresh disposable image");
+    let (mut image, path, boot) = open_copy(&source, "protected-remount");
+    let original = volume_flags(&mut image, boot);
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    let mut writer = start(&mut image, boot, &mut scratch);
+    writer.park(&mut image, &mut scratch).unwrap();
+    assert_eq!(volume_flags(&mut image, boot), original);
+    assert!(writer.resume_mount(&mut image, &mut scratch).unwrap());
+    assert_eq!(volume_flags(&mut image, boot), original | VOLUME_IS_DIRTY);
+    writer.park(&mut image, &mut scratch).unwrap();
+
+    set_volume_state(&mut image, boot, original ^ VOLUME_NO_SHORT_NAMES, SUPPORTED_NTFS_VERSION);
+    let before = (image.writes, image.flushes);
+    assert!(!writer.resume_mount(&mut image, &mut scratch).unwrap());
+    assert_eq!((image.writes, image.flushes), before);
+    assert!(writer.parked());
+    set_volume_state(&mut image, boot, original, SUPPORTED_NTFS_VERSION);
+
+    // A second session advances the checkpoint with the same flags.
+    let mut other = start(&mut image, boot, &mut scratch);
+    other.finish(&mut image, &mut scratch).unwrap();
+    let before = (image.writes, image.flushes);
+    assert!(!writer.resume_mount(&mut image, &mut scratch).unwrap());
+    assert_eq!((image.writes, image.flushes), before);
+    assert!(!writer.failed());
+    assert_eq!(volume_flags(&mut image, boot), original);
     drop(image);
     std::fs::remove_file(path).unwrap();
 }
@@ -1421,7 +1514,7 @@ fn persistent_flags_survive(flags: u16) {
     assert_eq!(image.writes, before, "admission must not write");
     writer.attach_batch(Box::leak(vec![0; BATCH_BYTES].into_boxed_slice())).unwrap();
     writer.initialize(&mut image, &mut scratch).unwrap();
-    assert_volume_flags(&mut image, boot, flags | VOLUME_IS_DIRTY);
+    assert_eq!(volume_flags(&mut image, boot), flags | VOLUME_IS_DIRTY);
     let mut sd = [0; 20];
     sd[0] = 1;
     sd[2..4].copy_from_slice(&0x8004_u16.to_le_bytes());
@@ -1430,7 +1523,7 @@ fn persistent_flags_survive(flags: u16) {
     writer.write(&mut image, reference, 0, b"persistent setting", &mut scratch).unwrap();
     writer.file_lifecycle(&mut image, root, "flag-test.bin", Some(reference), &[], 0, &mut scratch).unwrap();
     writer.finish(&mut image, &mut scratch).unwrap();
-    assert_volume_flags(&mut image, boot, flags);
+    assert_eq!(volume_flags(&mut image, boot), flags);
     Writer::prepare(&mut image, boot, &mut scratch).unwrap();
     drop(image);
     std::fs::remove_file(path).unwrap();
@@ -1466,7 +1559,7 @@ fn dirty_repair_unknown_flags_and_unsupported_versions_still_block_admission() {
         };
         assert!(reason.unwrap().starts_with(expected));
         assert_eq!(image.writes, before, "rejected admission must not write");
-        assert_volume_flags(&mut image, boot, flags);
+        assert_eq!(volume_flags(&mut image, boot), flags);
     }
     drop(image);
     std::fs::remove_file(path).unwrap();
@@ -1476,6 +1569,8 @@ fn dirty_repair_unknown_flags_and_unsupported_versions_still_block_admission() {
 fn standalone_names_preserve_native_case_policy() {
     let source = std::env::var("SLATE_LIFECYCLE_SOURCE").unwrap();
     let (mut image, path, boot) = open_copy(&source, "native-standalone");
+    let flags = volume_flags(&mut image, boot) | VOLUME_NO_SHORT_NAMES;
+    set_volume_state(&mut image, boot, flags, (3, 1));
     let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
     let mut writer = start(&mut image, boot, &mut scratch);
     let mut sd = [0; 20];
@@ -1495,6 +1590,58 @@ fn standalone_names_preserve_native_case_policy() {
     assert_eq!(node(&mut image, boot, reference).links, 1);
     drop(image);
     std::fs::remove_file(path).unwrap();
+}
+
+/// A user-owned mixed-case 8.3 name reserves its spelling even in the Linux view.
+#[test]
+fn dos_aliases_follow_volume_policy_and_directory_collisions() {
+    use ntfs_rs::{filename, namespace_writer::RenameTarget};
+
+    let source = std::env::var("SLATE_LIFECYCLE_SOURCE").unwrap();
+    for disabled in [false, true] {
+        let (mut image, path, boot) = open_copy(&source, "dos-collisions");
+        let flags = volume_flags(&mut image, boot) & !VOLUME_NO_SHORT_NAMES;
+        set_volume_state(&mut image, boot, if disabled { flags | VOLUME_NO_SHORT_NAMES } else { flags }, (3, 1));
+        let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+        let mut writer = Writer::prepare(&mut image, boot, &mut scratch).unwrap();
+        writer.set_linux_compatibility(true).unwrap();
+        writer.initialize(&mut image, &mut scratch).unwrap();
+        let root = (5u64 << 48) | 5;
+        let occupied = "collis~1.txt";
+        let long = "collision filename.txt";
+        let other = "other long filename.txt";
+        let create = |w: &mut Writer, im: &mut Image, n: &str, scratch: &mut [u8]| {
+            w.file_lifecycle(im, root, n, None, &NULL_DACL, 0, scratch).unwrap()
+        };
+        create(&mut writer, &mut image, occupied, &mut scratch);
+        let first = create(&mut writer, &mut image, long, &mut scratch);
+        let second = create(&mut writer, &mut image, other, &mut scratch);
+        writer.rename_ex(&mut image, root, first, long, root, other, RenameTarget::Exchange(second), &mut scratch).unwrap();
+        let mut aliases = vec![(first, "OTHERL~1.TXT"), (second, "COLLIS~2.TXT")];
+        for (name, alias) in [
+            ("collision family name 2.txt", "COLLIS~3.TXT"),
+            ("collision family name 3.txt", "COLLIS~4.TXT"),
+            ("collision family name 4.txt", "CO960E~1.TXT"),
+            ("猫猫.猫", "1BCE~1"),
+        ] {
+            aliases.push((create(&mut writer, &mut image, name, &mut scratch), alias));
+        }
+        writer.finish(&mut image, &mut scratch).unwrap();
+        for (reference, expected) in aliases {
+            let stored = node(&mut image, boot, reference);
+            let aliases: Vec<_> = stored.names.iter().filter(|v| v[filename::NAMESPACE_OFFSET] == filename::DOS)
+                .map(|v| ntfs_rs::bytes::units(&v[filename::HEADER_BYTES..]).collect::<Vec<_>>()).collect();
+            if disabled {
+                assert!(aliases.is_empty());
+                assert_eq!(stored.links, 1);
+            } else {
+                assert_eq!(aliases, [expected.encode_utf16().collect::<Vec<_>>()]);
+                assert_eq!(stored.links, 2);
+            }
+        }
+        drop(image);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 /// The native view stores Win32-forbidden punctuation escaped, so a program
@@ -1520,8 +1667,7 @@ fn native_view_escapes_forbidden_punctuation() {
     let stored = node(&mut image, boot, reference);
     let expected: Vec<u8> =
         [u16::from(b'c'), u16::from(b':') | RESERVED_ESCAPE].iter().flat_map(|u| u.to_le_bytes()).collect();
-    assert_eq!(stored.names.len(), 1);
-    assert_eq!(&stored.names[0][66..], &expected[..]);
+    assert!(stored.names.iter().any(|name| name[ntfs_rs::filename::HEADER_BYTES..] == expected[..]));
     writer.move_entry(&mut image, root, reference, "c:", root, "d?", &mut scratch).unwrap();
     writer.remove_node(&mut image, root, "d?", reference, false, &mut scratch).unwrap();
     writer.finish(&mut image, &mut scratch).unwrap();
@@ -1630,13 +1776,14 @@ fn windows_compressed_delete_and_short_name_move() {
             &mut scratch,
         )
         .expect("create native Trash directory");
-    assert_eq!(node(&mut image, boot, trash).names[0][65], 0);
+    let trash_names = node(&mut image, boot, trash).names;
+    assert!(trash_names.iter().any(|name| name[ntfs_rs::filename::NAMESPACE_OFFSET] == ntfs_rs::filename::DOS));
     writer
         .move_entry(&mut image, root, ordinary, "ordinary long filename.txt", destination, "moved.txt", &mut scratch)
         .unwrap();
     writer.drain(&mut image, &mut scratch).unwrap();
     assert_eq!(node(&mut image, boot, ordinary).names.len(), 1);
-    assert_eq!(node(&mut image, boot, ordinary).names[0][65], 0);
+    assert_eq!(node(&mut image, boot, ordinary).names[0][ntfs_rs::filename::NAMESPACE_OFFSET], ntfs_rs::filename::WIN32_AND_DOS);
     assert_eq!(node(&mut image, boot, ordinary).links, 1);
     writer.remove_node(&mut image, destination, "moved.txt", ordinary, false, &mut scratch).unwrap();
     writer
@@ -1714,10 +1861,13 @@ fn zero_free_record(image: &mut Image, boot: BootSector) -> u64 {
 
 #[test]
 fn zero_free_mft_slots_are_durable_before_allocation() {
+    use ntfs_rs::mft::{system_record, ATTR_BITMAP};
     let source = std::env::var("SLATE_LIFECYCLE_SOURCE").unwrap();
     for fail_flush in [false, true] {
         let (mut image, path, boot) =
             open_copy(&source, if fail_flush { "zero-slot-flush" } else { "zero-slot-create" });
+        let original_flags = volume_flags(&mut image, boot);
+        assert_eq!(original_flags & VOLUME_IS_DIRTY, 0);
         let number = zero_free_record(&mut image, boot);
         let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
         let mut writer = start(&mut image, boot, &mut scratch);
@@ -1725,16 +1875,13 @@ fn zero_free_mft_slots_are_durable_before_allocation() {
         if fail_flush {
             image.fail_flush = Some(before + 1);
         }
-        let mut sd = [0; 20];
-        sd[0] = 1;
-        sd[2..4].copy_from_slice(&0x8004_u16.to_le_bytes());
         let root = (5_u64 << 48) | 5;
         let result = writer.create_node(
             &mut image,
             root,
             ".Trash-1000",
             ntfs_rs::file_lifecycle::NodeKind::Directory,
-            &sd,
+            &NULL_DACL,
             0,
             None,
             &[],
@@ -1743,7 +1890,7 @@ fn zero_free_mft_slots_are_durable_before_allocation() {
         if fail_flush {
             assert_eq!(result, Err(Error::Io));
             assert_eq!(writer.finish(&mut image, &mut scratch), Err(Error::Io));
-            assert_volume_flags(&mut image, boot, 1);
+            assert_eq!(volume_flags(&mut image, boot), original_flags | VOLUME_IS_DIRTY);
             assert_eq!(node(&mut image, boot, number).flags & 1, 0);
         } else {
             let reference = result.unwrap();
@@ -1751,8 +1898,10 @@ fn zero_free_mft_slots_are_durable_before_allocation() {
             assert!(image.flushes > before, "blank-slot undo image must be durable");
             writer.finish(&mut image, &mut scratch).unwrap();
             assert_eq!(node(&mut image, boot, reference).flags, 3);
-            assert_volume_flags(&mut image, boot, 0);
+            assert_eq!(volume_flags(&mut image, boot), original_flags);
         }
+        let bitmap = hard_links::bitmap(&mut image, boot, system_record::MFT, ATTR_BITMAP);
+        assert_eq!(hard_links::allocated(&bitmap, number), !fail_flush);
         drop(image);
         std::fs::remove_file(path).unwrap();
     }
@@ -2173,6 +2322,133 @@ fn split_file_table_is_admitted_and_grows() {
     assert!(MftRecord::parse(&mut raw, 512).unwrap().attributes().any(|a| a.unwrap().kind == 0x20));
     drop(image);
     std::fs::remove_file(path).unwrap();
+}
+
+/// Grow through the former admission boundary and use a real file above it.
+#[test]
+#[ignore = "requires SLATE_LARGE_TABLE_SOURCE with room for over a million initialized records"]
+fn large_table_growth_and_high_record_admission() {
+    use ntfs_rs::{
+        mft::{system_record, MftRecord, ATTR_BITMAP, ATTR_DATA, FILE_REFERENCE_NUMBER_MASK},
+        volume::{mft_space_bytes, Volume},
+        write_plan::plan_nonresident_overwrite,
+    };
+    const BOUNDARY: u64 = 1 << 20;
+    const GROW_BATCH: u64 = 1 << 15;
+    const PAYLOAD: &[u8] = b"high record payload";
+    let source = std::env::var("SLATE_LARGE_TABLE_SOURCE").unwrap();
+    let (mut image, path, boot) = open_copy(&source, "large-table");
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    let mut writer = start(&mut image, boot, &mut scratch);
+    let mut count = table_map(&mut image, boot).1;
+    while count < BOUNDARY {
+        count = writer.extend_mft(&mut image, GROW_BATCH.min(BOUNDARY - count), &mut scratch).unwrap();
+    }
+    assert_eq!(count, BOUNDARY);
+    writer.finish(&mut image, &mut scratch).unwrap();
+    let mut writer = start(&mut image, boot, &mut scratch);
+    let step = growth_step(boot);
+    assert_eq!(writer.extend_mft(&mut image, step, &mut scratch).unwrap(), BOUNDARY + step);
+    writer.finish(&mut image, &mut scratch).unwrap();
+
+    let mut writer = start(&mut image, boot, &mut scratch);
+    let mut space = vec![0; mft_space_bytes(record_of(boot))];
+    let mut volume = Volume::new(&mut image, boot).unwrap();
+    let table = volume.load_mft(&mut space).unwrap();
+    let bitmap = table.stream(ATTR_BITMAP, &[]).unwrap();
+    let mut prefix = Vec::new();
+    plan_nonresident_overwrite(bitmap, boot, 0, BOUNDARY / u64::from(u8::BITS), |span| {
+        prefix.push((span.physical_offset, span.length as usize));
+        Ok(())
+    })
+    .unwrap();
+    // Steer only the allocator's reads. The first high bit is in a separate
+    // bitmap sector, so committing the new file cannot publish the overlay.
+    let mut originals = Vec::new();
+    for &(offset, len) in &prefix {
+        let mut bytes = vec![0; len];
+        image.read_exact_at(offset, &mut bytes).unwrap();
+        originals.push(bytes);
+        image.held.push((offset, vec![u8::MAX; len]));
+    }
+    let root = (5_u64 << 48) | system_record::ROOT;
+    let file = writer.file_lifecycle(&mut image, root, "w11-high.bin", None, &NULL_DACL, 0, &mut scratch).unwrap();
+    let number = file & FILE_REFERENCE_NUMBER_MASK;
+    assert_eq!(number, BOUNDARY);
+    image.held.retain(|(offset, _)| !prefix.iter().any(|(start, _)| start == offset));
+    writer.write(&mut image, file, 0, PAYLOAD, &mut scratch).unwrap();
+    writer.finish(&mut image, &mut scratch).unwrap();
+    for ((offset, len), original) in prefix.into_iter().zip(originals) {
+        let mut stored = vec![0; len];
+        image.read_exact_at(offset, &mut stored).unwrap();
+        assert_eq!(stored, original);
+    }
+    assert_eq!(read_resolved(&mut image, boot, file), PAYLOAD);
+    let mut volume = Volume::new(&mut image, boot).unwrap();
+    let table = volume.load_mft(&mut space).unwrap();
+    let mut visited = Vec::new();
+    let resume = volume
+        .scan_mft_records(&table, number - 1, &mut scratch, |id, raw| {
+            assert_eq!(MftRecord::parse(raw, 512)?.physical_record_number()?, Some(id));
+            visited.push(id);
+            Ok(false)
+        })
+        .unwrap();
+    assert_eq!(visited, [number]);
+    assert_eq!(resume, number + 1);
+    assert_eq!(
+        volume.scan_mft_records(&table, resume, &mut scratch, |_, _| panic!("unexpected allocated record")).unwrap(),
+        BOUNDARY + step
+    );
+
+    // Model a dense allocation bitmap without changing the independent Windows
+    // fixture. Every initialized slot must be visited once, in record order.
+    let bitmap = table.stream(ATTR_BITMAP, &[]).unwrap();
+    plan_nonresident_overwrite(bitmap, boot, 0, bitmap.data_size().unwrap(), |span| {
+        image.held.push((span.physical_offset, vec![u8::MAX; span.length as usize]));
+        Ok(())
+    })
+    .unwrap();
+    let mut next = 0;
+    let mut volume = Volume::new(&mut image, boot).unwrap();
+    volume
+        .scan_mft_records(&table, 0, &mut scratch, |id, _| {
+            assert_eq!(id, next);
+            next += 1;
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(next, BOUNDARY + step);
+    image.held.clear();
+
+    // A malformed live record above the boundary must still fail the audit.
+    let mut signature = None;
+    plan_nonresident_overwrite(
+        table.stream(ATTR_DATA, &[]).unwrap(),
+        boot,
+        number * u64::from(boot.record_bytes),
+        1,
+        |span| {
+            signature = Some(span.physical_offset);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let signature = signature.unwrap();
+    let mut original = [0];
+    image.read_exact_at(signature, &mut original).unwrap();
+    assert_eq!(&original, b"F");
+    image.held.push((signature, b"X".to_vec()));
+    assert!(matches!(Writer::prepare(&mut image, boot, &mut scratch), Err(Error::InvalidRecord)));
+    image.held.clear();
+    let mut writer = start(&mut image, boot, &mut scratch);
+    writer.finish(&mut image, &mut scratch).unwrap();
+    drop(image);
+    if std::env::var_os("SLATE_KEEP_IMAGE").is_some() {
+        eprintln!("kept {} with {} slots and live record {}", path.display(), BOUNDARY + step, number);
+    } else {
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 /// A split table may have more physical members and mapping bytes than an

@@ -404,3 +404,31 @@ fn fragmented_preallocated_list_retains_ownership_during_repacking() {
     let source = std::env::var("SLATE_LIFECYCLE_SOURCE").unwrap();
     exercise(&source, false, REPACK_LIST_BYTES);
 }
+
+#[test]
+#[ignore = "requires a disposable marked compressed orphan fixture"]
+fn full_volume_leaves_marked_orphan_for_offline_recovery() {
+    let source = std::env::var("SLATE_FULL_ORPHAN_SOURCE").unwrap();
+    let reference = std::env::var("SLATE_FULL_ORPHAN_REFERENCE").unwrap().parse().unwrap();
+    let (mut image, path, boot) = open_copy(&source, "full-volume-orphan");
+    let root = file_reference(system_record::ROOT, ROOT_SEQUENCE).unwrap();
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    let mut writer = start(&mut image, boot, &mut scratch);
+    let filler = writer.file_lifecycle(&mut image, root, "w26-filler", None, &NULL_DACL, 0, &mut scratch).unwrap();
+    writer.finish(&mut image, &mut scratch).unwrap();
+    let bits = hard_links::bitmap(&mut image, boot, system_record::BITMAP, ATTR_DATA);
+    let clusters = boot.total_sectors * u64::from(boot.bytes_per_sector) / cluster_of(boot);
+    let available = (0..clusters).filter(|&cluster| !hard_links::allocated(&bits, cluster)).count() as u64;
+    let bytes = available * cluster_of(boot);
+    let mut writer = start(&mut image, boot, &mut scratch);
+    writer.allocate_file(&mut image, filler, bytes, true, &mut scratch).unwrap();
+    assert!(matches!(writer.reclaim_orphan_step(&mut image, reference, &mut scratch), Err(ntfs_rs::Error::NoSpace)));
+    writer.drain(&mut image, &mut scratch).unwrap();
+    let bits = hard_links::bitmap(&mut image, boot, system_record::BITMAP, ATTR_DATA);
+    assert!((0..clusters).all(|cluster| hard_links::allocated(&bits, cluster)));
+    export(&path, "full-volume", "dirty", reference);
+    writer.finish(&mut image, &mut scratch).unwrap();
+    export(&path, "full-volume", "clean", reference);
+    drop(image);
+    std::fs::remove_file(path).unwrap();
+}

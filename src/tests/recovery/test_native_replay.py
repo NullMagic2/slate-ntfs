@@ -155,6 +155,21 @@ def main():
                     assert all(x == y or i in allowed for i, (x, y) in enumerate(zip(a, b)))
             again = d/f'again-{wrap}.img'; run(CHECKER, '--replay-to', output, again)
             assert digest(again) == digest(output), 'checkpoint retry must be byte-identical'
+            for restart_offset in (0, 4096):
+                interrupted = d / f'lagging-restart-{wrap}-{restart_offset}.img'
+                shutil.copyfile(output, interrupted)
+                physical = info['log_start'] + restart_offset
+                with source.open('rb') as old, interrupted.open('r+b') as target:
+                    old.seek(physical)
+                    target.seek(physical)
+                    target.write(old.read(4096))
+                before = digest(interrupted)
+                normalized = d / f'normalized-restart-{wrap}-{restart_offset}.img'
+                run(CHECKER, '--replay-to', interrupted, normalized)
+                assert digest(normalized) == digest(output), 'empty checkpoint must converge both restart copies'
+                assert digest(interrupted) == before
+                assert_data(normalized)
+                cases += 1
             run(CHECKER, '--replay-to', source, output, ok=False) # Never overwrite.
             # Copy, two metadata writes, checkpoint, secondary restart, primary.
             for boundary in range(1, 7):

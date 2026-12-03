@@ -29,13 +29,13 @@ Run `ntfs-chkdsk --recovery-status DEVICE` to see the active volume flags. The
 | Special files | Linux-mode FIFOs, sockets and devices; WSL eight-byte LXDEV creation and recognized WSL special reparse tags. | Native-mode creation is refused; broader interoperability validation. |
 | O_TMPFILE / orphans | Nameless marked records, publication, failed-creation cleanup, final eviction and mount-time orphan reclamation. | Expanded interruption and security validation. |
 | Rename | Replacement, exchange and atomic WHITEOUT (Linux view, CAP_MKNOD, character device 0:0); replaced open files retain durable orphan state. | Complete crash matrix; whiteouts retain standard NTFS records/EAs. |
-| mmap / writeback | Canonical page cache; header-selected page/folio callbacks and write_cache_pages or writeback_iter; bounded splice writes. | Memory-pressure and writeback race validation; large folios are not enabled. |
+| mmap / writeback | Adjacent dirty pages share a bounded write through the journaled writer. Each batch respects the flush range, clean gaps and EOF. Failed writes are reported and redirtied for retry. | Linux 7.0 verified concurrent fsync, page migration and retry after ENOSPC. Large folios are disabled. |
 | Direct / nonblocking I/O | O_DIRECT uses owned bounce buffers and synchronous bios, ordered against file and block caches. NOWAIT supports an already-dirty, uptodate cached-page overwrite with trylocks and fault-disabled copying; other paths return EAGAIN. | Direct reads return up to 256 KiB per call; writes retain the 1 MiB transaction bound. Old kernels without kiocb_modified conservatively require cached NOSEC before NOWAIT. Mixed I/O and fault/race validation pending. |
 | Allocation / truncate | Ordinary/KEEP_SIZE, punch, zero, aligned collapse/insert and unshare range operations; sparse FIEMAP, copy/splice; split DATA supported within bounds. | Reflink/dedupe is intentionally unsupported to preserve Windows/ntfs-3g ownership semantics; larger plans; sparse-range crash validation. |
 | Permissions / ACLs | Explicit SID mapping, native rights, chown, Linux modes, POSIX access/default ACL get/set/list, atomic inheritance, chmod-mask adjustment, parent set-GID inheritance and VFS privilege removal before writes/mmap/range edits. | Runtime ACL/set-ID validation; broader Windows policy. |
 | Linux security xattrs | `security.*` get/set/remove/list uses standard NTFS EAs, including `security.capability` and `security.selinux`. VFS/LSM authorization remains authoritative. LSM creation labels join inherited ACLs in the create transaction, including temporary files and whiteouts. Security labels remain active in both Slate views. Capability changes invalidate cached privilege checks across views; NOWAIT refuses cold checks. | Compiled for Ubuntu 22.04 / 5.15 and custom WSL 6.18; capability execution/stripping, enforcing SELinux transitions, cross-view relabel races, remount persistence and crash validation have not run for this revision. Windows does not enforce Linux labels/capabilities. |
 | NFS export | Sequence-checked handles, d_splice_alias lookup, checked parent reconstruction and metadata commit. | Real nfsd/client testing. |
-| Superblock lifecycle | write_inode, sync_fs, freeze/thaw, clean rw-to-ro writer finish, full-sync shutdown on file or directory descriptors. | Clean read-only-to-writable remount revalidates/reinitializes the writer; poisoned sessions remain refused. Power-loss validation pending. |
+| Superblock lifecycle | write_inode, sync_fs, freeze/thaw, clean rw-to-ro writer finish, full-sync shutdown on file or directory descriptors. | Writable remount reuses admission only under continuous kernel protection of the same whole device. Other remounts run full admission. Poisoned sessions remain refused. |
 | Names / views | Native case folding, exact Linux names, shared identity/cache and per-view restrictions. | Full Steam/Proton workloads and Windows interoperability. |
 
 ## Hibernation override policy
@@ -75,7 +75,9 @@ uninitialized-log layout and is not the production path. Windows 11 leaves a
   background worker that frees it in bounded transactions, settling the device
   cache and releasing io_lock between them; unmount, remount read-only and
   freeze wait for that queue. The next writable mount reclaims any orphan left
-  by a crash or a non-I/O reclaim failure.
+  by a crash or a non-I/O reclaim failure. If reclamation needs space to replace
+  a nonresident attribute list, offline journal completion can reuse that
+  list’s existing allocation when the shorter list fits.
 - MFT data growth, initialization of newly exposed records, slot reuse and
   mirror publication. Inode cache identity includes the MFT sequence number.
 - Creation/deletion and rename support splitting multi-level directory indexes.
@@ -111,8 +113,8 @@ uninitialized-log layout and is not the production path. Windows 11 leaves a
   `sync_fs` checkpoints, freeze/thaw is wired, and rw->ro reconfiguration performs
   full VFS writeback followed by a clean `Writer::finish`. A full-sync shutdown
   ioctl on files or directories deliberately keeps the dirty marker and rejects
-  subsequent writes with I/O error. A finished/poisoned writer is not revived by
-  ro->rw remount.
+  subsequent writes with I/O error. A later writable remount refuses a
+  poisoned writer.
 - Linux-mode FIFO/device/socket `mknod` and `O_TMPFILE` creation/publication, plus
   POSIX access/default ACL get/set/list and chmod mask updates. Native mode keeps
   refusing Unix special nodes and chmod.
@@ -129,6 +131,47 @@ uninitialized-log layout and is not the production path. Windows 11 leaves a
 
 Tests run only through selected test.sh targets, never during builds.
 
+## Compressed and encrypted files
+
+Slate reads and writes LZNT1 compression units. Sparse units retain their holes.
+Incompressible units occupy ordinary allocated clusters.
+
+Slate reads and writes RSA-protected EFS files that use AES-256, 3DES or DESX.
+New files use AES-256 and a fresh file key. An encrypted directory passes
+encryption to new files and subdirectories. Mounted creation uses the
+creator's most recently imported certificate. Creation fails if the selected
+key is unavailable. Ordinary file permissions still apply.
+
+```sh
+ntfs-efs import-key --key user.pfx
+ntfs-efs forget-key FINGERPRINT
+```
+
+The import prints the certificate fingerprint and links the private key into
+the current user's Linux keyring. A matching recipient or recovery key grants
+access to an existing file. Withdrawing it prevents new reads and mappings
+that rely on that key. An existing authorized mapping keeps its access,
+including writeback of shared changes. Private mappings use copy-on-write.
+
+For offline work, supply a PKCS#12 bundle and a regular NTFS image. An
+encrypted bundle prompts for its password or accepts `--password-fd FD`.
+Writes read replacement bytes from standard input and publish a separate
+output image on success. Use `--stream NAME` to select a named data stream.
+Omitting it selects the default stream. A new named stream uses the file's
+existing key. Creation checks names with the volume's case-folding rules.
+
+```sh
+ntfs-efs read --key user.pfx --image volume.img /documents/file > document
+ntfs-efs write --key user.pfx --image volume.img --output-image updated.img /documents/file < replacement
+ntfs-efs create-directory --key user.pfx --image volume.img --output-image dir.img /private
+ntfs-efs create-file --key user.pfx --image dir.img --output-image file.img /private/note < note
+ntfs-efs create-stream --key user.pfx --image file.img --output-image added.img --stream attachment /private/note < attachment
+```
+
+New files record the creating recipient. Windows domain recovery-policy
+enrollment is administered separately. Named-stream selection is available
+through the offline tool.
+
 ## File deletion and Trash
 
 Deletion reclaims physical runs from supported compressed, sparse and encrypted
@@ -138,10 +181,11 @@ The native rename path shares unlink's read-only-file permission check.
 
 Before allocating an entirely zero, bitmap-free initialized MFT slot, the
 writer formats and flushes a valid unused record as the transaction's undo
-image. Nonzero malformed records remain refused. New and rewritten standalone
-names use POSIX namespace; native mode retains Windows naming restrictions and
-case-insensitive lookup and collision checks. Existing paired DOS aliases are
-removed with their long names.
+image. Nonzero malformed records remain refused. When the volume enables 8.3 generation, file creation,
+directory creation and primary-link rename assign a short name in the destination
+directory. An 8.3 spelling can serve both namespaces. Longer names receive a
+separate DOS entry, removed with its long name in the same transaction.
+Secondary hard links and volumes with generation disabled use standalone names.
 
 Host core, kernel adapter, writer lifecycle and C permission callback checks
 pass, including compression boundaries and zero-slot flush failure. The mounted
@@ -174,6 +218,47 @@ The earlier same-size resident overwrite subset passed Windows 11 replay and
 read-only chkdsk comparison; see tests/windows/NATIVE_RECOVERY_RESULTS.md.
 That evidence does not extend automatically to the new operations.
 
-Per-application launch and shared-volume views are implemented through ntfs-run.
-Full Steam/Proton testing has not been performed; do not infer compatibility
-from component tests.
+Both compatibility views support the `dosdevices/c:` and `dosdevices/z:`
+symlinks used by Wine and Proton. A prefix that needs Linux naming rules, such
+as components ending in a dot or a space, can use a per-application Linux
+view through `ntfs-run --compatibility=linux`.
+
+Wine Staging and Proton Experimental created prefixes and ran Win32 file I/O
+on disposable Slate NTFS volumes. Both prefixes reopened after remount and
+through the per-application Linux view. Steam client and game testing remains
+open.
+
+The `kernel:parallel-crash-vm` test selector runs concurrent creation and
+recovery in a disposable QEMU guest with 256 MiB RAM. Use
+`bash test.sh kernel:parallel-crash-vm --help` for the kernel, module, checker
+and source-image arguments. The source image is copied before every power cut.
+
+The writing checks have independent selectors. Use `writing:access-vm --help`
+to build a mounted inheritance, overwrite/truncation and WSL metadata fixture
+from a disposable source image. Its Windows manifest is consumed by
+`writing:windows --qmp SOCKET --agent SOCKET --manifest FILE --output NEW_DIR`.
+The Windows judge checks inherited allow/deny access with privileges disabled,
+mapped owner/group identities, file hashes and the mode/custom EAs through
+native APIs, then runs read-only CHKDSK.
+
+`writing:compaction --help` captures every write and flush of MFT tail compaction,
+including a live record in the relocated tail, and requires successful replay
+validation and a complete audit of every recovered output. Supplying the QMP
+and guest-agent sockets also runs the Windows content and CHKDSK judge on private
+copies. An empty redo/undo schedule still converges differing restart copies;
+the selected validated checkpoint is retained instead of advancing it again.
+
+`writing:report --output DIR` regenerates the existing writing matrix and linked
+recorded evidence in one command. Rendering does not run tests. Physical timing
+uses `python3 kernel/tests/benchmark_physical.py MOUNT --output NEW_FILE`; it
+creates and removes only its temporary files on an explicitly selected writable
+mount. Normal device unmounts and module replacement require separate host
+coordination and are not performed by that benchmark.
+
+`writing:prefix --help` runs the shared Win32 keyboard/save probe with Wine and
+Proton, then reopens each private prefix and verifies its saved content. It uses
+a separate Xvfb display and removes only its own temporary directory. An
+optional installed Bejeweled 3 copy runs under Wine and emits before/after input
+screenshots for review; this does not establish Steam client or arbitrary game
+compatibility. Select the desired mount through `ntfs-run` when the workload
+needs a private Linux naming view.

@@ -91,3 +91,17 @@ fn duplicate_best_matches_still_refuse_selection() {
     }
     assert_eq!(names.finish(), Err(Error::InvalidAttribute));
 }
+
+#[test]
+fn mixed_legacy_spelling_precedes_the_fully_raw_one() {
+    let current = encoded(b"file?.", true);
+    let raw = encoded(b"file?.", false);
+    let previous = encoded("file\u{f03f}.".as_bytes(), false);
+    let table = upcase();
+    for native in [false, true] {
+        let mut names = ExistingNames::new();
+        names.consider(&raw, &current, native, &table, "raw");
+        names.consider(&previous, &current, native, &table, "previous");
+        assert_eq!(names.finish(), Ok(Some("previous")));
+    }
+}

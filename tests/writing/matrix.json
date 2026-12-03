@@ -1,0 +1,638 @@
+{
+  "schema": 1,
+  "behaviors": {
+    "W01": {
+      "behavior": [
+        "W01<br><strong>Clean Windows volume, standard geometry</strong>",
+        "match on fixtures",
+        "Mounts read-write.",
+        "Mounts read-write after validating the journal and auditing every file record.",
+        "Guest runs on Windows-formatted 2 GiB images; the 931 GB drive mounted read-write.",
+        "Other geometries are W02."
+      ],
+      "progress": [
+        "W01<br><strong>Clean Windows volume, standard geometry</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        ""
+      ]
+    },
+    "W02": {
+      "behavior": [
+        "W02<br><strong>Other geometries</strong>",
+        "match on fixtures",
+        "Supports clusters from 512 bytes to 2 MiB and 1 KiB or 4 KiB file records.",
+        "Reads geometry from the boot sector. File-record and index edits, replay and index growth use the actual cluster locations, including nonadjacent clusters.",
+        "Eight writable mounts passed file operations, allocation reporting, clean unmount and full offline checks. Windows CHKDSK passed all eight results and four layout controls. <a href=\"evidence/w02-20261201.json\">Geometry and recovery evidence</a>.",
+        "Scope covers 4 KiB index blocks. Large file tables are covered in <a href=\"#w11\">W11</a>."
+      ],
+      "progress": [
+        "W02<br><strong>Other geometries</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Complete for the listed geometry and fragmented-allocation goals.",
+        "Verified eight-fragment file records, index growth with isolated free clusters, 4Kn devices and 2 MiB clusters. Recovery checks included 1 KiB and 2 KiB clusters."
+      ]
+    },
+    "W03": {
+      "behavior": [
+        "W03<br><strong>Journal size</strong>",
+        "match on fixtures",
+        "2 MiB to 4 GiB.",
+        "Writes with any journal from 192 KiB to 4 GiB less one page, which is also the largest size <code>chkdsk /L</code> accepts. The one-time erase of a journal last used by Windows is written in spans of up to 1 MiB.",
+        "Journals grown by Windows itself to 256 MiB and to 4,194,300 KiB: admitted, wrapped twice by create-and-delete cycles, a second session started on the result (host test <code>journal_in_several_pieces_is_admitted_and_wraps</code>).",
+        "No guest or power-cut run and no Windows check after writing with a journal above 64 MiB. After Windows last used the volume, the first write erases the whole journal once, which takes time in proportion to its size."
+      ],
+      "progress": [
+        "W03<br><strong>Journal size</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "No guest or power-cut run and no Windows check after writing with a journal above 64 MiB."
+      ]
+    },
+    "W04": {
+      "behavior": [
+        "W04<br><strong>Fragmented journal</strong>",
+        "match on fixtures",
+        "Uses it. <code>chkdsk</code> declines to grow a journal into free space whose runs are below about 1 MiB (\"too much fragmentation\"), so Windows-made journals stay within some tens of pieces.",
+        "Uses it: every journal page is reached through a map of the journal's pieces, so writing, wrapping and recovery work as on a contiguous journal. The map lives in memory the mount lends, sized for the largest journal, so it has no piece limit; a transaction checks its allocations against every piece. Only a journal with a hole is refused, with the reason. <code>ntfs-chkdsk --repair</code> admits such a volume after replay, and still rebuilds the journal contiguously when Windows has requested a resize.",
+        "Commit <code>0834ac8</code>, guest disk attached over USB. <strong>Windows-made, 64 MiB in 64 pieces</strong> (<code>windows-fragment-journal.py</code>: Windows fills the volume, frees every other 1 MiB file, grows the journal with <code>chkdsk /L</code> and dismounts): 70,000 files created, clean unmount, own full check passes, Windows <code>chkdsk /f</code> exit 0, Windows lists all 70,000. Power cut after 40,000 creations: journal replayed, 40,105 files present, writable again, 3,000 more created, Windows <code>chkdsk /f</code> exit 0, Windows lists all 43,105. <strong>100 pieces</strong> (16 MiB journal cut up by <code>fragment-journal.py</code>): 30,000 files, Windows <code>chkdsk /f</code> exit 0 and all listed. <strong>40 pieces</strong> and <strong>2 pieces</strong> (Windows-made): the same, with a power cut each (commits <code>8f59d37</code>, <code>0695a92</code>). Host test <code>journal_in_several_pieces_is_admitted_and_wraps</code> on all four fixtures.<br><strong>Other journal sizes, Windows-made:</strong> 32 MiB in 31 pieces and 8 MiB in 2 pieces, each with a power cut after 30,000 creations: recovered, writable, Windows <code>chkdsk /f</code> exit 0 and all files listed (33,300 and 33,019).<br><strong>On the real machine</strong> (package <code>0.6.8-25</code>, host kernel, desktop mount path, loop copy of the 64-piece fixture on the internal disk): 70,000 files created, 10,000 renamed, 10,000 deleted, a folder moved to the trash, clean unmount, own check passes, Windows <code>chkdsk /f</code> exit 0 and lists all 60,000. The real USB drive (contiguous journal) mounts writable with the same package.",
+        "A journal with a hole is refused; Windows does not produce one. No power cut was made on the real machine, and its fragmented-journal run used a loop file, not a USB device. The tools' by-value admission keeps its map storage for the life of the process."
+      ],
+      "progress": [
+        "W04<br><strong>Fragmented journal</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "A fragmented journal on a physical USB device with a power cut; a journal Windows fragmented on its own over years."
+      ]
+    },
+    "W05": {
+      "behavior": [
+        "W05<br><strong>Journal voided by a checker</strong>",
+        "match on fixtures",
+        "Restarts the journal at mount.",
+        "Restarts the journal above the checker's marker.",
+        "Guest runs after our repair and after Windows <code>chkdsk /f</code>: writable mount accepted.",
+        ""
+      ],
+      "progress": [
+        "W05<br><strong>Journal voided by a checker</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "More checker-voided journals from Windows."
+      ]
+    },
+    "W06": {
+      "behavior": [
+        "W06<br><strong>Dirty volume with a pending journal</strong>",
+        "match on fixtures",
+        "Replays the journal at mount.",
+        "The mount helper recovers the pending journal offline, verifies the volume and retries writable admission. Replay handles all 38 defined NTFS log operation codes.",
+        "Five earlier Windows power-cut histories produced matching listings. Four additional dirty images recovered through the mount helper, accepted writes, unmounted cleanly and passed Windows CHKDSK. <a href=\"evidence/w06-20261201.json\">Replay tests and opcode inventory</a>.",
+        "Invalid mappings, unknown opcodes and incomplete histories can prevent recovery."
+      ],
+      "progress": [
+        "W06<br><strong>Dirty volume with a pending journal</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "All 38 defined operation codes have recovery handlers.",
+        "Individual histories for every opcode have not been captured from Windows. <a href=\"evidence/w06-20261201.json\">Replay tests and opcode inventory</a>."
+      ]
+    },
+    "W07": {
+      "behavior": [
+        "W07<br><strong>File table split across records</strong>",
+        "match on fixtures",
+        "Continues the file table\u2019s map in extension records when record 0 fills.",
+        "Reads split tables and grows their data and bitmap streams by updating the affected records. When a segment fills, the writer allocates a reachable extension and updates the attribute list.",
+        "A table with 5,353 runs and 24 extension records grew to 25 extensions. The mounted driver created 23,040 files and read all of them after remount. A second table grew from 251 to 252 extensions. Windows CHKDSK passed all three starting images and all four outputs. <a href=\"evidence/w07-20261201.json\">Layouts and test results</a>.",
+        "The bootstrap attribute list supports up to 8 KiB. Earlier guest testing also covered a metadata-only copy of a 931 GiB volume."
+      ],
+      "progress": [
+        "W07<br><strong>File table split across records</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Complete for growth beyond 16 records and 16 KiB of mapping pairs.",
+        "Windows verified both bitmap layouts on disposable disks. The 931 GiB metadata-only copy still lacks a Windows post-write check. <a href=\"evidence/w07-20261201.json\">Test results</a>."
+      ]
+    },
+    "W08": {
+      "behavior": [
+        "W08<br><strong>File table growth</strong>",
+        "match on fixtures",
+        "Prefers a growth zone for the file table and lets ordinary files use it under space pressure. <a href=\"https://learn.microsoft.com/en-us/troubleshoot/windows-server/backup-and-storage/ntfs-reserves-space-for-mft\">Microsoft\u2019s MFT zone description</a>.",
+        "Reserves one eighth of the volume for preferred MFT growth. Files and directories use outside space first. Growth can continue outside an exhausted zone. The zone counts as free space until clusters are allocated.",
+        "Each mounted workload created and read back 23,040 files after remount. Pressure tests passed with 512-byte and 4 KiB sectors. Windows CHKDSK passed the Windows-formatted workload, the 96 MiB workload and both pressure images. <a href=\"evidence/w08-20261201.json\">Layouts and test results</a>.",
+        "Windows may select different zone boundaries. The 384 MiB mkntfs control produced the same journal-size warning before and after writes."
+      ],
+      "progress": [
+        "W08<br><strong>File table growth</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Complete for the default MFT zone, growth and allocation under space pressure.",
+        "Verified on disposable disks. <a href=\"evidence/w08-20261201.json\">Test results and journal-size control</a>."
+      ]
+    },
+    "W09": {
+      "behavior": [
+        "W09<br><strong>Volume with a change journal</strong>",
+        "match on fixtures",
+        "Windows records file changes and combines repeated writes before close. A journal can also track modified byte ranges.",
+        "Slate appends changes to the active journal, updates the file USN and publishes accumulated reasons on final close. It preserves the journal ID and retires old history at the configured size.",
+        "Windows read the recorded names and reasons on all six active journals, including sparse growth and retention. It read all 34 disjoint tracked ranges. CHKDSK passed those six images and the control. <a href=\"evidence/w09-20261201-completion.json\">Windows and mounted results</a>.",
+        "Invalid journal configuration blocks writes. Backing-write and flush failures preserved earlier data and journal history."
+      ],
+      "progress": [
+        "W09<br><strong>Volume with a change journal</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Complete for ordinary file changes, close summaries and modified-range tracking.",
+        "Verified on disposable virtual disks. <a href=\"evidence/w09-20261201-completion.json\">Windows and mounted results</a>."
+      ]
+    },
+    "W10": {
+      "behavior": [
+        "W10<br><strong>Hibernated Windows</strong>",
+        "refused",
+        "\u2014",
+        "Refuses to write while <code>hiberfil.sys</code> holds an active image.",
+        "Refusal message; host tests.",
+        "Correct behaviour: writing would corrupt the resumed session."
+      ],
+      "progress": [
+        "W10<br><strong>Hibernated Windows</strong>",
+        "refused",
+        "<strong>100%</strong>",
+        "Nothing: refusing is the correct behaviour.",
+        ""
+      ]
+    },
+    "W11": {
+      "behavior": [
+        "W11<br><strong>More than 1,048,576 file records</strong>",
+        "match on fixtures",
+        "Supports file tables beyond a million records.",
+        "Audits allocated records through the end of the initialized table and permits further growth.",
+        "Linux modified file record 1,048,576 and read it after remount. Windows read the same file and CHKDSK passed all 1,048,640 slots. <a href=\"evidence/w11-20261201.json\">Test results</a>.",
+        "The Windows fixture had few live files. A separate dense bitmap test visited every slot."
+      ],
+      "progress": [
+        "W11<br><strong>More than 1,048,576 file records</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Writable admission and file-table growth support records above the former cutoff.",
+        "Verified growth, high-record writes, and refusal of a damaged high record. <a href=\"evidence/w11-20261201.json\">Test results</a>."
+      ]
+    },
+    "W12": {
+      "behavior": [
+        "W12<br><strong>Volume flags</strong>",
+        "match on fixtures",
+        "Windows clears the NT 4.0 and crash markers on mount. The NT 4.0 marker starts a new USN journal generation. Corruption-log suppression persists.",
+        "On NTFS 3.1, a full offline repair reconciles NT 4.0 metadata or checks crash-related damage before clearing the markers. Writes preserve corruption-log suppression. Recovery status names all 16 bits.",
+        "Six repaired images passed read-only Windows CHKDSK. Linux tests covered all flag words and interrupted repair. <a href=\"evidence/w12-20261201/results.json\">Earlier cases</a> \u00b7 <a href=\"evidence/w12-20261201/completion.json\">Completion evidence</a>.",
+        "Windows mount timing differs. Slate requires offline repair for the two one-time markers. Ordinary USN event generation is tracked in W09."
+      ],
+      "progress": [
+        "W12<br><strong>Volume flags</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "All 16 flag bits have a write or recovery policy on NTFS 3.1.",
+        "Physical power loss and other Windows builds remain unverified. <a href=\"evidence/w12-20261201/completion.json\">2026-12-01 results</a>."
+      ]
+    },
+    "W13": {
+      "behavior": [
+        "W13<br><strong>Create and delete files and directories</strong>",
+        "match on fixtures",
+        "Windows listed only the surviving entries and read both files byte for byte.",
+        "Journals creates and deletes. A blank free file record is initialized and flushed before allocation.",
+        "Mounted create, unlink, empty and nonempty directory removal, and remount passed on Windows- and mkfs.ntfs-formatted volumes. Windows CHKDSK returned 0 on both. <a href=\"evidence/w13-20261201.json\">Listings and checks</a>.",
+        "The injected flush failure left the volume dirty and the record free on both formats."
+      ],
+      "progress": [
+        "W13<br><strong>Create and delete files and directories</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "The zero-slot regression now checks that create and clean unmount preserve existing volume flags.",
+        "Windows confirmed the post-delete listings and file contents on both formats. <a href=\"evidence/w13-20261201.json\">Test results</a>."
+      ]
+    },
+    "W14": {
+      "behavior": [
+        "W14<br><strong>Write and extend file data</strong>",
+        "match on fixtures",
+        "Cached, lazily written, allocated ahead.",
+        "Every <code>write()</code> goes through the journaled writer under one volume lock. Appends to a file of 64 KiB or more allocate a window that grows with the file up to 2 MiB; nothing past the initialized size is zeroed on disk.",
+        "Guest: 24,000 small files and 600 files of 256 KiB written; Linux and Windows then read back all 24,703 entries with identical sizes and SHA-256; <code>chkdsk</code> exit 0. Ten power cuts during writes: no synced file lost or wrong. Windows also matched content after overwrite and truncation. <a href=\"evidence/windows-access-20261203.json\">Native judge</a>.",
+        "Sequential throughput was not measured on a real drive; the throttled benchmark cannot show it (see performance)."
+      ],
+      "progress": [
+        "W14<br><strong>Write and extend file data</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "Physical throughput remains unmeasured; host experiments are suspended after the installed-driver statfs crash. Native Windows overwrite/truncation content checks passed."
+      ]
+    },
+    "W15": {
+      "behavior": [
+        "W15<br><strong>Preallocate and punch holes</strong>",
+        "match on fixtures",
+        "Preallocated space is not zeroed; reads past the valid length return zero.",
+        "The same. A plain preallocation runs in 64 MiB steps and releases the volume lock between them.",
+        "Benchmark: 1 GiB preallocated in 0.06 s (7.6 s before). Host test <code>large_fallocate_and_punch_span_many_bitmap_sectors</code>.",
+        "Responsiveness of other files during a large preallocation was not measured directly."
+      ],
+      "progress": [
+        "W15<br><strong>Preallocate and punch holes</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "Other files' responsiveness during a large preallocation."
+      ]
+    },
+    "W16": {
+      "behavior": [
+        "W16<br><strong>Rename and hard links</strong>",
+        "match on fixtures",
+        "Windows resolved the moved folders and read the expected contents through the surviving hard links. File IDs and hard-link names agreed.",
+        "Moves follow parent filenames in extension records and reject descendant cycles. Case-only rename, exchange and replacement passed on both Linux mount modes.",
+        "Nine disposable images passed read-only Windows CHKDSK, including two written through the mounted driver. <a href=\"evidence/w16-20261201.json\">Test results</a>.",
+        "Windows PE 10.0.26100.9457. Automatic 8.3 name generation is tracked in W20."
+      ],
+      "progress": [
+        "W16<br><strong>Rename and hard links</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known for the W16 operations.",
+        "Verified on disposable images in both compatibility modes. <a href=\"evidence/w16-20261201.json\">2026-12-01 results</a>."
+      ]
+    },
+    "W17": {
+      "behavior": [
+        "W17<br><strong>Symbolic links and special files</strong>",
+        "match on fixtures",
+        "Reads WSL-style links and device nodes.",
+        "Creates them in the WSL formats.",
+        "Guest run: link created, followed, kept across remount; Windows <code>chkdsk /f</code> exit 0. Host test <code>special_files_and_temporary_files</code>.",
+        "Windows or WSL actually following our links was not tested."
+      ],
+      "progress": [
+        "W17<br><strong>Symbolic links and special files</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "Windows and WSL following our links."
+      ]
+    },
+    "W18": {
+      "behavior": [
+        "W18<br><strong>NTFS view: Windows naming rules</strong>",
+        "match on fixtures",
+        "Win32 refuses <code>\" * : &lt; &gt; ? \\ |</code>, control characters, trailing dot or space, device names.",
+        "Refuses the same names with \"operation not supported\".",
+        "Guest run; host test <code>standalone_names_preserve_native_case_policy</code>.",
+        "Programs that need such names (Wine, Proton) must use the Linux view."
+      ],
+      "progress": [
+        "W18<br><strong>NTFS view: Windows naming rules</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "More device-name and trailing-character cases."
+      ]
+    },
+    "W19": {
+      "behavior": [
+        "W19<br><strong>Linux view: names Windows forbids</strong>",
+        "match on fixtures",
+        "Win32 normally strips a terminal dot or space. Windows opened the escaped names and read the expected data.",
+        "The Linux view escapes the final dot or space and preserves the displayed name. Both views can rename and delete older raw or partially escaped names.",
+        "Windows verified 13 exact names and contents per image. CHKDSK returned 0 on all three. Single-entry directory reads also passed on legacy names. <a href=\"evidence/w19-20261201.json\">Test results</a>.",
+        "The NTFS view still rejects new names ending in a dot or space."
+      ],
+      "progress": [
+        "W19<br><strong>Linux view: names Windows forbids</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Terminal dots and spaces round-trip. Lookup, rename, deletion and directory reads support historical spellings.",
+        "Verified on disposable Linux and Windows volumes. <a href=\"evidence/w19-20261201.json\">Names, readback and CHKDSK</a>."
+      ]
+    },
+    "W20": {
+      "behavior": [
+        "W20<br><strong>Short (8.3) names</strong>",
+        "match on fixtures",
+        "Windows generated aliases on creation, directory creation and primary-link rename when enabled. Secondary hard links remained standalone.",
+        "Both writer views matched the enabled and disabled Windows controls, including collisions, punctuation and Unicode names.",
+        "Six disposable volumes passed read-only Windows CHKDSK. Windows opened the moved file by its short path and verified its contents after a Linux remount. <a href=\"evidence/w20-implementation-20261201.json\">Windows and mounted results</a>.",
+        "Windows PE 10.0.26100.9457."
+      ],
+      "progress": [
+        "W20<br><strong>Short (8.3) names</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Per-volume creation and rename policy implemented.",
+        "156 path observations across four writer outputs, plus two mounted-driver outputs. <a href=\"evidence/w20-implementation-20261201.json\">Windows and mounted results</a>."
+      ]
+    },
+    "W21": {
+      "behavior": [
+        "W21<br><strong>Compressed and encrypted files</strong>",
+        "match on fixtures",
+        "Read and write compressed and encrypted files.",
+        "LZNT1 compression and RSA-protected EFS, including creation, inheritance, mapped I/O and offline named streams.",
+        "Windows and Slate exchanged AES-256, 3DES and DESX edits. A separate Windows recovery account read and wrote the native file. Inheritance, mapped writeback and CHKDSK passed. <a href=\"evidence/w21-20261201.json\">W21 results</a>.",
+        "Disposable Windows 11 and Linux 7.0.0-44 volumes."
+      ],
+      "progress": [
+        "W21<br><strong>Compressed and encrypted files</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Complete for LZNT1 and RSA-protected EFS.",
+        "Tested with recipient and recovery keys. ECC, smart cards and domain policy enrollment are outside the verified profile."
+      ]
+    },
+    "W22": {
+      "behavior": [
+        "W22<br><strong>Extended attributes and Linux permissions</strong>",
+        "match on fixtures",
+        "Keeps WSL attributes.",
+        "Stores modes and attributes in the WSL format (Linux view).",
+        "The mounted driver retained mode 0640 and a custom EA. Windows native EA queries matched both; mapped owner/group SIDs and file hashes also matched. <a href=\"evidence/windows-access-20261203.json\">Results</a>.",
+        "A WSL distribution consuming these EAs has not been exercised."
+      ],
+      "progress": [
+        "W22<br><strong>Extended attributes and Linux permissions</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "Linux and native Windows metadata checks passed; WSL runtime consumption remains outside these controls."
+      ]
+    },
+    "W23": {
+      "behavior": [
+        "W23<br><strong>Security descriptors on new files</strong>",
+        "match on fixtures",
+        "Inherits from the parent.",
+        "Builds a descriptor from the parent's and the mount's identity map.",
+        "Windows native opens with privileges disabled confirmed inherited allow and deny-write controls. Owner/group SIDs, inherited ACEs, file content and CHKDSK passed. <a href=\"evidence/windows-access-20261203.json\">Results</a>.",
+        "Coverage is the stated allow/deny inheritance fixture, not arbitrary DACL policies."
+      ],
+      "progress": [
+        "W23<br><strong>Security descriptors on new files</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "Native Windows granted the expected read/write access on all three controls."
+      ]
+    },
+    "W24": {
+      "behavior": [
+        "W24<br><strong>Cached sizes and times in directory entries</strong>",
+        "match on fixtures",
+        "Windows can display stale sizes in a directory listing until a file opens.",
+        "Full repair refreshes both cached sizes and all four times from the owning file after journal replay. This covers hard links, DOS aliases and both index storage formats.",
+        "Windows first listed three entries as 0 bytes. After repair it listed 8, 8 and 32,768 bytes with the expected modification times. <a href=\"evidence/w24-20261201.json\">Windows listings and repair results</a>.",
+        "Read-only Windows CHKDSK returned 0 on both fixtures."
+      ],
+      "progress": [
+        "W24<br><strong>Cached sizes and times in directory entries</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Complete for full offline repair. Quick mode retains its reduced index checks.",
+        "First Windows enumeration passed. Linux repaired both guest disks and returned clean on the second run. <a href=\"evidence/w24-20261201.json\">Windows listings and repair results</a>."
+      ]
+    },
+    "W25": {
+      "behavior": [
+        "W25<br><strong>Memory-mapped writes</strong>",
+        "match on fixtures",
+        "Windows read all six fixture outputs. CHKDSK returned 0.",
+        "Adjacent dirty pages share a bounded write. Errors leave data dirty for retry.",
+        "An 18-page range used two writes. Partial EOF, concurrent fsync, clean and dirty page migration, and full-volume retry passed. <a href=\"evidence/w25-20261201.json\">W25 results</a>.",
+        "Linux 7.0.0-44 and Windows 11 on disposable volumes."
+      ],
+      "progress": [
+        "W25<br><strong>Memory-mapped writes</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Complete for mapped writeback.",
+        "Older kernels and sudden power loss during mapped writes were outside this run."
+      ]
+    },
+    "W26": {
+      "behavior": [
+        "W26<br><strong>Deleting a file that is still open</strong>",
+        "match on fixtures",
+        "Read-only Windows CHKDSK returned 0 on both recovered images.",
+        "Open handles keep access after unlink. Reclamation runs at last close, writable mount or offline journal completion. Offline recovery can reuse the marked orphan\u2019s list allocation if new space is unavailable.",
+        "Full-volume recovery, interrupted replay, retained handles and scattered allocation cleanup passed. <a href=\"evidence/w26-20261201.json\">W26 results</a>.",
+        "The original drive\u2019s exact failure remains unconfirmed."
+      ],
+      "progress": [
+        "W26<br><strong>Deleting a file that is still open</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Journal-only recovery now covers the reproduced no-space failure.",
+        "Full-volume and fragmented-list layouts were tested separately. The original drive\u2019s exact failure remains unconfirmed."
+      ]
+    },
+    "W27": {
+      "behavior": [
+        "W27<br><strong>Power cut during writes</strong>",
+        "match on fixtures",
+        "Replays its journal.",
+        "Replays its own journal at the next mount.",
+        "Guest killed at five moments: 0 failures, no synced file lost. Native writer suite: 11 interruption boundaries.",
+        "Five kill points is a small sample."
+      ],
+      "progress": [
+        "W27<br><strong>Power cut during writes</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "Many more kill points, including during growth."
+      ]
+    },
+    "W28": {
+      "behavior": [
+        "W28<br><strong>Unplug while idle</strong>",
+        "match on fixtures",
+        "Marks the volume clean when idle.",
+        "Parks an idle session in the clean state after about 5\u201310 s.",
+        "Guest killed 9.1 s after the last sync: mounted directly, no recovery.",
+        "Earlier kills in the same run needed recovery, as expected."
+      ],
+      "progress": [
+        "W28<br><strong>Unplug while idle</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "Timing on a real USB drive."
+      ]
+    },
+    "W29": {
+      "behavior": [
+        "W29<br><strong>Windows accepts our results</strong>",
+        "match on fixtures",
+        "\u2014",
+        "\u2014",
+        "Windows <code>chkdsk</code> exit 0 on: replayed journals, repaired damage, deleted change journal, resized journal, grown and compacted file table, Linux-view names.",
+        "Each on one image."
+      ],
+      "progress": [
+        "W29<br><strong>Windows accepts our results</strong>",
+        "match on fixtures",
+        "\u2014",
+        "Not an implementation item: this row only records Windows' verdicts.",
+        "More images per behaviour."
+      ]
+    },
+    "W30": {
+      "behavior": [
+        "W30<br><strong>Our repair agrees with Windows</strong>",
+        "complete",
+        "<code>chkdsk /f</code>",
+        "<code>ntfs-chkdsk --repair</code> repairs split MFT bitmaps, stale system-file parents and large-cluster mirrors. A displaced duplicate in a recovered directory gets a <code>.chk</code> name.",
+        "Seven of eight paired images matched by path, size and SHA-256. Read-only Windows CHKDSK passed on all 16 outputs. <a href=\"evidence/w30-20261201.json\">W30 results</a>.",
+        "Slate uses <code>found.001</code> when an existing directory occupies <code>found.000</code> under NTFS case folding, keeping the recovered file accessible."
+      ],
+      "progress": [
+        "W30<br><strong>Our repair agrees with Windows</strong>",
+        "complete",
+        "<strong>100%</strong>",
+        "The previously failing checker suites pass. No additional repair change is known for the tested cases.",
+        "The occupied recovery-directory fixture differs by design."
+      ]
+    },
+    "W31": {
+      "behavior": [
+        "W31<br><strong>An error ends the write session</strong>",
+        "complete",
+        "\u2014",
+        "Only engine-reported session failures (when <code>writer.failed()</code> is set after a write or journal mutation) and C-side flush or <code>sync_blockdev</code> I/O errors poison the mount; clean pre-write refusals, including pre-write read EIO, malformed patch images, header pre-read errors in <code>defer</code> and <code>ENOSPC</code> on close-time or idle preallocation trims, leave the session writable. After a failed session every write returns an error and the volume stays dirty for repair.",
+        "Seen on the real drive before the fix: one \"invalid argument\", then every write failed. Host unit and FFI probe tests verify clean pre-write refusals, pre-read header failure handling in <code>defer</code>, dropping untrimmable cached windows during <code>finish</code>/<code>park</code> and <code>write_result</code> failure classification; <code>slate-ntfs.ko</code> builds cleanly.",
+        "A mounted ENOSPC left the volume writable and it unmounted cleanly. An injected flush failure stopped subsequent mutations and left the volume dirty. <a href=\"evidence/w31-20261202.json\">W31 results</a>. The original real-drive EINVAL was not reproduced. The driver logs the operation, inode, name (where available) and engine error that end a session."
+      ],
+      "progress": [
+        "W31<br><strong>An error ends the write session</strong>",
+        "complete",
+        "<strong>100%</strong>",
+        "Nothing known: engine, FFI and C bridge now poison only on post-write session failures and flush/sync I/O errors, with per-operation VFS failure context logged once.",
+        "Mounted capacity and flush-failure checks passed. The original real-drive EINVAL was not reproduced."
+      ]
+    },
+    "W32": {
+      "behavior": [
+        "W32<br><strong>Automounter and repair on the same device</strong>",
+        "complete",
+        "\u2014",
+        "The helper requires the same device lock as repair. A waiting repair reports the current helper phase. Repair can unmount a single idle read-only fallback.",
+        "Guest checks passed for wait phases, cancellation, busy and multiple mounts, and helper refusal during repair. The repaired volume passed a full audit and remounted writable. <a href=\"evidence/w32-20261202.json\">W32 results</a>.",
+        "Direct mounts that bypass the helper rely on the kernel block-device claim."
+      ],
+      "progress": [
+        "W32<br><strong>Automounter and repair on the same device</strong>",
+        "complete",
+        "<strong>100%</strong>",
+        "Mounting and offline repair serialize by device identity.",
+        "Live guest verification passed on two disposable images."
+      ]
+    },
+    "W33": {
+      "behavior": [
+        "W33<br><strong>Power cut during file-table growth and splitting</strong>",
+        "match on fixtures",
+        "\u2014",
+        "New records and copied extents are durable before the journal names them; each growth writes the table home.",
+        "Forty interrupted compaction states, including a live tail record, passed native replay validation, full audit and Windows CHKDSK exit 0. Windows read back all 36 witness hashes in each state. <a href=\"evidence/w33-20261203.json\">Results</a>.",
+        "An empty-checkpoint restart-copy convergence defect was fixed. Coverage is the stated fragmented-tail fixture."
+      ],
+      "progress": [
+        "W33<br><strong>Power cut during file-table growth or compaction</strong>",
+        "match on fixtures",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "Every write/flush boundary in the live-tail fixture passed both checkers and Windows content checks."
+      ]
+    },
+    "W34": {
+      "behavior": [
+        "W34<br><strong>Mount time</strong>",
+        "complete",
+        "Seconds.",
+        "Cold admission validates allocated records once. A protected writable remount of the same whole device rechecks the volume records and clean checkpoint and skips the MFT scan.",
+        "On the 32,768-file guest, median protected remount fell from 262 ms to 18 ms. The previous cold-mount improvement was 489 ms to 303 ms. <a href=\"evidence/w34-20261202.json\">W34 timings</a>.",
+        "Fresh mounts, partitions and devices without continuous write protection retain full admission. Physical timing is unmeasured. The installed-driver statfs panic was reproduced and the corrected package verified in a VM; it is not yet installed. <a href=\"evidence/statfs-crash-20261203.json\">Evidence</a>."
+      ],
+      "progress": [
+        "W34<br><strong>Mount time</strong>",
+        "complete",
+        "<strong>100%</strong>",
+        "Reuse admission wherever the driver can prove continuous device protection. All other mounts retain the complete validation pass.",
+        "Guest admission controls passed. Physical timing is suspended after the installed-driver statfs crash; the corrected package passed isolated VM checks."
+      ]
+    },
+    "W35": {
+      "behavior": [
+        "W35<br><strong>Wine and Proton prefixes</strong>",
+        "complete",
+        "\u2014",
+        "Both views preserve the <code>c:</code> and <code>z:</code> drive symlinks and prefix data.",
+        "Wine Staging and Valve Proton Experimental created fresh prefixes and ran a Win32 probe. The probe checked drive mappings, sharing and a save replaced by rename. Both prefixes reopened after remount and passed the offline audit. <a href=\"evidence/w35-20261203.json\">W35 results</a>.",
+        "The Proton keyboard probe timed out on both Slate and ext4 in the guest. The Steam desktop client and game-specific input remain unverified."
+      ],
+      "progress": [
+        "W35<br><strong>Wine and Proton prefixes</strong>",
+        "complete",
+        "<strong>100%</strong>",
+        "Nothing known for prefix creation, persistence and reuse.",
+        "Steam desktop client and game-specific input are outside the prefix test."
+      ]
+    },
+    "W36": {
+      "behavior": [
+        "W36<br><strong><code>ntfs-run</code> from a terminal</strong>",
+        "complete",
+        "\u2014",
+        "Needs a private namespace; the package now installs an AppArmor profile that allows it.",
+        "The installed host tool ran as uid 1000 and created/read/deleted a trailing-dot filename through its private Linux view. The native host view retained its name policy. <a href=\"evidence/w36-host-20261203.json\">Results</a>.",
+        "Host invocation used installed 0.7.8. Three private-view teardown cycles also passed in an isolated guest."
+      ],
+      "progress": [
+        "W36<br><strong><code>ntfs-run</code> from a terminal</strong>",
+        "complete",
+        "<strong>100%</strong>",
+        "Nothing known.",
+        "Unprivileged terminal invocation and view isolation passed on the actual host."
+      ]
+    },
+    "W37": {
+      "behavior": [
+        "W37<br><strong>Power cut under heavy parallel file creation</strong>",
+        "complete",
+        "Replays its journal.",
+        "Preserves acknowledged file contents and replays interrupted parallel creation. Deferred commits remain ordered through checkpoint and MFT growth.",
+        "Eight captured cuts and four fresh repository-suite cuts passed with 256 MiB RAM. Each recovered, mounted writable and passed the full audit. The writer simulation passed 6552 lost, reordered and torn-write states. Independent native replay passed 34 controls. <a href=\"evidence/w37-20261203.json\">W37 results</a>.",
+        "A 32,768-file fixture also passed listing and audit with 256 MiB RAM. The original isolated OOM was not reproduced. Physical-drive power loss remains untested."
+      ],
+      "progress": [
+        "W37<br><strong>Power cut under heavy parallel file creation</strong>",
+        "complete",
+        "<strong>100%</strong>",
+        "Nothing known for parallel creation, durable acknowledgments and supported replay.",
+        "Power cuts, simulated sector tears and limited-memory verification passed. Physical-drive power loss remains untested."
+      ]
+    }
+  },
+  "module": "tests.writing.matrix",
+  "purpose": "Recorded writing behavior and verification results",
+  "created": "2026-12-03",
+  "generated": true
+}

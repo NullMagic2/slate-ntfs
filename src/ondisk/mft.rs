@@ -238,6 +238,8 @@ pub mod system_record {
 }
 
 pub const FILE_REFERENCE_NUMBER_MASK: u64 = 0x0000_ffff_ffff_ffff;
+/// Number of slots addressable by the record-number field of a file reference.
+pub const FILE_RECORD_CAPACITY: u64 = FILE_REFERENCE_NUMBER_MASK + 1;
 pub const FILE_REFERENCE_SEQUENCE_SHIFT: u32 = 48;
 
 /// Extract identity fields without imposing a caller's sequence admission policy.

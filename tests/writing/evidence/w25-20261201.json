@@ -1,0 +1,66 @@
+{
+  "row": "W25",
+  "date": "2026-12-01",
+  "implementation_percent": 100,
+  "scope": "Memory-mapped writeback on disposable NTFS images. Ubuntu Linux 7.0.0-44-generic, x86-64, 4096-byte pages and two guest NUMA nodes. Native Windows 11 verification on a copy.",
+  "trace": [
+    {
+      "msync_offset": 20480,
+      "msync_bytes": 73728,
+      "writer_ranges": [
+        [
+          20480,
+          65536
+        ],
+        [
+          86016,
+          8192
+        ]
+      ]
+    },
+    {
+      "msync_offset": 0,
+      "msync_bytes": 20480,
+      "writer_ranges": [
+        [
+          0,
+          20480
+        ]
+      ]
+    },
+    {
+      "msync_offset": 94208,
+      "msync_bytes": 69709,
+      "writer_ranges": [
+        [
+          94208,
+          65536
+        ],
+        [
+          159744,
+          4173
+        ]
+      ]
+    }
+  ],
+  "linux": [
+    "Shared and private mappings, concurrent fsync, clean gaps, partial range flush and an unaligned final page. Ordinary, LZNT1 and EFS files matched after remount.",
+    "A full-volume compressed write reported ENOSPC through msync. Releasing space and retrying preserved every pending byte.",
+    "Clean and dirty file-backed pages moved between both NUMA nodes. Mapped edits survived synchronization and remount."
+  ],
+  "windows": {
+    "sha256": {
+      "w25.bin": "27F5D296F6FEC923844159B551AF5B208C4EFABC8ACD4845670D9D964BF17D8D",
+      "native-compressed\\w25.bin": "27F5D296F6FEC923844159B551AF5B208C4EFABC8ACD4845670D9D964BF17D8D",
+      "encrypt-here\\w25.bin": "27F5D296F6FEC923844159B551AF5B208C4EFABC8ACD4845670D9D964BF17D8D",
+      "native-compressed\\w25-retry.bin": "35824AD0FF1DB236737FBD0DAFF81378637CA9FBB50BBC6531CCE26046558DC0",
+      "w25-range.bin": "895F8308ADB915924294EDA8031D1CBB2855E86248B6A371BBE8709CAFBA0CA0",
+      "w25-migration.bin": "94BE6DDD3C2F38D24A7F67E56BA3B09CD3928B8651E8839A2B12E1E79DC6735A"
+    },
+    "read_only_chkdsk_exit": 0,
+    "test_disk_offlined": true
+  },
+  "limits": [
+    "Older kernel writeback callbacks and sudden power loss during a mapped write were not tested in this run."
+  ]
+}

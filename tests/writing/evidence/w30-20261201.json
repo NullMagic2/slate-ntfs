@@ -1,0 +1,178 @@
+{
+  "row": "W30",
+  "date": "2026-12-01",
+  "implementation_percent": 100,
+  "verification_status": "complete",
+  "method": "Windows 11 chkdsk /x /f and Slate --repair-to ran on private copies of the same damaged inputs. Read-only Windows CHKDSK and a Windows-visible inventory followed. The comparison uses paths, directory type, file size and SHA-256 of ordinary file contents. System Volume Information and $RECYCLE.BIN are excluded. Enumeration did not follow directory reparse points or hash file reparse targets.",
+  "cases": {
+    "allocation-bit": {
+      "input_sha256": "3ef86bcad4cdf122aec5b991baf2d32980f8d61011cb700b9cb11d165eb511d7",
+      "native_repair_exit": 1,
+      "post_repair_read_only_exit": {
+        "windows": 0,
+        "slate": 0
+      },
+      "inventory_entries": {
+        "windows": 42,
+        "slate": 42
+      },
+      "inventory_match": true,
+      "windows_only": [],
+      "slate_only": [],
+      "different_shared_paths": []
+    },
+    "cached-filenames": {
+      "input_sha256": "fe4c30179e9e13c1c8a5ece3e62aa6dc91bd7036b68001609c5d15a40602ab59",
+      "native_repair_exit": 0,
+      "post_repair_read_only_exit": {
+        "windows": 0,
+        "slate": 0
+      },
+      "inventory_entries": {
+        "windows": 42,
+        "slate": 42
+      },
+      "inventory_match": true,
+      "windows_only": [],
+      "slate_only": [],
+      "different_shared_paths": []
+    },
+    "deep-subtree": {
+      "input_sha256": "055bfe0fcba7a8c6aec5d5b20ce5c324d38fc7b74e520e657b0a5ca6d4ad420f",
+      "native_repair_exit": 0,
+      "post_repair_read_only_exit": {
+        "windows": 0,
+        "slate": 0
+      },
+      "inventory_entries": {
+        "windows": 6,
+        "slate": 6
+      },
+      "inventory_match": true,
+      "windows_only": [],
+      "slate_only": [],
+      "different_shared_paths": []
+    },
+    "extension-bitmap": {
+      "input_sha256": "e9e71b55485178de8d490e34a1220ebc337d5fc6db80f4bda6261030569c0a36",
+      "native_repair_exit": 1,
+      "post_repair_read_only_exit": {
+        "windows": 0,
+        "slate": 0
+      },
+      "inventory_entries": {
+        "windows": 2,
+        "slate": 2
+      },
+      "inventory_match": true,
+      "windows_only": [],
+      "slate_only": [],
+      "different_shared_paths": []
+    },
+    "large-mirror": {
+      "input_sha256": "0384fbced19b297e4477451c88970a83f0d2bdc89772ed48ef543953a2adbaa5",
+      "native_repair_exit": 0,
+      "post_repair_read_only_exit": {
+        "windows": 0,
+        "slate": 0
+      },
+      "inventory_entries": {
+        "windows": 2,
+        "slate": 2
+      },
+      "inventory_match": true,
+      "windows_only": [],
+      "slate_only": [],
+      "different_shared_paths": []
+    },
+    "occupied-recovery-dir": {
+      "input_sha256": "e1622121fd87ac69670912091d0b9e75c8904a2862846bd0c7a1284109512d2f",
+      "native_repair_exit": 0,
+      "post_repair_read_only_exit": {
+        "windows": 0,
+        "slate": 0
+      },
+      "inventory_entries": {
+        "windows": 3,
+        "slate": 4
+      },
+      "inventory_match": false,
+      "windows_only": [
+        {
+          "path": "found.000",
+          "directory": true
+        }
+      ],
+      "slate_only": [
+        {
+          "path": "found.001",
+          "directory": true
+        },
+        {
+          "path": "found.001/00000000-payload.bin",
+          "directory": false,
+          "sha256": "EA78CCEBE4C00BB4A395E1ED259A7430AF1F901A8A27064404093590479F2B3E",
+          "size": 90112
+        }
+      ],
+      "different_shared_paths": []
+    },
+    "reserved-parent": {
+      "input_sha256": "9619c760536aedd64ae98162d44faf7bec430ede299209f59eedc3ff335486ad",
+      "native_repair_exit": 1,
+      "post_repair_read_only_exit": {
+        "windows": 0,
+        "slate": 0
+      },
+      "inventory_entries": {
+        "windows": 42,
+        "slate": 42
+      },
+      "inventory_match": true,
+      "windows_only": [],
+      "slate_only": [],
+      "different_shared_paths": []
+    },
+    "grouped-final": {
+      "input_sha256": "17bdf55ae46a2e91768b1df69acaad11350219f8eefbf25b19b03272639ecb5a",
+      "native_repair_exit": 1,
+      "post_repair_read_only_exit": {
+        "windows": 0,
+        "slate": 0
+      },
+      "inventory_entries": {
+        "windows": 4,
+        "slate": 4
+      },
+      "inventory_match": true,
+      "windows_only": [],
+      "slate_only": [],
+      "different_shared_paths": []
+    }
+  },
+  "excluded_calibration": "Windows could not read an EFS stream in the initial bitmap control, so no complete inventory was available. The ordinary allocation-bit control is included.",
+  "intentional_difference": "Windows created found.000 alongside an existing FoUnD.000. The raw NTFS metadata contained the recovered file under the new directory, but Windows inventory could not reach it by path. Slate creates found.001 and exposes the recovered file with its original content.",
+  "linux_block_device_checks": {
+    "large-mirror": {
+      "first_repair_exit": 1,
+      "repeat_repair_exit": 0
+    },
+    "reserved-parent": {
+      "first_repair_exit": 1,
+      "repeat_repair_exit": 0
+    },
+    "extension-bitmap": {
+      "first_repair_exit": 1,
+      "repeat_repair_exit": 0
+    }
+  },
+  "regression_counts": {
+    "consistency_damage_classes": 14,
+    "broader_consistency_cases": 16,
+    "repair_cases": 57,
+    "semantic_repair_cases": 192,
+    "rust_tests_passed": 195,
+    "rust_tests_ignored": 132
+  },
+  "filename_cache_regressions": "Passed."
+}

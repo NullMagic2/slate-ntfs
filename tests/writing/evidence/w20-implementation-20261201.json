@@ -1,0 +1,177 @@
+{
+  "scope": "W20 per-volume automatic DOS names, NTFS 3.1",
+  "date": "2026-12-01",
+  "windows": "Windows PE 10.0.26100.9457",
+  "native_enabled_alternate_names": {
+    "collision family name 0.txt": "COLLIS~1.TXT",
+    "collision family name 1.txt": "COLLIS~2.TXT",
+    "collision family name 2.txt": "COLLIS~3.TXT",
+    "collision family name 3.txt": "COLLIS~4.TXT",
+    "collision family name 4.txt": "CO960E~1.TXT",
+    "collision family name 5.txt": "CO7B95~1.TXT",
+    "collision family name 6.txt": "CO3176~1.TXT",
+    "collision family name 7.txt": "CO160E~1.TXT",
+    "collision family name 8.txt": "CO6B32~1.TXT",
+    "collision family name 9.txt": "CO40D9~1.TXT",
+    "FOO.TXT": "",
+    "mixed.TxT": "",
+    "foo+bar.TXT": "FOO_BA~1.TXT",
+    ".profile": "PROFIL~1",
+    "...foo..bar": "FOO~1.BAR",
+    "x y.12345": "XY3A2B~1.123",
+    "café.txt": "CAF~1.TXT",
+    "ab猫c.txt": "ABC~1.TXT",
+    "猫猫.猫": "1BCE~1",
+    "foo;=,[]+.tar.gz": "FOO___~1.GZ",
+    "a long file.": "ALONGF~1",
+    "with$ok.abc": "",
+    "ß long.txt": "LONG~1.TXT",
+    "ééabcd! hi.txt": "ABCD!H~1.TXT",
+    "a.b.c": "AB6162~1.C",
+    "x.猫.猫": "X37C7~1",
+    "Renamed second link.txt": ""
+  },
+  "native_create_rename_link_controls": [
+    {
+      "ordinary long filename.txt": [
+        "absent",
+        "2"
+      ],
+      "compressed long filename.txt": [
+        "compressed long filename.txt",
+        "COMPRE~1.TXT"
+      ],
+      "collision common first.txt": [
+        "collision common first.txt",
+        "COLLIS~1.TXT"
+      ],
+      "collision common second.txt": [
+        "collision common second.txt",
+        "COLLIS~2.TXT"
+      ],
+      "sentinel.txt": [
+        "sentinel.txt",
+        ""
+      ],
+      "slate long filename.txt": [
+        "slate long filename.txt",
+        "SLATEL~1.TXT"
+      ],
+      "slate long second.txt": [
+        "slate long second.txt",
+        "SLATEL~2.TXT"
+      ],
+      "Slate long directory": [
+        "Slate long directory",
+        "SLATEL~1"
+      ],
+      "Slate hard link filename.txt": [
+        "Slate hard link filename.txt",
+        ""
+      ],
+      "destination\\slate renamed long file.txt": [
+        "slate renamed long file.txt",
+        "SLATER~1.TXT"
+      ],
+      "ORDINA~1.TXT": [
+        "absent",
+        "2"
+      ],
+      "COMPRE~1.TXT": [
+        "compressed long filename.txt",
+        "COMPRE~1.TXT"
+      ]
+    },
+    {
+      "ordinary long filename.txt": [
+        "absent",
+        "2"
+      ],
+      "compressed long filename.txt": [
+        "compressed long filename.txt",
+        ""
+      ],
+      "collision common first.txt": [
+        "collision common first.txt",
+        ""
+      ],
+      "collision common second.txt": [
+        "collision common second.txt",
+        ""
+      ],
+      "sentinel.txt": [
+        "sentinel.txt",
+        ""
+      ],
+      "slate long filename.txt": [
+        "slate long filename.txt",
+        ""
+      ],
+      "slate long second.txt": [
+        "slate long second.txt",
+        ""
+      ],
+      "Slate long directory": [
+        "Slate long directory",
+        ""
+      ],
+      "Slate hard link filename.txt": [
+        "Slate hard link filename.txt",
+        ""
+      ],
+      "destination\\slate renamed long file.txt": [
+        "slate renamed long file.txt",
+        ""
+      ],
+      "ORDINA~1.TXT": [
+        "absent",
+        "2"
+      ],
+      "COMPRE~1.TXT": [
+        "absent",
+        "2"
+      ]
+    }
+  ],
+  "output_volumes": [
+    {
+      "case": "final-on-native.img",
+      "sha256": "b74222caf374208556bf5cdba2356bff8cd02dc164ab62657a5f3db7f70faf61",
+      "chkdsk_exit": 0,
+      "immutable_source_and_container": true
+    },
+    {
+      "case": "final-on-linux.img",
+      "sha256": "b74222caf374208556bf5cdba2356bff8cd02dc164ab62657a5f3db7f70faf61",
+      "chkdsk_exit": 0,
+      "immutable_source_and_container": true
+    },
+    {
+      "case": "final-off-native.img",
+      "sha256": "39f584ed473f874ac8e050e98e1cf79d6443e474f13f35e2ae36732b84c46b7f",
+      "chkdsk_exit": 0,
+      "immutable_source_and_container": true
+    },
+    {
+      "case": "final-off-linux.img",
+      "sha256": "39f584ed473f874ac8e050e98e1cf79d6443e474f13f35e2ae36732b84c46b7f",
+      "chkdsk_exit": 0,
+      "immutable_source_and_container": true
+    },
+    {
+      "case": "mounted-on.img",
+      "sha256": "5ff58c3f0cde54247c52e9171a5c834e633a718d6d98aa74886558e9caae018d",
+      "chkdsk_exit": 0,
+      "immutable_source_and_container": true
+    },
+    {
+      "case": "mounted-off.img",
+      "sha256": "45c9984a0d569420bdb5cd23702b961fbb0a39648f5383ea69f41314cfbf4f81",
+      "chkdsk_exit": 0,
+      "immutable_source_and_container": true
+    }
+  ],
+  "comparison": "In both Slate writer views, 27 extended and 12 lifecycle path observations on the enabled fixture matched Windows. The same 39 paths on the disabled fixture matched the disabled expectations.",
+  "mounted": "Linux 7.0.0-44-generic mounted both disposable volumes, created, renamed and removed names, confirmed link counts and absence of duplicate directory entries after remount. Windows opened the moved file through its generated short directory and filename, read the expected contents and reported one surviving link.",
+  "workspace": "/home/x/Documents/Codex/w20-implementation"
+}

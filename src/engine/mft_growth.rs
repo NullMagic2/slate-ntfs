@@ -444,7 +444,7 @@ impl Writer {
         }
         let old_total = data / record_bytes;
         let new_total = (old_total + records).div_ceil(GROWTH_RECORDS) * GROWTH_RECORDS;
-        if new_total > super::resident_writer::MAX_WRITABLE_RECORDS {
+        if new_total > super::mft::FILE_RECORD_CAPACITY {
             return Err(Error::NoSpace);
         }
         let new_data = new_total * record_bytes;
@@ -682,3 +682,7 @@ impl Tx<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/writer/mft_compaction.rs"]
+mod tests;

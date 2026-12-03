@@ -26,6 +26,12 @@ pub mod change_journal;
 pub mod ccm;
 #[path = "ondisk/corruption.rs"]
 pub mod corruption;
+#[path = "engine/encoded_stream.rs"]
+pub mod encoded_stream;
+#[path = "crypto/efs.rs"]
+pub mod efs;
+#[path = "ondisk/lznt1.rs"]
+mod lznt1;
 #[path = "ops/ea.rs"]
 pub mod ea;
 #[path = "ops/file_lifecycle.rs"]
@@ -56,6 +62,8 @@ pub mod mft;
 pub mod mft_growth;
 #[path = "engine/namespace_family.rs"]
 mod namespace_family;
+#[path = "ops/short_names.rs"]
+mod short_names;
 #[path = "ops/namespace_writer.rs"]
 pub mod namespace_writer;
 #[path = "engine/record_edit.rs"]

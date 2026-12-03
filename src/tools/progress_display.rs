@@ -98,6 +98,11 @@ impl<W: Write> ProgressDisplay<W> {
 /// pass through unchanged; the bar is erased before each of their lines, in
 /// whichever order the two streams arrive.
 pub fn run(command: &mut Command) -> io::Result<ExitStatus> {
+    run_observing(command, |_| {})
+}
+
+/// Inspect machine-readable result lines while forwarding output and handling cancellation.
+pub(crate) fn run_observing(command: &mut Command, mut observe: impl FnMut(&str) + Send) -> io::Result<ExitStatus> {
     let mut child = crate::cancellation::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let missing = || io::Error::other("backend output is not piped");
     let output = child.stdout.take().ok_or_else(missing)?;
@@ -108,6 +113,7 @@ pub fn run(command: &mut Command) -> io::Result<ExitStatus> {
         let forwarded = scope.spawn(|| -> io::Result<()> {
             for line in BufReader::new(output).lines() {
                 let line = line?;
+                observe(&line);
                 let _output = crate::cancellation::output_guard();
                 let mut display = locked()?;
                 display.clear()?;

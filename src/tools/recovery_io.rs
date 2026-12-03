@@ -98,10 +98,11 @@ pub enum Phase {
     Publication = 12,
     Complete = 13,
     Failed = 14,
+    MetadataIndexes = 15,
 }
 
 impl Phase {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Planning,
         Self::ScanMft,
         Self::Families,
@@ -117,6 +118,7 @@ impl Phase {
         Self::Publication,
         Self::Complete,
         Self::Failed,
+        Self::MetadataIndexes,
     ];
 
     /// The phase a reported numeric value names.
@@ -142,6 +144,7 @@ impl Phase {
             Self::Publication => "publishing the result",
             Self::Complete => "complete",
             Self::Failed => "failed",
+            Self::MetadataIndexes => "checking metadata indexes and journals",
         }
     }
 }
@@ -1016,7 +1019,6 @@ fn record_repairs(
     let mut bits = (u64::MAX, [0; 8192]);
     let mut extra = RepairPlan::new(patches.length)?;
     let mut original = vec![0; boot.record_bytes as usize];
-    let mirror_count = 4.max(boot.cluster_bytes / boot.record_bytes) as u64;
     for number in 0..slots {
         checker::consistency::scan_progress(progress, Phase::ScanMft, boot, number, slots);
         volume.read_mft_record(&mft, number, &mut original).map_err(|error| {
@@ -1167,22 +1169,7 @@ fn record_repairs(
         }
         ntfs_rs::record_edit::validate(&after)?;
         protect_mft_record(&mut after, boot.bytes_per_sector)?;
-        stage_change(
-            data,
-            boot,
-            number * u64::from(boot.record_bytes),
-            after.len() as u64,
-            &original,
-            &after,
-            &mut extra,
-        )?;
-        if number < mirror_count {
-            let physical = boot.mft_mirror_lcn * u64::from(boot.cluster_bytes) + number * u64::from(boot.record_bytes);
-            let mut before = vec![0; after.len()];
-            PlannedImage { image: Image(crate::linux::open_image(source)?), patches }
-                .read_exact_at(physical, &mut before)?;
-            extra.push(Patch::new(physical, before, after))?;
-        }
+        repair_record_patch(&mut volume, data, number, &original, &after, &mut extra)?;
     }
     progress(RepairProgress::new(
         Phase::ScanMft,
@@ -2065,7 +2052,7 @@ fn repair_record_patch<R: ReadAt>(
 ) -> io::Result<()> {
     let boot = volume.boot;
     stage_change(data, boot, number * u64::from(boot.record_bytes), after.len() as u64, before, after, extra)?;
-    if number < u64::from(4.max(boot.cluster_bytes / boot.record_bytes)) {
+    if number < boot.mirrored_bytes() / u64::from(boot.record_bytes) {
         let physical = boot.mft_mirror_lcn * u64::from(boot.cluster_bytes) + number * u64::from(boot.record_bytes);
         let mut original = vec![0; after.len()];
         volume.read_physical(physical, &mut original)?;
@@ -2111,6 +2098,7 @@ fn remove_colliding_filename(
     reference: u64,
     owner: u64,
     id: u16,
+    keep_basename: bool,
 ) -> io::Result<()> {
     let mut recovery_names = None;
     loop {
@@ -2152,8 +2140,8 @@ fn remove_colliding_filename(
                 recovery_names = Some(recovery_name_ordinals(source, boot, patches)?);
                 continue;
             };
-            let value =
-                metadata::orphan_filename(&mut volume, &record, names.parent, names.next_file, Some(&preferred))?;
+            let basename = keep_basename.then_some(preferred.as_slice());
+            let value = metadata::orphan_filename(&mut volume, &record, names.parent, names.next_file, basename)?;
             let mut change = StreamChange::resident(ntfs_rs::mft::ATTR_FILE_NAME, &[], &value)?;
             change.attribute.as_mut().unwrap()[22] = 1;
             changes.push(change);
@@ -2450,9 +2438,8 @@ fn reconnect_directory(
     }
 }
 
-// Root has one conventional self-parent combined-name key. Drop other claims
-// and restore that required key when its text, namespace or parent was displaced.
-// Family publication retains the existing root index and all other metadata.
+// Fixed system identities have one combined-name key under the root. Restore
+// its canonical parent, namespace and text while retaining other attributes.
 fn repair_system_filename(
     source: &Path,
     boot: ntfs_rs::boot::BootSector,
@@ -2492,7 +2479,7 @@ fn repair_system_filename(
                 external = true;
                 continue;
             }
-            if (number == 5 && u64_at(value, 0)? != reference)
+            if u64_at(value, ntfs_rs::filename_metadata::PARENT_REFERENCE_OFFSET)? != parent
                 || value[65] & 3 != 3
                 || value[66..] != text
                 || conventional
@@ -2655,6 +2642,7 @@ fn directory_repairs_with_options(
     // Retain their bounded slot marks and all later marks across directory retries.
     // Rebuild inventories after each structural edit without retaining one
     // stack frame per damaged directory or exhausted allocation attempt.
+    let mut recovery_groups = checker::consistency::scratch_file()?;
     'retry: loop {
         let reader = PlannedImage { image: Image(crate::linux::open_image(source)?), patches };
         // Keep balanced indexes in reduced mode. Structural failures and depleted
@@ -2809,6 +2797,9 @@ fn directory_repairs_with_options(
                     let folder = metadata::recovery_subdirectory(source, boot, patches, enclosing, ordinal)?;
                     ordinal += 1;
                     current = Some((parent, folder));
+                    checker::consistency::audit_slot(
+                        &mut recovery_groups, reference_number(folder), Some(Some(folder)),
+                    )?;
                     checker::consistency::audit_slot(&mut changed, reference_number(folder), Some(Some(folder)))?;
                     folder
                 };
@@ -2950,7 +2941,11 @@ fn directory_repairs_with_options(
                 return Err(reject("colliding filename attribute is absent"));
             }
             drop(volume);
-            remove_colliding_filename(source, boot, patches, row[1], owner[1], owner[2] as u16)?;
+            // A collision inside a newly grouped missing parent has no
+            // unique original basename. Give the displaced object a .chk name.
+            let grouped = checker::consistency::audit_slot(&mut recovery_groups, reference_number(row[0]), None)?
+                == Some(row[0]);
+            remove_colliding_filename(source, boot, patches, row[1], owner[1], owner[2] as u16, !grouped)?;
             continue 'retry;
         }
         // Reconcile split aliases while preserving native-valid POSIX links.
@@ -4400,14 +4395,15 @@ pub(crate) use metadata::{filename_directory_type, filename_value_error, root_fi
 use semantic::object_id_repairs;
 use semantic::quota_repairs;
 
-// Compare cached values for informational freshness reporting only. Differences
-// do not establish structural damage; last-access timestamps are lazy too.
-pub(crate) fn duplicated_name_equal(a: &[u8], b: &[u8]) -> bool {
-    a.len() == 56
-        && b.len() == 56
-        && a[..24] == b[..24]
-        && a[32..54] == b[32..54]
-        && (u32_at(a, 48).unwrap_or(0) & 0x400 == 0 || a[52..56] == b[52..56])
+// All four timestamps may lag without establishing structural damage. Ignore
+// the unused upper word of the EA summary unless it is part of a reparse tag.
+pub(crate) fn cached_name_fields(info: &[u8; ntfs_rs::filename_metadata::DUPLICATED_INFORMATION_BYTES]) -> &[u8] {
+    const FLAGS: usize = ntfs_rs::std_info::TIMES_BYTES + std::mem::size_of::<[u64; 2]>();
+    if u32_at(info, FLAGS).expect("validated duplicate information") & ntfs_rs::std_info::REPARSE_POINT != 0 {
+        info
+    } else {
+        &info[..info.len() - std::mem::size_of::<u16>()]
+    }
 }
 
 /// Resolve the live duplicated metadata through the validated base family.
@@ -6106,7 +6102,7 @@ fn family_repairs_pass(
 
 /// Optional offline maintenance. Defaults preserve bad-cluster declarations
 /// and unused descriptors. Existing C/Python APIs keep these defaults.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RepairOptions {
     pub rescan_bad_clusters: bool,
     pub cleanup_security: bool,
@@ -6185,6 +6181,7 @@ fn structural_repair_plan(
         let pending = checker::inspect_recovery(projected()?, boot)
             .is_ok_and(|recovery| recovery.log == ntfs_rs::logfile::LogState::ReplayRequired);
         if pending && !frozen_preflight {
+            progress(RepairProgress::new(Phase::Replay, 0, 0));
             let replay = plan_reader(projected, boot).map_err(stage("replaying the journal before repair"))?;
             for patch in replay.preparation.iter().chain(replay.patches.iter()).chain(replay.publication.iter()) {
                 replayed.push(patch?)?;
@@ -6256,6 +6253,7 @@ fn structural_repair_plan(
     if options.cleanup_security {
         metadata::security_cleanup(source, boot, &mut patches).map_err(stage("compacting security metadata"))?;
     }
+    progress(RepairProgress::new(Phase::MetadataIndexes, 0, 0));
     metadata::reparse_repairs(source, boot, &mut patches).map_err(stage("repairing reparse metadata"))?;
     semantic::object_id_repairs(source, boot, &mut patches, options.index_audit.index_check)
         .map_err(stage("repairing object-ID metadata"))?;
@@ -6374,8 +6372,12 @@ fn structural_repair_plan(
     if let Some(patch) = pending {
         patches.compose(patch)?;
     }
+    // Index keys must describe the post-replay, repaired stream. Refresh after
+    // the allocation corrections and audit the resulting candidate before publication.
+    models::summaries::refresh_index_summaries(source, boot, &mut patches, &audit)
+        .map_err(stage("refreshing cached directory entry metadata"))?;
     let proposed = PlannedImage::open(source, &patches)?;
-    if !checker::consistency::audit_reader_with_progress(
+    let final_audit = checker::consistency::audit_reader_with_progress(
         proposed,
         boot,
         |_, _, _| Ok(()),
@@ -6383,8 +6385,9 @@ fn structural_repair_plan(
         options.index_audit,
         patches.index_cache_bytes,
         progress,
-    )?
-    .passed()
+    )?;
+    if !final_audit.passed()
+        || final_audit.findings.iter().any(|finding| finding.code == checker::consistency::STALE_DIRECTORY_ENTRY)
     {
         return Err(reject("proposed structural repair does not pass the selected checking mode"));
     }
@@ -6744,10 +6747,20 @@ pub(crate) fn replay_changes_nothing(source: &Path) -> io::Result<bool> {
 
 /// Print exact physical edits without creating or writing an image.
 pub fn describe_repair(source: &Path, options: RepairOptions) -> io::Result<()> {
-    let plan = structural_repair_plan(source, &mut |_| {}, PlanInputs { options, ..Default::default() })?;
+    describe_repair_with_progress(source, options, &mut |_| {})
+}
+
+/// Describe the plan while forwarding the same phase reports as full repair.
+pub fn describe_repair_with_progress(
+    source: &Path,
+    options: RepairOptions,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> io::Result<()> {
+    let plan = structural_repair_plan(source, progress, PlanInputs { options, ..Default::default() })?;
     let bytes = plan.iter().try_fold(0_u64, |sum, p| -> io::Result<u64> {
         sum.checked_add(p?.after.len() as u64).ok_or_else(|| reject("repair size overflow"))
     })?;
+    progress(RepairProgress::new(Phase::Complete, 0, 0));
     println!("repair_supported=1 ranges={} bytes={bytes}", plan.len());
     for patch in plan.iter() {
         let patch = patch?;
@@ -6849,7 +6862,7 @@ fn unrecoverable_evidence(source: &Path) -> io::Result<UnrecoverableEvidence> {
         if let Err(error) = decoded {
             let mut spans = Vec::new();
             mft_evidence_spans(data, boot, number, &format!("mft-record-{number}"), &mut spans)?;
-            let mirror_count = 4.max(boot.cluster_bytes / boot.record_bytes) as u64;
+            let mirror_count = boot.mirrored_bytes() / u64::from(boot.record_bytes);
             if number < mirror_count {
                 let physical =
                     boot.mft_mirror_lcn * u64::from(boot.cluster_bytes) + number * u64::from(boot.record_bytes);
@@ -8974,6 +8987,22 @@ pub(crate) fn validate_log_size(bytes: u64) -> io::Result<()> {
     log_resize::validate_size(bytes)
 }
 
+/// Resume ordinary repair, allowing a verified current state to replace an obsolete plan.
+pub fn resume_current_repair(
+    source: &Path,
+    journal: &Path,
+    progress: &mut dyn FnMut(RepairProgress),
+    options: RepairOptions,
+) -> io::Result<()> {
+    if options != RepairOptions::default() || retained_native_spotfix(journal)? {
+        return repair_in_place(source, journal, true, progress, options);
+    }
+    apply_repair_journal(
+        claim_in_place_source(source)?, journal, true, None, InPlaceOperation::Repair,
+        repair_stop_after()?, progress, ResumePolicy::Current,
+    )
+}
+
 const LOG_RESIZE_JOURNAL_MAGIC: &[u8; 8] = b"SLTLRS01";
 const NATIVE_SPOTFIX_JOURNAL_MAGIC: &[u8; 8] = b"SLTSPN01";
 const LOG_RESIZE_REQUEST_OFFSET: usize = 40;
@@ -9435,9 +9464,27 @@ fn transfer_in_place_sectors<R: Read + Write + Seek>(
     Ok(())
 }
 
-// The public entry points establish the device claim before reaching this engine.
-// Descriptor-based tests exercise the same journal ordering on disposable files.
+enum ResumePolicy<'a> {
+    Exact,
+    Current,
+    Superseding(&'a File),
+}
+
+// Strict callers and interrupted transaction controls retain exact resume semantics.
 fn apply_in_place_journal(
+    device: File,
+    journal: &Path,
+    resume: bool,
+    queued: Option<&checker::SpotfixQueue>,
+    operation: InPlaceOperation<'_>,
+    stop_after: Option<u64>,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> io::Result<()> {
+    apply_repair_journal(device, journal, resume, queued, operation, stop_after, progress, ResumePolicy::Exact)
+}
+
+// Policy is scoped to this claimed descriptor; a replacement cannot recursively replace itself.
+fn apply_repair_journal(
     mut device: File,
     journal: &Path,
     resume: bool,
@@ -9445,6 +9492,7 @@ fn apply_in_place_journal(
     operation: InPlaceOperation<'_>,
     stop_after: Option<u64>,
     progress: &mut dyn FnMut(RepairProgress),
+    policy: ResumePolicy<'_>,
 ) -> io::Result<()> {
     use crate::boot_repair::{authorize_operation, Operation};
     let scheduled_operation = match operation {
@@ -9613,6 +9661,7 @@ fn apply_in_place_journal(
             InPlaceOperation::Repair | InPlaceOperation::NativeSpotfix | InPlaceOperation::RepairWithOptions(_)
         ) && info.flags & ntfs_rs::volume_info::VOLUME_DELETE_USN_UNDERWAY != 0;
         if changes.is_empty()
+            && !matches!(policy, ResumePolicy::Superseding(_))
             && !force_full_check
             && !info.needs_check()
             && !resize_requested
@@ -9684,8 +9733,17 @@ fn apply_in_place_journal(
             })?;
         crate::cancellation::checkpoint()?;
         let journal_publication = crate::cancellation::defer();
-        journal_file =
-            OpenOptions::new().create_new(true).read(true).write(true).mode(PRIVATE_FILE_MODE).open(journal)?;
+        let replacement = if matches!(policy, ResumePolicy::Superseding(_)) {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
+            let mut name = journal.as_os_str().to_owned();
+            name.push(format!(".replacement-{nonce}"));
+            Some(std::path::PathBuf::from(name))
+        } else {
+            None
+        };
+        journal_file = OpenOptions::new().create_new(true).read(true).write(true)
+            .mode(PRIVATE_FILE_MODE).open(replacement.as_deref().unwrap_or(journal))?;
         let mut writer = std::io::BufWriter::new(&journal_file);
         let mut crc = 0;
         let mut written = 0_u64;
@@ -9749,6 +9807,25 @@ fn apply_in_place_journal(
         drop(writer);
         journal_file.sync_all()?;
         parent.sync_all()?;
+        if let ResumePolicy::Superseding(previous) = policy {
+            stop()?; // Fresh replacement durable; original journal remains active.
+            let replacement = replacement.as_ref().unwrap();
+            let previous_meta = previous.metadata()?;
+            let active_meta = std::fs::symlink_metadata(journal)?;
+            if (previous_meta.dev(), previous_meta.ino()) != (active_meta.dev(), active_meta.ino()) {
+                return Err(reject("retained repair changed during replacement; no writes made"));
+            }
+            let mut archived = replacement.as_os_str().to_owned();
+            archived.push(".superseded");
+            std::fs::hard_link(journal, Path::new(&archived))?;
+            parent.sync_all()?;
+            stop()?; // Old journal has a durable backup; original name remains active.
+            // The complete new journal replaces the active name atomically;
+            // the old authenticated bytes already have a durable backup name.
+            std::fs::rename(replacement, journal)?;
+            parent.sync_all()?;
+            stop()?; // New active journal and old backup are durable before device writes.
+        }
         drop(journal_publication);
     }
     stop()?; // Durable external journal, before any target write.
@@ -9937,6 +10014,29 @@ fn apply_in_place_journal(
             && !finalized_guard
             && observed.iter().zip(&patch.before).zip(&patch.after).any(|((&now, &old), &new)| now != old && now != new)
         {
+            if resume && matches!(policy, ResumePolicy::Current)
+                && matches!(operation, InPlaceOperation::Repair) && queued.is_none()
+                && !scheduled_identity && !already_linked
+            {
+                eprintln!("ntfs-chkdsk: earlier repair no longer matches; checking current filesystem state");
+                let probe = checker::probe(&stable)?;
+                let audit = checker::consistency::audit_with_progress(
+                    &stable, probe.boot, Default::default(), progress,
+                )?;
+                // Stale object lookup rows are derived from surviving per-file
+                // identities. Owning metadata damage requires exact recovery.
+                if !audit.complete || audit.findings.iter().any(|finding| {
+                    finding.is_error && finding.code != semantic::OBJECT_ID_INDEX_STALE
+                }) {
+                    return Err(reject("current filesystem has structural conflicts; earlier recovery data retained"));
+                }
+                drop(reader);
+                drop(direct);
+                return apply_repair_journal(
+                    device, journal, false, None, operation, stop_after, progress,
+                    ResumePolicy::Superseding(&journal_file),
+                );
+            }
             return Err(reject("repair preimage conflict; no writes made"));
         }
         verified += (patch.physical % 512 + patch.after.len() as u64).div_ceil(512);

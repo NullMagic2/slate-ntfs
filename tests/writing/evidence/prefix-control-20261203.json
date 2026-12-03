@@ -1,0 +1,20 @@
+{
+  "date": "2026-12-03",
+  "scope": "NVMe harness control; this is not a physical NTFS measurement",
+  "results": [
+    {
+      "runtime": "wine",
+      "keyboard_and_save": "passed",
+      "reopen": "passed",
+      "elapsed_seconds": 12.44154361798428
+    },
+    {
+      "runtime": "proton",
+      "keyboard_and_save": "passed",
+      "reopen": "passed",
+      "elapsed_seconds": 3.993906056013657
+    }
+  ],
+  "wine_game_control": "Bejeweled 3 reached its menu and accepted profile-name input on the isolated display",
+  "proton_game_control": "Not validated; game-specific runtime wait observed, excluded from the physical prefix test"
+}

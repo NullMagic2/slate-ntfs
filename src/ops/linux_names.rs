@@ -201,22 +201,108 @@ pub fn unescaped_unit(unit: u16) -> u16 {
     }
 }
 
-/// `encode` for a name as either view stores it: Win32-forbidden characters
-/// are escaped. Returns the byte length, which escaping does not change.
+const TRAILING_DOT: u16 = RESERVED_ESCAPE | b'.' as u16;
+const TRAILING_SPACE: u16 = RESERVED_ESCAPE | b' ' as u16;
+const LITERAL_QUOTE: u16 = RESERVED_ESCAPE;
+
+/// A stored private-use dot by itself or after a single dot cannot denote a
+/// Linux component. Keep it literal so directory walking never synthesizes "." or "..".
+fn decoded_end(unit: u16, index: usize, previous: Option<u16>) -> u16 {
+    match unit {
+        TRAILING_DOT if index != 0 && !(index == 1 && previous == Some(u16::from(b'.'))) => u16::from(b'.'),
+        TRAILING_SPACE => u16::from(b' '),
+        _ => unit,
+    }
+}
+
+/// Encode punctuation and the last dot or space. A terminal private-use code
+/// with its own suffix meaning is quoted so literal Unicode names round-trip.
 pub fn encode_linux(name: &[u8], out: &mut [u8]) -> Result<usize> {
     let n = encode(name, out)?;
-    for unit in out[..n].chunks_exact_mut(2) {
-        let value = u16::from_le_bytes([unit[0], unit[1]]);
-        if reserved_unit(value) {
-            unit.copy_from_slice(&(value | RESERVED_ESCAPE).to_le_bytes());
+    let mut previous = None;
+    let mut literal_suffix = false;
+    for (index, bytes) in out[..n].chunks_exact_mut(2).enumerate() {
+        let unit = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let last = (index + 1) * 2 == n;
+        let stored = if reserved_unit(unit) || last && (unit == u16::from(b'.') || unit == u16::from(b' ')) {
+            RESERVED_ESCAPE | unit
+        } else {
+            unit
+        };
+        bytes.copy_from_slice(&stored.to_le_bytes());
+        if unit != LITERAL_QUOTE {
+            literal_suffix = decoded_end(unit, index, previous) != unit;
         }
+        previous = Some(stored);
+    }
+    if literal_suffix {
+        if n / 2 == MAX_UNITS {
+            return Err(Error::Unsupported);
+        }
+        out.get_mut(n..n + 2).ok_or(Error::Unsupported)?.copy_from_slice(&LITERAL_QUOTE.to_le_bytes());
+        return Ok(n + 2);
     }
     Ok(n)
 }
 
-/// `decode` for a stored name: the inverse of `encode_linux`.
 pub fn decode_linux(units: impl Iterator<Item = u16>, out: &mut [u8]) -> Result<usize> {
-    decode(units.map(unescaped_unit), out)
+    let mut units = units.enumerate().peekable();
+    let mut previous = None;
+    let mut literal_suffix = false;
+    let plain = core::iter::from_fn(|| {
+        let (index, unit) = units.next()?;
+        let last = units.peek().is_none();
+        if last && unit == LITERAL_QUOTE && literal_suffix {
+            return None;
+        }
+        let terminal = decoded_end(unit, index, previous);
+        if unit != LITERAL_QUOTE {
+            literal_suffix = terminal != unit;
+        }
+        let value = if last { terminal } else { unit };
+        previous = Some(unit);
+        Some(unescaped_unit(value))
+    });
+    decode(plain, out)
+}
+
+/// Disk spellings in creation order from newest to oldest.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Spelling {
+    Current,
+    PunctuationOnly,
+    Raw,
+}
+
+impl Spelling {
+    pub fn units(self, key: &[u8]) -> impl Iterator<Item = u16> + '_ {
+        let mut previous = None;
+        super::bytes::units(key).enumerate().map(move |(i, unit)| {
+            let value =
+                if self != Self::Current && (i + 1) * 2 == key.len() { decoded_end(unit, i, previous) } else { unit };
+            previous = Some(unit);
+            if self == Self::Raw {
+                unescaped_unit(value)
+            } else {
+                value
+            }
+        })
+    }
+}
+
+/// Skip historical searches when their key would duplicate an earlier one.
+pub fn spellings(key: &[u8]) -> impl Iterator<Item = Spelling> + '_ {
+    let suffix = key.last_chunk::<2>().is_some_and(|last| {
+        let index = key.len() / 2 - 1;
+        let previous = key[..index * 2].last_chunk::<2>().map(|unit| u16::from_le_bytes(*unit));
+        let unit = u16::from_le_bytes(*last);
+        decoded_end(unit, index, previous) != unit
+    });
+    [Spelling::Current, Spelling::PunctuationOnly, Spelling::Raw].into_iter().filter(move |spelling| match spelling {
+        Spelling::Current => true,
+        Spelling::PunctuationOnly => suffix,
+        Spelling::Raw => super::bytes::units(key).any(|unit| unescaped_unit(unit) != unit),
+    })
 }
 
 /// Windows reserved device names, which Win32 cannot open as ordinary files
@@ -312,5 +398,35 @@ mod tests {
         assert_eq!(unescaped_unit(0xf03a), u16::from(b':'));
         // A name without forbidden characters is stored unchanged.
         assert_eq!(encode_linux(b"plain", &mut utf).unwrap(), encode(b"plain", &mut back).unwrap());
+    }
+
+    #[test]
+    fn terminal_escapes_preserve_internal_punctuation_and_literal_private_use_units() {
+        let mut utf = [0; MAX_UNITS * 2];
+        let mut back = [0; MAX_DECODED];
+        for (name, stored) in [
+            ("a.", "a\u{f02e}"),
+            ("a ", "a\u{f020}"),
+            ("a. . ", "a. .\u{f020}"),
+            ("...", "..\u{f02e}"),
+            (" ", "\u{f020}"),
+            ("a. b", "a. b"),
+            ("\u{f02e}", "\u{f02e}"),
+            (".\u{f02e}", ".\u{f02e}"),
+            ("a\u{f02e}", "a\u{f02e}\u{f000}"),
+            ("\u{f020}", "\u{f020}\u{f000}"),
+            ("a\u{f020}\u{f000}", "a\u{f020}\u{f000}\u{f000}"),
+            ("a\u{f000}\u{f000}", "a\u{f000}\u{f000}"),
+            (".\u{f02e}\u{f000}", ".\u{f02e}\u{f000}"),
+        ] {
+            let size = encode_linux(name.as_bytes(), &mut utf).unwrap();
+            let units = || super::super::bytes::units(&utf[..size]);
+            assert!(units().eq(stored.encode_utf16()), "{name:?}");
+            let count = decode_linux(units(), &mut back).unwrap();
+            assert_eq!(&back[..count], name.as_bytes());
+        }
+        let mut longest = [b'x'; MAX_UNITS];
+        longest[MAX_UNITS - 1] = b'.';
+        assert_eq!(encode_linux(&longest, &mut utf), Ok(utf.len()));
     }
 }

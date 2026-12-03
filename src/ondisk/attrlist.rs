@@ -45,15 +45,9 @@ pub struct ListEntry<'a> {
 impl ListEntry<'_> {
     /// Canonical list ordering shared by journaled and offline family editors.
     pub fn compare(&self, other: &ListEntry<'_>, upcase: &[u8]) -> core::cmp::Ordering {
-        let folded = |unit: &[u8]| super::upcase::fold_unit(upcase, u16::from_le_bytes([unit[0], unit[1]]));
         self.kind
             .cmp(&other.kind)
-            .then_with(|| {
-                self.name_utf16le
-                    .chunks_exact(CODE_UNIT_BYTES)
-                    .map(folded)
-                    .cmp(other.name_utf16le.chunks_exact(CODE_UNIT_BYTES).map(folded))
-            })
+            .then_with(|| super::upcase::compare_utf16le(upcase, self.name_utf16le, other.name_utf16le))
             .then(self.first_vcn.cmp(&other.first_vcn))
     }
 

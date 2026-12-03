@@ -1,0 +1,110 @@
+{
+  "date": "2026-12-01",
+  "windows_pe": "10.0.26100.9457",
+  "version": "NTFS 3.1",
+  "native_writable_mount": [
+    {
+      "initial": "0x0000",
+      "after_windows_unmount": [
+        "0x0000",
+        "0x0000"
+      ],
+      "witness": "M",
+      "chkdsk_exit": 0,
+      "source_sha256": "f34c1b156ca9d2ab010298e8725870a6ca4fd84ef3b9463bd0447b14726586e0"
+    },
+    {
+      "initial": "0x0004",
+      "after_windows_unmount": [
+        "0x0004",
+        "0x0004"
+      ],
+      "witness": "N",
+      "chkdsk_exit": 0,
+      "source_sha256": "b40a36eb6235656afea7303b350584089e6546855fc1717a648d20abda93b3ad"
+    },
+    {
+      "initial": "0x0008",
+      "after_windows_unmount": [
+        "0x0000",
+        "0x0000"
+      ],
+      "witness": "O",
+      "chkdsk_exit": 0,
+      "source_sha256": "8e2ba448021e976bf592eb0171233d4ba517f4f1e27ccf0d118734b462c1c48a"
+    },
+    {
+      "initial": "0x0400",
+      "after_windows_unmount": [
+        "0x0400",
+        "0x0400"
+      ],
+      "witness": "P",
+      "chkdsk_exit": 0,
+      "source_sha256": "3f12758c95847d67d1659da7012d948690c20bb988707b334f3145857956b343"
+    },
+    {
+      "initial": "0x0800",
+      "after_windows_unmount": [
+        "0x0800",
+        "0x0800"
+      ],
+      "witness": "Q",
+      "chkdsk_exit": 0,
+      "source_sha256": "5c2119f9ad1737d7848dcbd7b62352e85bc053c44e2a24255ca7ddebb77ddf04"
+    },
+    {
+      "initial": "0x2000",
+      "after_windows_unmount": [
+        "0x2000",
+        "0x2000"
+      ],
+      "witness": "R",
+      "chkdsk_exit": 0,
+      "source_sha256": "40719d21d92c242beb04cfd052f904808dfde69d5dd9d128f40f802ff474ff26"
+    }
+  ],
+  "slate_rename_then_windows_readonly": [
+    {
+      "input": "slate-0000.img",
+      "sha256": "315c4a1f38bd9a8e6ecdf4800435356419b1d2a02e857c54efe2d7fdb37d2942",
+      "exit": 0
+    },
+    {
+      "input": "slate-0004.img",
+      "sha256": "77397985f1dc7733e9dedf1c202d3520927d6f82883e2bf49c26bfa597dfd82d",
+      "exit": 0
+    },
+    {
+      "input": "slate-0400.img",
+      "sha256": "f4c165d1975a770d23a2ac6f6d9734171e98a721ad7515a14bddb8021a7187a6",
+      "exit": 0
+    },
+    {
+      "input": "slate-0800.img",
+      "sha256": "8ea9b4b176bad2c2c61b2c257d4bb73ed764ddcd065f189f7391def2a7526120",
+      "exit": 0
+    },
+    {
+      "input": "slate-2000.img",
+      "sha256": "fa78f9b2eb0b0bf0a368cdf874d998fab6db33c163af00a11bdc918ef40580ad",
+      "exit": 0
+    },
+    {
+      "input": "slate-ac84.img",
+      "sha256": "c78ec87a13da88502d6755b01ee56e1dd43003463a9ff14898072b025baf2087",
+      "exit": 0
+    }
+  ],
+  "resize_with_all_preserved_bits": {
+    "input": "0xac86",
+    "output": "0xac84",
+    "mft_and_mirror_agree": true
+  },
+  "refused_for_writes": [
+    "0x0008",
+    "0x0040",
+    "0x1000"
+  ],
+  "journal_recovery": "dirty_only_volume_journal_preserves_settings_and_legacy_resume passed with all preserved bits set"
+}

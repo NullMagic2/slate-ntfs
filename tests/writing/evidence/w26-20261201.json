@@ -1,0 +1,28 @@
+{
+  "row": "W26",
+  "date": "2026-12-01",
+  "implementation_percent": 100,
+  "status": "match on fixtures",
+  "full_volume": {
+    "free_clusters_before_recovery": 0,
+    "attribute_list_bytes_before_deletion": 262144,
+    "named_streams": 487,
+    "old_completion": "Refused with NoSpace while finishing interrupted deletions.",
+    "new_completion": "One orphan reclaimed. Complete audit and writable admission passed. Read-only validation left the source unchanged.",
+    "resume": "Interrupted immediately after a changed patch was made durable within the old attribute-list allocation. Resume completed with a clean writable candidate and retained preimages on a private copy."
+  },
+  "power_cut": "Linux 7.0.0-44 kept the last-unlinked file readable and writable through its open file descriptor. The VM was stopped after fsync. Offline recovery passed 35 interruption boundaries and rejected the same orphan when its marker was altered.",
+  "fragmentation": "The mounted-writer paths reclaimed an orphan spanning more than one bitmap transaction and a separate fixture with list allocations in 64 bitmap sectors and compressed DATA in 32.",
+  "windows_11": {
+    "read_only_chkdsk_exit": {
+      "power_cut": 0,
+      "full_volume": 0
+    },
+    "deleted_names_absent": true,
+    "unrelated_file_sha256": "91d78c6460184e76952d089dab04f4ce1ba1e309a77593b89304ca948346cf99"
+  },
+  "limits": [
+    "The original drive’s failure was not reproduced on the drive itself.",
+    "The no-free-cluster recovery control used an existing list with room for its shorter replacement and whose allocation fit the writer’s retirement budget. Fragmented list retirement was tested separately."
+  ]
+}

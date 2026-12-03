@@ -32,11 +32,11 @@ fn written_lines_parse_back_and_other_lines_do_not() {
 
 #[test]
 fn every_phase_code_has_a_name() {
-    for code in 0..=Phase::Failed as u32 {
+    for code in 0..=Phase::MetadataIndexes as u32 {
         assert_eq!(Phase::from_code(code).unwrap() as u32, code);
         assert!(!Phase::from_code(code).unwrap().label().is_empty());
     }
-    assert!(Phase::from_code(Phase::Failed as u32 + 1).is_none());
+    assert!(Phase::from_code(Phase::MetadataIndexes as u32 + 1).is_none());
 }
 
 #[test]
