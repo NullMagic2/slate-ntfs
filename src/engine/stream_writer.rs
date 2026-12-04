@@ -7,6 +7,7 @@
 //! them; initialized overwrites touch no metadata. Adapters own serialization
 //! and barriers.
 
+use super::allocation::{bitmap_tail_start, BITMAP_PATCHES, NAMESPACE_BITMAP_RESERVE};
 use super::bytes::{u16_at, u32_at};
 use super::change_journal as usn;
 use super::mft::{reference_number, reference_sequence};
@@ -35,7 +36,7 @@ fn budget(bytes: u64, cluster: u64) -> u64 {
 }
 
 fn step_bytes(cluster: u64) -> u64 {
-    let bitmap_clusters = (super::allocation::BITMAP_PATCHES - PARTIAL_BITMAP_SECTORS) as u64
+    let bitmap_clusters = (BITMAP_PATCHES - NAMESPACE_BITMAP_RESERVE - PARTIAL_BITMAP_SECTORS) as u64
         * super::allocation::CLUSTERS_PER_BITMAP_SECTOR;
     STEP_BYTES.min(bitmap_clusters * cluster).max(cluster)
 }
@@ -57,6 +58,7 @@ enum Op<'a> {
 enum Step {
     Done,
     Grow(u64),
+    Preallocate(u64),
     Allocate(u64, u64),
 }
 
@@ -316,6 +318,7 @@ impl Writer {
             match self.step(io, reference, &[], Op::Write(offset, data), scratch)? {
                 Step::Done => return Ok(()),
                 Step::Grow(to) => self.resize(io, reference, to, scratch)?,
+                Step::Preallocate(to) => self.allocate_file(io, reference, to, true, scratch)?,
                 Step::Allocate(offset, length) => {
                     self.fallocate(io, reference, offset, length, 1, scratch)?;
                 }
@@ -862,6 +865,15 @@ impl Writer {
     }
 
     /// Return unused append-window clusters without changing the file length.
+    #[inline(never)]
+    fn stream_data_size<I: WriteIo>(&mut self, io: &mut I, reference: u64, scratch: &mut [u8]) -> Result<u64> {
+        let mut volume = Volume::new(&mut *io, self.boot)?;
+        let (mut tx, _) = Tx::new(self, &mut volume, scratch)?;
+        let slot = tx.load_family(&mut volume, reference)?;
+        unnamed(&MftRecord::from_decoded(tx.record(slot))?, ATTR_DATA)?.data_size()
+    }
+
+    #[inline(never)]
     pub fn trim<I: WriteIo>(&mut self, io: &mut I, reference: u64, scratch: &mut [u8]) -> Result<()> {
         if !self.windows.iter().any(|w| w.0 == reference) {
             return Ok(());
@@ -869,12 +881,7 @@ impl Writer {
         if scratch.len() < METADATA_SCRATCH_BYTES {
             return Err(Error::Unsupported);
         }
-        let mut volume = Volume::new(&mut *io, self.boot)?;
-        let (mut tx, _) = Tx::new(self, &mut volume, scratch)?;
-        let slot = tx.load_family(&mut volume, reference)?;
-        let size = unnamed(&MftRecord::from_decoded(tx.record(slot))?, ATTR_DATA)?.data_size()?;
-        drop(tx);
-        drop(volume);
+        let size = self.stream_data_size(io, reference, scratch)?;
         self.resize(io, reference, size, scratch)?;
         for w in &mut self.windows {
             if w.0 == reference {
@@ -884,6 +891,7 @@ impl Writer {
         Ok(())
     }
 
+    #[inline(never)]
     fn step<I: WriteIo>(
         &mut self,
         io: &mut I,
@@ -999,7 +1007,15 @@ impl Writer {
             }
             if to <= size && (to < size || cur > to.div_ceil(cluster)) {
                 let keep = to.div_ceil(cluster);
-                let next = keep.max(cur.saturating_sub(step));
+                let minimum = keep.max(cur.saturating_sub(step));
+                let next = if minimum < cur {
+                    let record = MftRecord::from_decoded(tx.record(slot))?;
+                    let data = super::resident_writer::writable_stream(&record, ATTR_DATA, name)?;
+                    let sectors = BITMAP_PATCHES.saturating_sub(tx.clusters.count + NAMESPACE_BITMAP_RESERVE);
+                    bitmap_tail_start(data, minimum, sectors)?.ok_or(Error::NoSpace)?
+                } else {
+                    cur
+                };
                 let last = next == keep;
                 if next < cur {
                     tx.free_attribute_tail(&mut volume, slot, at, next)?;
@@ -1045,7 +1061,17 @@ impl Writer {
             // Resize and preallocation can publish bounded partial progress;
             // a write needs its complete target mapping before copying data.
             let required = if matches!(op, Op::Write(..)) { want } else { want.min(1) };
-            let got = extend(&mut tx, &mut volume, slot, at, requested, required)?;
+            let got = match extend(&mut tx, &mut volume, slot, at, requested, required) {
+                Err(Error::NoSpace)
+                    if matches!(op, Op::Write(..))
+                        && converted == 0
+                        && want > 1
+                        && tx.clusters.count >= BITMAP_PATCHES.saturating_sub(NAMESPACE_BITMAP_RESERVE) =>
+                {
+                    return Ok(Step::Preallocate(end));
+                }
+                result => result?,
+            };
             let alloc = alloc + got * cluster;
             let (size, init) = match op {
                 Op::Write(..) => (size.max(end), init.max(end)),
@@ -1169,8 +1195,18 @@ fn extend<R: ReadAt>(
     want: u64,
     required: u64,
 ) -> Result<u64> {
+    // Keep bitmap-sector headroom for a replacement attribute list or $UsnJrnl.
+    let bitmap_limit = BITMAP_PATCHES.saturating_sub(NAMESPACE_BITMAP_RESERVE);
     let mut got = 0;
     while got < want {
+        if tx.clusters.count >= bitmap_limit {
+            if got >= required {
+                return Ok(got);
+            }
+            if got > 0 {
+                return Err(Error::NoSpace);
+            }
+        }
         let hint = edit::last_run_end(tx.record(slot), at)?;
         let mut n = want - got;
         let (lcn, n) = loop {

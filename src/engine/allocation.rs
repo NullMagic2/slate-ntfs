@@ -6,15 +6,17 @@
 
 use super::bytes::u64_at;
 use super::mft::Attribute;
-use super::runlist::{encode_mapping_pair, mapping_pair_widths, Extent};
+use super::runlist::{encode_mapping_pair, mapping_pair_widths, DataRuns, Extent};
 use super::volume::{ReadAt, Volume};
 use super::{Error, Result};
 
 /// A contiguous list can cross one bitmap-sector boundary.
 pub(crate) const LIST_BITMAP_SECTORS: usize = 2;
+/// Bitmap sectors reserved for retiring and replacing namespace list storage.
+pub(crate) const NAMESPACE_BITMAP_RESERVE: usize = 2 * LIST_BITMAP_SECTORS;
 /// One scattered compression unit, its old contiguous list and a replacement.
 pub const BITMAP_PATCHES: usize =
-    super::mft::attribute_layout::COMPRESSION_UNIT_CLUSTERS as usize + 2 * LIST_BITMAP_SECTORS;
+    super::mft::attribute_layout::COMPRESSION_UNIT_CLUSTERS as usize + NAMESPACE_BITMAP_RESERVE;
 pub const BITMAP_SLOT: usize = 16 + 1024;
 pub const BITMAP_PLAN_BYTES: usize = BITMAP_PATCHES * BITMAP_SLOT;
 
@@ -157,6 +159,41 @@ impl SectorBudget {
     pub fn count(&self) -> usize {
         self.count
     }
+}
+
+/// Select a final group of mapped clusters within the physical bitmap budget.
+/// Earlier VCNs remain allocated for another transaction; holes need no bits.
+pub(crate) fn bitmap_tail_start(attr: Attribute<'_>, minimum: u64, budget: usize) -> Result<Option<u64>> {
+    if budget == 0 {
+        return Ok(None);
+    }
+    let mut sectors = [0_u64; BITMAP_PATCHES];
+    let mut count = 0;
+    let first = attr.first_vcn()?.max(minimum);
+    let mut keep = first;
+    for run in DataRuns::new(attr.data_runs()?, attr.first_vcn()?) {
+        let run = run?;
+        let Some(start) = run.lcn else { continue };
+        let skip = first.saturating_sub(run.vcn).min(run.len);
+        let end = start.checked_add(run.len).ok_or(Error::Overflow)?;
+        let mut lcn = start.checked_add(skip).ok_or(Error::Overflow)?;
+        while lcn < end {
+            let sector = lcn / CLUSTERS_PER_BITMAP_SECTOR;
+            if !sectors[..count].contains(&sector) {
+                if count == sectors.len().min(budget) {
+                    keep = run.vcn.checked_add(lcn - start).ok_or(Error::Overflow)?;
+                    count = 0;
+                }
+                sectors[count] = sector;
+                count += 1;
+            }
+            lcn = end.min(
+                sector.checked_add(1).and_then(|n| n.checked_mul(CLUSTERS_PER_BITMAP_SECTOR)).ok_or(Error::Overflow)?,
+            );
+        }
+    }
+    let mapped = attr.last_vcn()?.checked_add(1).is_some_and(|end| end > first);
+    Ok((count != 0 || attr.first_vcn()? != 0 || mapped).then_some(keep))
 }
 
 pub struct BitmapPlan<'a> {

@@ -100,10 +100,10 @@ pub struct Tx<'s> {
     /// A copy of the writer's journal map: a few words that view every piece.
     log: super::resident_writer::LogMap,
     /// Ranges freed by earlier deferred transactions: free on disk, not yet
-    /// durable, so not allocatable.
-    blocked: Ranges<QUARANTINE>,
+    /// durable, so not allocatable. Stored in scratch to stay off the stack.
+    blocked: &'s mut Ranges<QUARANTINE>,
     /// Ranges this transaction frees; freed_overflow when they did not fit.
-    freed: Ranges<TX_FREED>,
+    freed: &'s mut Ranges<TX_FREED>,
     freed_overflow: bool,
     total_clusters: u64,
     next_record: u64,
@@ -117,6 +117,17 @@ fn split<'s>(bytes: &'s mut [u8], n: usize) -> Result<(&'s mut [u8], &'s mut [u8
     Ok(bytes.split_at_mut(n))
 }
 
+#[allow(unsafe_code)]
+fn alloc_in<'s, T>(scratch: &'s mut [u8], value: T) -> Result<(&'s mut T, &'s mut [u8])> {
+    let bytes = core::mem::size_of::<T>().checked_add(core::mem::align_of::<T>()).ok_or(Error::Overflow)?;
+    let (storage, rest) = split(scratch, bytes)?;
+    // SAFETY: MaybeUninit accepts any byte pattern and align_to_mut supplies
+    // the alignment required by T inside storage.
+    let (_, slots, _) = unsafe { storage.align_to_mut::<core::mem::MaybeUninit<T>>() };
+    let slot = slots.first_mut().ok_or(Error::Truncated)?;
+    Ok((slot.write(value), rest))
+}
+
 /// The parts of a record slot: its head, the record as loaded and its image.
 fn slot_parts(slot: &mut [u8], record_bytes: usize) -> (&mut [u8], &mut [u8], &mut [u8]) {
     let (head, rest) = slot.split_at_mut(REC_HEAD);
@@ -126,6 +137,7 @@ fn slot_parts(slot: &mut [u8], record_bytes: usize) -> (&mut [u8], &mut [u8], &m
 
 impl<'s> Tx<'s> {
     /// Split scratch and snapshot $MFT record 0 and $Bitmap record 6.
+    #[inline(never)]
     pub fn new<R: ReadAt>(
         writer: &Writer,
         volume: &mut Volume<R>,
@@ -147,6 +159,8 @@ impl<'s> Tx<'s> {
         let (bitmap_record, rest) = split(rest, record_bytes)?;
         let (io_buf, rest) = split(rest, IO_CHUNK)?;
         let (upcase, rest) = split(rest, UPCASE_BYTES)?;
+        let (blocked, rest) = alloc_in(rest, writer.blocked())?;
+        let (freed, rest) = alloc_in(rest, Ranges::new())?;
         // Keep the namespace visitor separate from physical record slots.
         // The remaining operation workspace covers journal, EA and security edits.
         let reserve = rest.len().saturating_sub(OPERATION_WORKSPACE);
@@ -185,8 +199,8 @@ impl<'s> Tx<'s> {
                 aux_bits: BitmapPlan::new(c)?,
                 aux_owner: None,
                 log: writer.log,
-                blocked: writer.blocked(),
-                freed: Ranges::new(),
+                blocked,
+                freed,
                 freed_overflow: false,
                 total_clusters,
                 next_record: writer.next_record,
@@ -1246,7 +1260,8 @@ impl<'s> Tx<'s> {
     /// Validate every final image and publish them as one journaled
     /// transaction. Records precede index blocks so recovery resolves new
     /// index mappings from the already-redone owner record.
-    pub fn commit<I: WriteIo>(mut self, writer: &mut Writer, io: &mut I, journal: &mut [u8]) -> Result<()> {
+    #[inline(never)]
+    pub fn commit<I: WriteIo>(&mut self, writer: &mut Writer, io: &mut I, journal: &mut [u8]) -> Result<()> {
         // A pending batch may need another descriptor set during commit_barrier.
         if journal.len() < COMMIT_SCRATCH_BYTES + 2 * patch_scratch_bytes(MAX_PATCHES) {
             return Err(Error::Unsupported);
@@ -1361,19 +1376,19 @@ impl<'s> Tx<'s> {
             };
             count += 1;
         }
-        let aux_name = match aux_owner {
+        let aux_name = match *aux_owner {
             Some((_, code)) => super::index_tree::IndexKind::from_code(code)?.name(),
             None => &[],
         };
-        let aux_reference = match aux_owner {
+        let aux_reference = match *aux_owner {
             Some((owner, _)) => references[owner],
             None => 0,
         };
         let allocation_changed = clusters.count != 0;
         for (plan, reference, kind, name) in [
-            (clusters, bitmap_reference, ATTR_DATA, &[][..]),
-            (mft_bits, mft_reference, ATTR_BITMAP, &[][..]),
-            (aux_bits, aux_reference, ATTR_BITMAP, aux_name),
+            (&mut *clusters, bitmap_reference, ATTR_DATA, &[][..]),
+            (&mut *mft_bits, mft_reference, ATTR_BITMAP, &[][..]),
+            (&mut *aux_bits, aux_reference, ATTR_BITMAP, aux_name),
         ] {
             let used = plan.count;
             for slot in plan.bytes.chunks_exact_mut(BITMAP_SLOT).take(used) {
@@ -1411,7 +1426,7 @@ impl<'s> Tx<'s> {
             }
         }
         writer.commit_metadata(io, &mut patches[..count], journal)?;
-        range_edits.commit(writer, io).inspect_err(|_| writer.failed = true)?;
+        (*range_edits).commit(writer, io).inspect_err(|_| writer.failed = true)?;
         // Forget trim ownership only after deletion is accepted; a rejected
         // delete must retain its file's preallocation for close/unmount.
         for p in &patches[..count] {
@@ -1423,11 +1438,11 @@ impl<'s> Tx<'s> {
                 }
             }
         }
-        writer.next_record = next_record;
-        writer.next_cluster = next_cluster;
+        writer.next_record = *next_record;
+        writer.next_cluster = *next_cluster;
         if writer.pending() != 0 && !freed.as_slice().is_empty() {
             // Deferred: released clusters stay unavailable until the drain.
-            if freed_overflow {
+            if *freed_overflow {
                 writer.drain(io, journal)?;
             } else {
                 writer.quarantine(io, freed.as_slice(), journal)?;

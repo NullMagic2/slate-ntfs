@@ -104,6 +104,39 @@ if [[ -n "${KDIR:-}" ]]; then
         echo 'error: kernel module contains GOT relocations unsupported by the x86_64 module loader' >&2
         exit 1
     fi
+    # Guard against 16 KiB Linux kernel stack overflows across nested Rust calls.
+    if [[ "$kernel_arch" == x86 ]] && command -v "${CROSS_COMPILE:-}objdump" >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        "${CROSS_COMPILE:-}objdump" -dr kernel/rust_core.o | python3 -c '
+import re, sys
+limit = 10240
+frames, calls, fn, prev = {}, {}, None, ""
+for line in sys.stdin:
+    m = re.match(r"^[0-9a-f]+ <(.+)>:$", line)
+    if m:
+        fn = m.group(1); frames.setdefault(fn, 0); calls.setdefault(fn, set()); prev = ""; continue
+    if not fn: continue
+    m = re.search(r"sub\s+\$0x([0-9a-f]+),%rsp", line)
+    if m: frames[fn] = max(frames[fn], int(m.group(1), 16) + 16)
+    m = re.search(r"R_X86_64_(?:PLT32|PC32)\s+([^\s+-]+)", line)
+    if m and ("\tcall" in prev or "\tjmp" in prev):
+        c = m.group(1)
+        for pfx in (".text.unlikely.", ".text."):
+            if c.startswith(pfx): c = c[len(pfx):]
+        if c != fn: calls[fn].add(c)
+    prev = line
+memo = {}
+def depth(f, seen=frozenset()):
+    if not seen and f in memo: return memo[f]
+    if f in seen: return frames.get(f, 0)
+    d = frames.get(f, 0) + max((depth(c, seen | {f}) for c in calls.get(f, ()) if c in frames), default=0)
+    if not seen: memo[f] = d
+    return d
+worst = max(((depth(f), f) for f in frames if f.startswith("ntfs_rs_")), default=(0, ""))
+if worst[0] > limit:
+    sys.stderr.write(f"error: Rust kernel stack depth {worst[0]} B in {worst[1]} exceeds {limit} B\n")
+    sys.exit(1)
+'
+    fi
     echo 'Built kernel/slate-ntfs.ko without CONFIG_RUST (experimental rw mounts require supported clean volumes and an explicit sidmap).'
 else
     echo 'Set KDIR to matching kernel headers to build the kernel module.'

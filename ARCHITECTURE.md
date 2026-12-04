@@ -512,7 +512,13 @@ location found this way is still checked against the clusters the update
 logged.
 
 `writer:lifecycle` checks fragmented copying, complete reads after checkpoint
-and restart, sparse-hole reads and subsequent writes. The tools' writer crash
+and restart, sparse-hole reads and subsequent writes. The selectable
+`scattered_file_truncate_spans_bitmap_transactions` regression uses
+`SLATE_LIFECYCLE_LARGE_SOURCE` (a disposable 1 GiB image) and
+`SLATE_NTFS_CHECKER`; run it through `writer:lifecycle` with `-- --ignored`.
+It verifies truncation across 21 and 41 scattered bitmap sectors, retained
+prefix data, subsequent overwrites and complete consistency checks.
+The tools' writer crash
 suite interrupts a split-stream append at every I/O boundary and checks real
 recovery with omitted, reordered and torn writes. These checks exercise the
 shared engine; a matching installed module and mounted file-manager test are

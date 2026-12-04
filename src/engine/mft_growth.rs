@@ -256,6 +256,7 @@ impl Writer {
 
     /// Ensure at least wanted free user records exist, growing the MFT once
     /// if necessary. Returns the resulting number of initialized records.
+    #[inline(never)]
     pub fn ensure_free_records<I: WriteIo>(&mut self, io: &mut I, wanted: u64, scratch: &mut [u8]) -> Result<u64> {
         if !self.initialized || self.failed {
             return Err(Error::Io);

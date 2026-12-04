@@ -262,6 +262,7 @@ impl Writer {
     }
 
     /// Publish the accumulated reasons on last close, including after idle parking.
+    #[inline(never)]
     pub fn close_changes<I: WriteIo>(&mut self, io: &mut I, reference: u64, scratch: &mut [u8]) -> Result<()> {
         if !self.has_change_journal() {
             return Ok(());
@@ -630,9 +631,12 @@ impl Writer {
         at: usize,
         end: u64,
     ) -> Result<()> {
+        use super::allocation::{SectorBudget, BITMAP_PATCHES, CLUSTERS_PER_BITMAP_SECTOR, LIST_BITMAP_SECTORS};
+
         let journal = self.change_journal.ok_or(Error::InvalidAttribute)?;
         let cluster = tx.cluster_bytes();
         let unit = cluster.max(PAGE_BYTES);
+        let unit_clusters = unit / cluster;
         let limit = journal.maximum.max(unit);
         let delta = journal.delta.max(unit);
         if end.saturating_sub(limit) < delta {
@@ -652,7 +656,51 @@ impl Writer {
         if end.saturating_sub(first_byte).saturating_sub(limit) < delta {
             return Ok(());
         }
-        let cutoff = ((end - limit) / unit * unit) / cluster;
+        let target_cutoff = ((end - limit) / unit * unit) / cluster;
+        if target_cutoff <= first {
+            return Ok(());
+        }
+        // Bound retired runs to remaining bitmap-sector headroom so fragmented
+        // history trims incrementally instead of failing a caller with NoSpace.
+        let Some(mut budget) = SectorBudget::new(&tx.clusters, BITMAP_PATCHES.saturating_sub(LIST_BITMAP_SECTORS))?
+        else {
+            return Ok(());
+        };
+        let mut cutoff = first;
+        for run in DataRuns::new(stream.data_runs()?, 0) {
+            let run = run?;
+            let run_end = run.vcn.checked_add(run.len).ok_or(Error::Overflow)?;
+            if run_end <= first {
+                continue;
+            }
+            if run.vcn >= target_cutoff {
+                break;
+            }
+            let start_vcn = run.vcn.max(first);
+            let limit_vcn = run_end.min(target_cutoff);
+            if let Some(lcn) = run.lcn {
+                let mut vcn = start_vcn;
+                let mut phys = lcn.checked_add(start_vcn - run.vcn).ok_or(Error::Overflow)?;
+                while vcn < limit_vcn {
+                    let sector_end = (phys / CLUSTERS_PER_BITMAP_SECTOR + 1)
+                        .checked_mul(CLUSTERS_PER_BITMAP_SECTOR)
+                        .ok_or(Error::Overflow)?;
+                    let step = (limit_vcn - vcn).min(sector_end - phys);
+                    if !budget.add_run(phys, step)? {
+                        break;
+                    }
+                    vcn += step;
+                    phys += step;
+                }
+                cutoff = vcn;
+                if vcn < limit_vcn {
+                    break;
+                }
+            } else {
+                cutoff = limit_vcn;
+            }
+        }
+        let cutoff = cutoff / unit_clusters * unit_clusters;
         if cutoff <= first {
             return Ok(());
         }

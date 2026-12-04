@@ -1286,10 +1286,8 @@ impl<'s> Tx<'s> {
     /// Budget both index streams together before releasing either. Keep a
     /// reserve for the remaining unlink or rename metadata changes.
     fn release_fits(&self, r: usize, name: &[u8]) -> Result<bool> {
-        use super::allocation::{SectorBudget, BITMAP_PATCHES};
-        // Bitmap sectors kept for the rest of the unlink or rename.
-        const RESERVE: usize = 4;
-        let Some(mut budget) = SectorBudget::new(&self.clusters, BITMAP_PATCHES - RESERVE)? else {
+        use super::allocation::{SectorBudget, BITMAP_PATCHES, NAMESPACE_BITMAP_RESERVE};
+        let Some(mut budget) = SectorBudget::new(&self.clusters, BITMAP_PATCHES - NAMESPACE_BITMAP_RESERVE)? else {
             return Ok(false);
         };
         let record = MftRecord::from_decoded(self.record(r))?;

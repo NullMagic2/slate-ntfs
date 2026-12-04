@@ -141,6 +141,7 @@ pub fn duplicated_information<R: ReadAt>(
 impl Tx<'_> {
     /// Refresh original dirty base families only. Loading and editing parents
     /// must not recursively refresh their own parents during the same commit.
+    #[inline(never)]
     pub(crate) fn refresh_file_names<R: ReadAt>(&mut self, volume: &mut Volume<R>) -> Result<()> {
         let mut dirty = [false; MAX_RECORDS];
         for slot in 0..MAX_RECORDS {

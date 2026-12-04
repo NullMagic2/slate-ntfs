@@ -413,6 +413,7 @@ impl Tx<'_> {
         self.rec_slot_mut(base)[RETAIN_LIST_ALLOCATION] = 1;
     }
 
+    #[inline(never)]
     pub(crate) fn finish_namespace_families<I: WriteIo>(
         &mut self,
         writer: &mut Writer,

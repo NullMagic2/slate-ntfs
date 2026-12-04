@@ -241,6 +241,7 @@ pub fn read<R: ReadAt>(
 
 /// Replace the affected units. Old physical runs stay allocated until all new
 /// data has been staged, so a failed edit cannot overwrite the published file.
+#[inline(never)]
 pub(crate) fn change<I: WriteIo>(
     writer: &mut Writer,
     tx: &mut Tx<'_>,

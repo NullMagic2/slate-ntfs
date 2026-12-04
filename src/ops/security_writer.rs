@@ -426,15 +426,17 @@ impl Writer {
         entry[20..size].copy_from_slice(descriptor);
         SdsEntry::parse(&entry[..size], next)?;
         {
+            if needed > data {
+                tx.io_buf.fill(0);
+            }
             let sds_at = record_edit::require(tx.record(secure), 0x80, SDS)?;
             let sds = MftRecord::from_decoded(tx.record(secure))?.attribute_at(sds_at)?;
             if needed > data {
                 // Newly valid bytes read as zeros, never as stale disk data.
-                let zeros = [0_u8; 4096];
                 let mut at = data;
                 while at < needed {
-                    let n = (needed - at).min(zeros.len() as u64 - at % zeros.len() as u64);
-                    stage_stream(self, &mut **volume.reader_mut(), sds, boot, at, &zeros[..n as usize])?;
+                    let n = (needed - at).min(tx.io_buf.len() as u64 - at % tx.io_buf.len() as u64);
+                    stage_stream(self, &mut **volume.reader_mut(), sds, boot, at, &tx.io_buf[..n as usize])?;
                     at += n;
                 }
             }

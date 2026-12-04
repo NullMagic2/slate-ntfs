@@ -94,6 +94,10 @@ impl WriteIo for Image {
     fn release_at(&mut self, offset: u64, _len: usize) {
         self.held.retain(|(at, _)| *at != offset);
     }
+    fn change_time(&self) -> Result<u64> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| Error::Io)?;
+        Ok(ntfs_rs::std_info::from_unix(now.as_secs() as i64, now.subsec_nanos()))
+    }
 }
 #[test]
 fn create_and_delete_on_exclusive_image_copy() {
@@ -2966,5 +2970,429 @@ fn open_attribute_slots_checkpoint_before_u16_exhaustion() {
     writer.finish(&mut image, &mut scratch).unwrap();
     assert!(image.held.is_empty());
     drop(image);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Truncating a small imported file can free more bitmap sectors than one
+/// transaction holds. Copy-over must preserve the remaining prefix and finish.
+#[test]
+#[ignore = "requires SLATE_LIFECYCLE_LARGE_SOURCE with a fresh 1 GiB volume and SLATE_NTFS_CHECKER"]
+fn scattered_file_truncate_spans_bitmap_transactions() {
+    use ntfs_rs::{
+        allocation::{BITMAP_PATCHES, CLUSTERS_PER_BITMAP_SECTOR},
+        mft::{file_reference, reference_number, system_record, Attribute, MftRecord, ATTR_DATA},
+        record_edit,
+        replay::protect_mft_record,
+        runlist::Extent,
+        volume::{mft_space_bytes, Volume},
+        write_plan::plan_nonresident_overwrite,
+    };
+    const KEEP_PREFIX_CLUSTERS: usize = 3;
+    const REPLACEMENT: &[u8] = b"replacement executable contents";
+    const BITS_PER_BYTE: u64 = u8::BITS as u64;
+
+    fn physical(attribute: Attribute<'_>, boot: BootSector, offset: u64) -> u64 {
+        let mut found = None;
+        plan_nonresident_overwrite(attribute, boot, offset, 1, |span| {
+            found = Some(span.physical_offset);
+            Ok(())
+        })
+        .unwrap();
+        found.unwrap()
+    }
+
+    let source = std::env::var("SLATE_LIFECYCLE_LARGE_SOURCE").unwrap();
+    let checker = std::env::var("SLATE_NTFS_CHECKER").unwrap();
+    for run_count in [BITMAP_PATCHES + 1, BITMAP_PATCHES * 2 + 1] {
+        for keep in [0, KEEP_PREFIX_CLUSTERS] {
+            let (mut image, path, boot) = open_copy(&source, "scattered-truncate");
+            let cluster = cluster_of(boot);
+            assert!(
+                boot.total_sectors / u64::from(boot.sectors_per_cluster)
+                    > (run_count as u64 + 1) * CLUSTERS_PER_BITMAP_SECTOR
+            );
+            let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+            let mut table = vec![0; mft_space_bytes(record_of(boot))];
+            let mut raw = vec![0; record_of(boot)];
+            let root = {
+                let mut volume = Volume::new(&mut image, boot).unwrap();
+                let mft = volume.load_mft(&mut table).unwrap();
+                volume.read_mft_record(&mft, system_record::ROOT, &mut raw).unwrap();
+                let record = MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+                file_reference(system_record::ROOT, record.sequence_number().unwrap()).unwrap()
+            };
+            let mut writer = start(&mut image, boot, &mut scratch);
+            let reference =
+                writer.file_lifecycle(&mut image, root, "scattered-copy", None, &NULL_DACL, 0, &mut scratch).unwrap();
+            writer.finish(&mut image, &mut scratch).unwrap();
+            let mut runs = Vec::new();
+            let mut bits = Vec::new();
+            let record_offset = {
+                let mut volume = Volume::new(&mut image, boot).unwrap();
+                let mft = volume.load_mft(&mut table).unwrap();
+                volume.read_mft_record(&mft, reference_number(reference), &mut raw).unwrap();
+                let mut bitmap_raw = vec![0; record_of(boot)];
+                volume.read_mft_record(&mft, system_record::BITMAP, &mut bitmap_raw).unwrap();
+                let bitmap_record = MftRecord::parse(&mut bitmap_raw, boot.bytes_per_sector).unwrap();
+                let bitmap = bitmap_record.stream(ATTR_DATA, &[]).unwrap();
+                for sector in 1..=run_count as u64 {
+                    let first = sector * CLUSTERS_PER_BITMAP_SECTOR;
+                    let lcn = (first..first + CLUSTERS_PER_BITMAP_SECTOR)
+                        .find(|&lcn| {
+                            let mut byte = [0];
+                            volume.read_attribute(bitmap, lcn / BITS_PER_BYTE, &mut byte).unwrap();
+                            byte[0] & (1 << (lcn % BITS_PER_BYTE)) == 0
+                        })
+                        .unwrap();
+                    runs.push(Extent { vcn: runs.len() as u64, lcn: Some(lcn), len: 1 });
+                    bits.push((physical(bitmap, boot, lcn / BITS_PER_BYTE), 1u8 << (lcn % BITS_PER_BYTE)));
+                }
+                physical(
+                    mft.stream(ATTR_DATA, &[]).unwrap(),
+                    boot,
+                    reference_number(reference) * record_of(boot) as u64,
+                )
+            };
+            MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+            let at = record_edit::require(&raw, ATTR_DATA, &[]).unwrap();
+            record_edit::remove(&mut raw, at).unwrap();
+            let size = run_count as u64 * cluster;
+            let mut attribute = vec![0; record_of(boot)];
+            let length =
+                record_edit::build_nonresident(ATTR_DATA, &[], &runs, size, size, size, &mut attribute).unwrap();
+            record_edit::insert(&mut raw, &attribute[..length]).unwrap();
+            for (index, (&(offset, mask), run)) in bits.iter().zip(&runs).enumerate() {
+                let mut byte = [0];
+                image.read_exact_at(offset, &mut byte).unwrap();
+                assert_eq!(byte[0] & mask, 0);
+                byte[0] |= mask;
+                image.write_at(offset, &byte).unwrap();
+                image.write_at(run.lcn.unwrap() * cluster, &vec![index as u8 + 1; cluster as usize]).unwrap();
+            }
+            protect_mft_record(&mut raw, boot.bytes_per_sector).unwrap();
+            image.write_at(record_offset, &raw).unwrap();
+            image.flush().unwrap();
+            if run_count == BITMAP_PATCHES + 1 && keep == 0 {
+                if let Some(destination) = std::env::var_os("SLATE_TRUNCATE_VM_FIXTURE") {
+                    let mut output = OpenOptions::new().write(true).create_new(true).open(destination).unwrap();
+                    std::io::copy(&mut File::open(&path).unwrap(), &mut output).unwrap();
+                }
+            }
+            let mut writer = start(&mut image, boot, &mut scratch);
+            writer
+                .resize(&mut image, reference, keep as u64 * cluster, &mut scratch)
+                .unwrap_or_else(|error| panic!("run_count={run_count} keep={keep}: {error:?}"));
+            writer.finish(&mut image, &mut scratch).unwrap();
+            assert_eq!(node(&mut image, boot, reference).data_size, keep as u64 * cluster);
+            for (index, &(offset, mask)) in bits.iter().enumerate() {
+                let mut byte = [0];
+                image.read_exact_at(offset, &mut byte).unwrap();
+                assert_eq!(byte[0] & mask != 0, index < keep);
+            }
+            let expected: Vec<_> = (0..keep).flat_map(|index| vec![index as u8 + 1; cluster as usize]).collect();
+            assert_eq!(read_resolved(&mut image, boot, reference), expected);
+            if keep == 0 {
+                let mut writer = start(&mut image, boot, &mut scratch);
+                writer.write(&mut image, reference, 0, REPLACEMENT, &mut scratch).unwrap();
+                writer.finish(&mut image, &mut scratch).unwrap();
+                assert_eq!(read_resolved(&mut image, boot, reference), REPLACEMENT);
+            }
+            drop(image);
+            let checked = std::process::Command::new(&checker).arg("--check").arg(&path).output().unwrap();
+            assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stdout));
+            assert!(String::from_utf8_lossy(&checked.stdout).contains("audit_complete=1"));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// Same-cluster nonresident shrink and fragmented writes spanning more than
+/// BITMAP_PATCHES bitmap sectors must not fail with false NoSpace.
+#[test]
+#[ignore = "requires SLATE_LIFECYCLE_LARGE_SOURCE with a fresh 1 GiB volume and SLATE_NTFS_CHECKER"]
+fn same_cluster_shrink_and_fragmented_write_avoid_false_nospace() {
+    use ntfs_rs::{
+        allocation::{BITMAP_PATCHES, CLUSTERS_PER_BITMAP_SECTOR},
+        mft::{file_reference, system_record, Attribute, MftRecord, ATTR_DATA},
+        volume::{mft_space_bytes, Volume},
+        write_plan::plan_nonresident_overwrite,
+    };
+    const BITS_PER_BYTE: u64 = u8::BITS as u64;
+
+    fn physical(attribute: Attribute<'_>, boot: BootSector, offset: u64) -> u64 {
+        let mut found = None;
+        plan_nonresident_overwrite(attribute, boot, offset, 1, |span| {
+            found = Some(span.physical_offset);
+            Ok(())
+        })
+        .unwrap();
+        found.unwrap()
+    }
+
+    let source = std::env::var("SLATE_LIFECYCLE_LARGE_SOURCE").unwrap();
+    let checker = std::env::var("SLATE_NTFS_CHECKER").unwrap();
+    let (mut image, path, boot) = open_copy(&source, "shrink-and-fragmented-write");
+    let cluster = cluster_of(boot);
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    let mut table = vec![0; mft_space_bytes(record_of(boot))];
+    let mut raw = vec![0; record_of(boot)];
+    let root = {
+        let mut volume = Volume::new(&mut image, boot).unwrap();
+        let mft = volume.load_mft(&mut table).unwrap();
+        volume.read_mft_record(&mft, system_record::ROOT, &mut raw).unwrap();
+        let record = MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+        file_reference(system_record::ROOT, record.sequence_number().unwrap()).unwrap()
+    };
+
+    // 1. Shrinking a nonresident file within its final cluster must not report NoSpace.
+    let mut writer = start(&mut image, boot, &mut scratch);
+    let shrink_ref = writer.file_lifecycle(&mut image, root, "same-cluster", None, &NULL_DACL, 0, &mut scratch).unwrap();
+    let initial = vec![0x5a_u8; (cluster as usize).saturating_sub(256).max(1024)];
+    writer.write(&mut image, shrink_ref, 0, &initial, &mut scratch).unwrap();
+    let shorter = (initial.len() / 2) as u64;
+    writer.resize(&mut image, shrink_ref, shorter, &mut scratch).unwrap();
+    writer.finish(&mut image, &mut scratch).unwrap();
+    assert_eq!(node(&mut image, boot, shrink_ref).data_size, shorter);
+    assert_eq!(read_resolved(&mut image, boot, shrink_ref), initial[..shorter as usize]);
+
+    // 2. Writing across > BITMAP_PATCHES scattered 1-cluster runs splits via Preallocate.
+    let scattered_sectors = BITMAP_PATCHES + 4;
+    let total_clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
+    assert!(total_clusters > (scattered_sectors as u64 + 1) * CLUSTERS_PER_BITMAP_SECTOR);
+    let mut writer = start(&mut image, boot, &mut scratch);
+    let write_ref = writer.file_lifecycle(&mut image, root, "scattered-write", None, &NULL_DACL, 0, &mut scratch).unwrap();
+    writer.finish(&mut image, &mut scratch).unwrap();
+    // Temporarily mark every cluster occupied except one free cluster in each
+    // of scattered_sectors distinct bitmap sectors, then restore the rest after.
+    let mut saved_bitmap = Vec::new();
+    let mut free_lcns = Vec::new();
+    {
+        let mut volume = Volume::new(&mut image, boot).unwrap();
+        let mft = volume.load_mft(&mut table).unwrap();
+        let mut bitmap_raw = vec![0; record_of(boot)];
+        volume.read_mft_record(&mft, system_record::BITMAP, &mut bitmap_raw).unwrap();
+        let bitmap_record = MftRecord::parse(&mut bitmap_raw, boot.bytes_per_sector).unwrap();
+        let bitmap = bitmap_record.stream(ATTR_DATA, &[]).unwrap();
+        let bitmap_len = total_clusters.div_ceil(BITS_PER_BYTE);
+        let mut original = vec![0_u8; bitmap_len as usize];
+        volume.read_attribute(bitmap, 0, &mut original).unwrap();
+        for sector in 1..=scattered_sectors as u64 {
+            let first = sector * CLUSTERS_PER_BITMAP_SECTOR;
+            let lcn = (first..first + CLUSTERS_PER_BITMAP_SECTOR)
+                .find(|&lcn| original[(lcn / BITS_PER_BYTE) as usize] & (1 << (lcn % BITS_PER_BYTE)) == 0)
+                .unwrap();
+            free_lcns.push(lcn);
+        }
+        let mut modified = vec![0xff_u8; bitmap_len as usize];
+        for &lcn in &free_lcns {
+            modified[(lcn / BITS_PER_BYTE) as usize] &= !(1 << (lcn % BITS_PER_BYTE));
+        }
+        let mut offset = 0_u64;
+        while offset < bitmap_len {
+            let chunk = (bitmap_len - offset).min(cluster) as usize;
+            let phys = physical(bitmap, boot, offset);
+            saved_bitmap.push((phys, original[offset as usize..offset as usize + chunk].to_vec()));
+            image.write_at(phys, &modified[offset as usize..offset as usize + chunk]).unwrap();
+            offset += chunk as u64;
+        }
+        image.flush().unwrap();
+    }
+    let payload: Vec<u8> = (0..(BITMAP_PATCHES + 2) * cluster as usize).map(|i| (i % 251) as u8).collect();
+    let mut writer = start(&mut image, boot, &mut scratch);
+    writer.write(&mut image, write_ref, 0, &payload, &mut scratch).unwrap();
+    writer.finish(&mut image, &mut scratch).unwrap();
+    assert_eq!(read_resolved(&mut image, boot, write_ref), payload);
+    // Restore the artificially masked bitmap bits (keeping the file's newly allocated bits set).
+    {
+        let mut volume = Volume::new(&mut image, boot).unwrap();
+        let mft = volume.load_mft(&mut table).unwrap();
+        let mut bitmap_raw = vec![0; record_of(boot)];
+        volume.read_mft_record(&mft, system_record::BITMAP, &mut bitmap_raw).unwrap();
+        let bitmap_record = MftRecord::parse(&mut bitmap_raw, boot.bytes_per_sector).unwrap();
+        let bitmap = bitmap_record.stream(ATTR_DATA, &[]).unwrap();
+        let bitmap_len = total_clusters.div_ceil(BITS_PER_BYTE);
+        let mut current = vec![0_u8; bitmap_len as usize];
+        volume.read_attribute(bitmap, 0, &mut current).unwrap();
+        let mut cursor = 0_usize;
+        for (phys, orig) in saved_bitmap {
+            let mut merged = orig;
+            for &lcn in &free_lcns {
+                let byte = (lcn / BITS_PER_BYTE) as usize;
+                let mask = 1_u8 << (lcn % BITS_PER_BYTE);
+                if byte >= cursor && byte < cursor + merged.len() && current[byte] & mask != 0 {
+                    merged[byte - cursor] |= mask;
+                }
+            }
+            image.write_at(phys, &merged).unwrap();
+            cursor += merged.len();
+        }
+        image.flush().unwrap();
+    }
+    drop(image);
+    let checked = std::process::Command::new(&checker).arg("--check").arg(&path).output().unwrap();
+    assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stdout));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("audit_complete=1"));
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Trimming fragmented USN change history spanning more than BITMAP_PATCHES
+/// bitmap sectors must advance incrementally instead of failing with NoSpace.
+#[test]
+#[ignore = "requires SLATE_LIFECYCLE_LARGE_SOURCE with a fresh 1 GiB volume and SLATE_NTFS_CHECKER"]
+fn fragmented_usn_journal_trims_within_bitmap_budget() {
+    use ntfs_rs::{
+        allocation::{BITMAP_PATCHES, CLUSTERS_PER_BITMAP_SECTOR},
+        bytes::p64,
+        change_journal::{CONFIG_BYTES, ID_OFFSET, J_NAME, MAX_NAME},
+        mft::{attribute_layout, file_reference, reference_number, system_record, Attribute, MftRecord, ATTR_DATA},
+        record_edit as edit,
+        replay::protect_mft_record,
+        runlist::{DataRuns, Extent},
+        volume::{mft_space_bytes, Volume},
+        write_plan::plan_nonresident_overwrite,
+    };
+    const BITS_PER_BYTE: u64 = u8::BITS as u64;
+    const DELTA_OFFSET: usize = 8;
+    const JOURNAL_ID: u64 = 0x01d9_0000_0000_0001;
+
+    fn physical(attribute: Attribute<'_>, boot: BootSector, offset: u64) -> u64 {
+        let mut found = None;
+        plan_nonresident_overwrite(attribute, boot, offset, 1, |span| {
+            found = Some(span.physical_offset);
+            Ok(())
+        })
+        .unwrap();
+        found.unwrap()
+    }
+
+    let source = std::env::var("SLATE_LIFECYCLE_LARGE_SOURCE").unwrap();
+    let checker = std::env::var("SLATE_NTFS_CHECKER").unwrap();
+    let (mut image, path, boot) = open_copy(&source, "fragmented-usn-trim");
+    let cluster = cluster_of(boot);
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    let mut table = vec![0; mft_space_bytes(record_of(boot))];
+    let mut raw = vec![0; record_of(boot)];
+    let (root, extend) = {
+        let mut volume = Volume::new(&mut image, boot).unwrap();
+        let mft = volume.load_mft(&mut table).unwrap();
+        volume.read_mft_record(&mft, system_record::ROOT, &mut raw).unwrap();
+        let root_rec = MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+        let root = file_reference(system_record::ROOT, root_rec.sequence_number().unwrap()).unwrap();
+        volume.read_mft_record(&mft, system_record::EXTEND, &mut raw).unwrap();
+        let ext_rec = MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+        let extend = file_reference(system_record::EXTEND, ext_rec.sequence_number().unwrap()).unwrap();
+        (root, extend)
+    };
+
+    let mut writer = start(&mut image, boot, &mut scratch);
+    let usn_ref = writer.file_lifecycle(&mut image, extend, "$UsnJrnl", None, &NULL_DACL, 0, &mut scratch).unwrap();
+    writer.finish(&mut image, &mut scratch).unwrap();
+
+    // Populate $UsnJrnl with $Max and a sparse $J stream whose allocated runs
+    // span more than BITMAP_PATCHES distinct $Bitmap sectors.
+    let scattered_runs = BITMAP_PATCHES + 4;
+    let total_clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
+    assert!(total_clusters > (scattered_runs as u64 + 1) * CLUSTERS_PER_BITMAP_SECTOR);
+    let mut free_lcns = Vec::with_capacity(scattered_runs);
+    {
+        let mut bitmap_writes = Vec::new();
+        let usn_num = reference_number(usn_ref);
+        let rec_phys = {
+            let mut volume = Volume::new(&mut image, boot).unwrap();
+            let mft = volume.load_mft(&mut table).unwrap();
+            let mut bitmap_raw = vec![0; record_of(boot)];
+            volume.read_mft_record(&mft, system_record::BITMAP, &mut bitmap_raw).unwrap();
+            let bitmap_record = MftRecord::parse(&mut bitmap_raw, boot.bytes_per_sector).unwrap();
+            let bitmap = bitmap_record.stream(ATTR_DATA, &[]).unwrap();
+            let bitmap_len = total_clusters.div_ceil(BITS_PER_BYTE);
+            let mut bits = vec![0_u8; bitmap_len as usize];
+            volume.read_attribute(bitmap, 0, &mut bits).unwrap();
+            for sector in 1..=scattered_runs as u64 {
+                let first = sector * CLUSTERS_PER_BITMAP_SECTOR;
+                let lcn = (first..first + CLUSTERS_PER_BITMAP_SECTOR)
+                    .find(|&lcn| bits[(lcn / BITS_PER_BYTE) as usize] & (1 << (lcn % BITS_PER_BYTE)) == 0)
+                    .unwrap();
+                bits[(lcn / BITS_PER_BYTE) as usize] |= 1 << (lcn % BITS_PER_BYTE);
+                free_lcns.push(lcn);
+            }
+            let mut offset = 0_u64;
+            while offset < bitmap_len {
+                let chunk = (bitmap_len - offset).min(cluster) as usize;
+                let phys = physical(bitmap, boot, offset);
+                bitmap_writes.push((phys, bits[offset as usize..offset as usize + chunk].to_vec()));
+                offset += chunk as u64;
+            }
+            volume.read_mft_record(&mft, usn_num, &mut raw).unwrap();
+            let mft_data = mft.stream(ATTR_DATA, &[]).unwrap();
+            physical(mft_data, boot, usn_num * u64::from(boot.record_bytes))
+        };
+        for (phys, bytes) in bitmap_writes {
+            image.write_at(phys, &bytes).unwrap();
+        }
+        let zero_cluster = vec![0_u8; cluster as usize];
+        for &lcn in &free_lcns {
+            image.write_at(lcn * cluster, &zero_cluster).unwrap();
+        }
+
+        MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+        if let Some(at) = edit::find(&raw, ATTR_DATA, &[]).unwrap() {
+            edit::remove(&mut raw, at).unwrap();
+        }
+        let mut max_cfg = [0_u8; CONFIG_BYTES];
+        p64(&mut max_cfg, 0, 2 * cluster).unwrap();
+        p64(&mut max_cfg, DELTA_OFFSET, cluster).unwrap();
+        p64(&mut max_cfg, ID_OFFSET, JOURNAL_ID).unwrap();
+        let mut attr_buf = vec![0_u8; record_of(boot)];
+        let max_len = edit::build_resident(ATTR_DATA, MAX_NAME, &max_cfg, &mut attr_buf).unwrap();
+        edit::insert(&mut raw, &attr_buf[..max_len]).unwrap();
+
+        let mut extents = Vec::with_capacity(scattered_runs + 1);
+        extents.push(Extent { vcn: 0, lcn: None, len: 1 });
+        for (i, &lcn) in free_lcns.iter().enumerate() {
+            extents.push(Extent { vcn: 1 + i as u64, lcn: Some(lcn), len: 1 });
+        }
+        let logical_bytes = (extents.len() as u64) * cluster;
+        let physical_bytes = (free_lcns.len() as u64) * cluster;
+        let j_len = edit::build_nonresident(
+            ATTR_DATA,
+            J_NAME,
+            &extents,
+            logical_bytes,
+            logical_bytes,
+            logical_bytes,
+            &mut attr_buf,
+        )
+        .unwrap();
+        p64(&mut attr_buf[..j_len], attribute_layout::COMPRESSED_SIZE_OFFSET, physical_bytes).unwrap();
+        edit::insert(&mut raw, &attr_buf[..j_len]).unwrap();
+        protect_mft_record(&mut raw, boot.bytes_per_sector).unwrap();
+
+        image.write_at(rec_phys, &raw).unwrap();
+        image.flush().unwrap();
+    }
+
+    let mut writer = start(&mut image, boot, &mut scratch);
+    assert!(writer.has_change_journal());
+    for name in ["usn-a", "usn-b", "usn-c"] {
+        writer.file_lifecycle(&mut image, root, name, None, &NULL_DACL, 0, &mut scratch).unwrap();
+    }
+    writer.finish(&mut image, &mut scratch).unwrap();
+
+    // Verify incremental trimming retired the scattered head runs into a hole.
+    {
+        let mut volume = Volume::new(&mut image, boot).unwrap();
+        let mft = volume.load_mft(&mut table).unwrap();
+        volume.read_mft_record(&mft, reference_number(usn_ref), &mut raw).unwrap();
+        let rec = MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+        let stream = rec.stream(ATTR_DATA, J_NAME).unwrap();
+        let first_run = DataRuns::new(stream.data_runs().unwrap(), 0).next().unwrap().unwrap();
+        assert!(first_run.lcn.is_none());
+        assert!(first_run.len > BITMAP_PATCHES as u64, "expected trimmed hole past head runs, got {}", first_run.len);
+    }
+
+    drop(image);
+    let checked = std::process::Command::new(&checker).arg("--check").arg(&path).output().unwrap();
+    assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stdout));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("audit_complete=1"));
     std::fs::remove_file(path).unwrap();
 }

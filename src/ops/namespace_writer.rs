@@ -187,6 +187,26 @@ impl Writer {
         }
         let native = !self.linux_compatibility;
         self.ensure_free_records(io, super::tx::MAX_RECORDS as u64, scratch)?;
+        self.rename_ex_tx(io, old_parent, reference, number, old, new_parent, new, target, other, exchange, native, scratch)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rename_ex_tx<I: WriteIo>(
+        &mut self,
+        io: &mut I,
+        old_parent: u64,
+        reference: u64,
+        number: u64,
+        old: &[u8],
+        new_parent: u64,
+        new: &[u8],
+        target: RenameTarget<'_>,
+        other: Option<u64>,
+        exchange: bool,
+        native: bool,
+        scratch: &mut [u8],
+    ) -> Result<Option<super::file_lifecycle::Removal>> {
         let current_lsn = self.current_lsn;
         let boot = self.boot;
         let mut volume = Volume::new(&mut *io, boot)?;

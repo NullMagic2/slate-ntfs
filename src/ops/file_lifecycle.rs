@@ -214,6 +214,23 @@ impl Writer {
             return Err(Error::Truncated);
         }
         self.ensure_free_records(io, super::tx::MAX_RECORDS as u64, scratch)?;
+        self.create_node_tx(io, parent, name, kind, descriptor, timestamp, mode, eas, scratch)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn create_node_tx<I: WriteIo>(
+        &mut self,
+        io: &mut I,
+        parent: u64,
+        name: &[u8],
+        kind: NodeKind<'_>,
+        descriptor: &[u8],
+        timestamp: u64,
+        mode: Option<u32>,
+        eas: &[Edit<'_>],
+        scratch: &mut [u8],
+    ) -> Result<u64> {
         let mut volume = Volume::new(&mut *io, self.boot)?;
         let (mut tx, rest) = Tx::new(self, &mut volume, scratch)?;
         let (journal, work) = rest.split_at_mut(64 * 1024);
@@ -478,6 +495,24 @@ impl Writer {
         if reference_number(reference) < 24 || reference_sequence(reference) == 0 || reference_sequence(parent) == 0 {
             return Err(Error::Unsupported);
         }
+        let removal = self.remove_node_tx(io, parent, name, reference, orphan, scratch)?;
+        if !orphan && matches!(removal, Removal::Orphaned) {
+            self.reclaim_orphan(io, reference, scratch)?;
+            return Ok(Removal::Freed);
+        }
+        Ok(removal)
+    }
+
+    #[inline(never)]
+    fn remove_node_tx<I: WriteIo>(
+        &mut self,
+        io: &mut I,
+        parent: u64,
+        name: &[u8],
+        reference: u64,
+        orphan: bool,
+        scratch: &mut [u8],
+    ) -> Result<Removal> {
         let mut utf = [0u8; 512];
         let name_len = existing_name(name, &mut utf[..510])?;
         let current_lsn = self.current_lsn;
@@ -504,10 +539,6 @@ impl Writer {
         tx.tree_check(&tree)?;
         drop(volume);
         tx.commit(self, io, journal)?;
-        if !orphan && matches!(removal, Removal::Orphaned) {
-            self.reclaim_orphan(io, reference, scratch)?;
-            return Ok(Removal::Freed);
-        }
         Ok(removal)
     }
 
@@ -681,6 +712,7 @@ impl Writer {
 
     /// One bounded transaction of reclaim_orphan. Returns true once the record
     /// is freed. Callers may release their locks between steps.
+    #[inline(never)]
     pub fn reclaim_orphan_step<I: WriteIo>(&mut self, io: &mut I, reference: u64, scratch: &mut [u8]) -> Result<bool> {
         if !self.initialized || self.failed {
             return Err(Error::Io);
@@ -929,6 +961,18 @@ impl Writer {
             return Err(Error::Unsupported);
         }
         self.ensure_free_records(io, super::tx::MAX_RECORDS as u64, scratch)?;
+        self.link_node_tx(io, reference, parent, name, scratch)
+    }
+
+    #[inline(never)]
+    fn link_node_tx<I: WriteIo>(
+        &mut self,
+        io: &mut I,
+        reference: u64,
+        parent: u64,
+        name: &[u8],
+        scratch: &mut [u8],
+    ) -> Result<()> {
         let mut volume = Volume::new(&mut *io, self.boot)?;
         let (mut tx, rest) = Tx::new(self, &mut volume, scratch)?;
         let (value, rest) = rest.split_at_mut(576);
@@ -1205,35 +1249,7 @@ fn reclaim_tail(attr: super::mft::Attribute<'_>, budget: usize) -> Result<Option
 
 fn reclaim_tail_start(attr: super::mft::Attribute<'_>, budget: usize) -> Result<Option<u64>> {
     check_reclaim_segment(attr)?;
-    if budget == 0 {
-        return Ok(None);
-    }
-    let mut sectors = [0_u64; RECLAIM_STEP_SECTORS];
-    let mut count = 0;
-    let mut keep = attr.first_vcn()?;
-    for run in super::runlist::DataRuns::new(attr.data_runs()?, attr.first_vcn()?) {
-        let run = run?;
-        let Some(start) = run.lcn else { continue };
-        let end = start.checked_add(run.len).ok_or(Error::Overflow)?;
-        let mut lcn = start;
-        while lcn < end {
-            let sector = lcn / CLUSTERS_PER_BITMAP_SECTOR;
-            if !sectors[..count].contains(&sector) {
-                if count == sectors.len().min(budget) {
-                    keep = run.vcn.checked_add(lcn - start).ok_or(Error::Overflow)?;
-                    count = 0;
-                }
-                sectors[count] = sector;
-                count += 1;
-            }
-            lcn = end.min(
-                sector.checked_add(1).and_then(|n| n.checked_mul(CLUSTERS_PER_BITMAP_SECTOR)).ok_or(Error::Overflow)?,
-            );
-        }
-    }
-    let first = attr.first_vcn()?;
-    let mapped = attr.last_vcn()?.checked_add(1).is_some_and(|end| end > first);
-    Ok((count != 0 || first != 0 || mapped).then_some(keep))
+    super::allocation::bitmap_tail_start(attr, 0, budget)
 }
 
 /// Reclamation edits allocation, never stream contents. Compression and EFS
