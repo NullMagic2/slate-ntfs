@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 /// Linux fs.h and Slate driver request numbers absent from libc. The request
 /// type is unsigned long on glibc but int on musl, which the static package
 /// tools use; a u32 cast keeps the same 32-bit request number on both.
+pub const BLKROGET: libc::Ioctl = 0x125e;
+pub const BLKFLSBUF: libc::Ioctl = 0x1261;
 pub const BLKSSZGET: libc::Ioctl = 0x1268;
 pub const BLKGETSIZE64: libc::Ioctl = 0x8008_1272_u32 as libc::Ioctl;
 pub const FIFREEZE: libc::Ioctl = 0xc004_5877_u32 as libc::Ioctl;
@@ -39,6 +41,8 @@ pub const NO_FOLLOW_NONBLOCK: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
 /// Owner-only traversal for private recovery and test directories.
 pub const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+/// Permission bits forbidden on private recovery files and directories.
+pub const PRIVATE_FORBIDDEN_MODE: u32 = 0o077;
 
 /// Issue one ioctl; negative results become the current OS error.
 pub fn ioctl(file: &impl AsRawFd, request: libc::Ioctl, argument: *mut libc::c_void) -> io::Result<i32> {
@@ -156,4 +160,44 @@ pub fn require_slate_mount(file: &File) -> io::Result<()> {
 /// The directory that will hold path; an empty parent means the current directory.
 pub fn parent_directory(path: &Path) -> &Path {
     path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Open the parent directory of path for durable metadata flushes.
+pub(crate) fn open_parent_directory(path: &Path) -> io::Result<File> {
+    File::open(parent_directory(path))
+}
+
+/// Require a regular file owned by this user with no group or world access.
+pub(crate) fn verify_private_file(file: &File, message: &str) -> io::Result<std::fs::Metadata> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != effective_uid() || metadata.mode() & PRIVATE_FORBIDDEN_MODE != 0 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, message));
+    }
+    Ok(metadata)
+}
+
+/// Acquire a non-blocking shared or exclusive advisory lock on file.
+pub(crate) fn try_lock_file(file: &File, exclusive: bool) -> io::Result<()> {
+    let operation = if exclusive { libc::LOCK_EX | libc::LOCK_NB } else { libc::LOCK_SH | libc::LOCK_NB };
+    // SAFETY: flock operates on the valid open descriptor owned by file.
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Drop cached block pages so buffered scans see the same bytes as direct I/O.
+pub(crate) fn flush_block_cache(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    if !file.metadata()?.file_type().is_block_device() {
+        return Ok(());
+    }
+    match ioctl(file, BLKFLSBUF, std::ptr::null_mut()) {
+        Ok(_) => Ok(()),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTTY | libc::EPERM | libc::EACCES)) => Ok(()),
+        Err(error) => Err(error),
+    }
 }

@@ -69,10 +69,7 @@ impl<'a> Context<'a> {
 
     /// Compose a staged edit into this context's plan.
     pub(super) fn commit(&mut self, staged: RepairPlan) -> io::Result<()> {
-        for patch in staged.iter() {
-            self.plan.compose(patch?)?;
-        }
-        Ok(())
+        compose_plan(&mut self.plan, staged)
     }
 
     /// A private copy of the plan for one multi-step command: later steps read
@@ -417,4 +414,330 @@ fn verify_touched(context: &Context<'_>) -> io::Result<()> {
         volume.audit_directory(&record, &mut scratch, true, |_| Ok(())).map_err(invalid)?;
     }
     Ok(())
+}
+
+// Spot repair acknowledges each request of a verifiable log. A full repair, or
+// spot repair of an unusable log, resets the log as Windows does after /F
+// (NTFS_SA::VerifyAndFix -> ClearVerifyCorruptStreams). One deviation: a clean
+// volume whose log holds no requests is left unwritten.
+pub(super) fn settle_native_log(
+    source: &Path,
+    boot: BootSector,
+    patches: RepairPlan,
+    acknowledge: bool,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> io::Result<RepairPlan> {
+    let status = native_log_in_plan(source, boot, &patches)?;
+    if status.reset || (status.state.is_none() && !status.unusable) {
+        return Ok(patches);
+    }
+    let unusable = native_log_unusable(&status);
+    let pending = status.state.is_some_and(|state| state.checkpoint.pending != 0);
+    if acknowledge && !unusable {
+        if !pending {
+            return Ok(patches);
+        }
+        if status.commands.surface_requests != 0 {
+            verify_native_surface(source, boot, progress)?;
+        }
+        let count = status.state.map_or(0, |state| state.checkpoint.pending);
+        return acknowledge_native_plan(source, boot, patches, &status, count);
+    }
+    if !unusable && !pending && patches.is_empty() {
+        return Ok(patches);
+    }
+    reset_native_log(source, boot, patches)
+}
+
+pub(super) fn native_log_unusable(status: &checker::NativeSpotfixStatus) -> bool {
+    status.unusable || status.state.is_some_and(|state| !state.checksummed || state.invalid_checkpoints != 0)
+}
+
+// Windows NTFS_SA::ClearVerifyCorruptStreams writes this signature over the
+// start of $Repair:$Verify and $Repair:$Corrupt after a full check.
+fn reset_native_log(source: &Path, boot: BootSector, mut patches: RepairPlan) -> io::Result<RepairPlan> {
+    use ntfs_rs::corruption::{LOG_RESET_SIGNATURE, STREAM_NAME, VERIFY_STREAM_NAME};
+    let mut volume = PlannedImage::volume(source, &patches, boot)?;
+    let zero = checker::consistency::mft_image(&mut volume)?;
+    let mft = MftRecord::from_decoded(&zero)?;
+    let family = checker::native_spotfix_family(&mut volume, &mft)?
+        .ok_or_else(|| reject("native repair-log family disappeared"))?;
+    let record = MftRecord::from_decoded(&family)?;
+    let mut reset = RepairPlan::new(patches.length)?;
+    for name in [VERIFY_STREAM_NAME, STREAM_NAME] {
+        let Some(stream) = record.local_attribute(ATTR_DATA, name)? else { continue };
+        if stream.flags()? != 0 || stream.data_size()? < LOG_RESET_SIGNATURE.len() as u64 {
+            return Err(reject("unsupported repair-log storage; no writes made"));
+        }
+        if stream.nonresident {
+            stage_overwrite(&mut volume, stream, 0, LOG_RESET_SIGNATURE, &mut reset)?;
+        } else {
+            let number = record
+                .physical_record_number()?
+                .ok_or_else(|| reject("repair-log record has no stored number; no writes made"))?;
+            RepairFamily::load(&mut volume, &mft, number)?.patch_resident_values(
+                &mut volume,
+                &mft,
+                ATTR_DATA,
+                name,
+                &mut |value| {
+                    value[..LOG_RESET_SIGNATURE.len()].copy_from_slice(LOG_RESET_SIGNATURE);
+                    Ok(())
+                },
+                &mut reset,
+            )?;
+        }
+    }
+    drop(volume);
+    compose_plan(&mut patches, reset)?;
+    if !native_log_in_plan(source, boot, &patches)?.reset {
+        return Err(reject("native log reset candidate failed validation"));
+    }
+    Ok(patches)
+}
+
+pub(super) fn native_log_in_plan(
+    source: &Path,
+    boot: BootSector,
+    patches: &RepairPlan,
+) -> io::Result<checker::NativeSpotfixStatus> {
+    let mut volume = PlannedImage::volume(source, patches, boot)?;
+    let image = checker::consistency::mft_image(&mut volume)?;
+    checker::inspect_native_spotfix_reader(&mut volume, &MftRecord::from_decoded(&image)?)
+}
+
+// Recheck only queued physical ranges with uncached device reads. A persistent
+// failure requires retained recovery evidence before any acknowledgement.
+fn verify_native_surface(source: &Path, boot: BootSector, progress: &mut dyn FnMut(RepairProgress)) -> io::Result<()> {
+    use ntfs_rs::mft::{record_layout, system_record};
+    let mut volume = Volume::new(Image(crate::linux::open_image(source)?), boot)?;
+    let zero = checker::consistency::mft_image(&mut volume)?;
+    let mft = MftRecord::from_decoded(&zero)?;
+    let clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
+    let mut ranges = checker::consistency::DiskInventory::new();
+    let mut log_volume = Volume::new(Image(crate::linux::open_image(source)?), boot)?;
+    checker::visit_native_spotfix_reader(&mut log_volume, &mft, |record| {
+        let Some(request) = record.surface()? else {
+            return Ok(());
+        };
+        let end = request
+            .start
+            .checked_add(u64::from(request.clusters))
+            .ok_or_else(|| reject("native surface range overflow"))?;
+        if let Some((reference, kind, name)) = request.attribute {
+            let number = reference_number(reference);
+            let image = checked_family_image(&mut volume, &mft, number)?;
+            let base = MftRecord::from_decoded(&image)?;
+            if base.sequence_number()? != reference_sequence(reference) || base.flags()? & record_layout::IN_USE == 0 {
+                return Ok(());
+            }
+            let Some(stream) = base.local_attribute(kind, name)? else {
+                return Ok(());
+            };
+            if !stream.nonresident || request.start == u64::MAX {
+                return Ok(());
+            }
+            let mut covered = 0;
+            for run in ntfs_rs::runlist::DataRuns::new(stream.data_runs()?, stream.first_vcn()?) {
+                let run = run?;
+                let run_end = run.vcn.checked_add(run.len).ok_or_else(|| reject("native surface run overflow"))?;
+                let first = request.start.max(run.vcn);
+                let last = end.min(run_end);
+                if first < last {
+                    covered += last - first;
+                    if let Some(lcn) = run.lcn {
+                        let length = last - first;
+                        let first =
+                            lcn.checked_add(first - run.vcn).ok_or_else(|| reject("native surface LCN overflow"))?;
+                        let last = first.checked_add(length).ok_or_else(|| reject("native surface LCN overflow"))?;
+                        if last > clusters {
+                            return Err(reject("native surface mapping exceeds the volume"));
+                        }
+                        ranges.push([first, last, 0, 0])?;
+                    }
+                }
+            }
+            if covered != u64::from(request.clusters) {
+                return Err(reject("native surface request exceeds the current stream mapping"));
+            }
+        } else {
+            if end > clusters {
+                return Err(reject("native free-cluster request exceeds the volume"));
+            }
+            let image = checked_family_image(&mut volume, &mft, system_record::BITMAP)?;
+            let bitmap = MftRecord::from_decoded(&image)?;
+            let bitmap = bitmap.stream(ATTR_DATA, &[])?;
+            let mut cache = (u64::MAX, [0; BITMAP_CACHE_BYTES]);
+            for lcn in request.start..end {
+                crate::cancellation::checkpoint()?;
+                if !bitmap_bit(&mut volume, bitmap, lcn, clusters, &mut cache)? {
+                    ranges.push([lcn, lcn + 1, 0, 0])?;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    let mut input = crate::linux::open_image(source)?;
+    let mut direct = open_block_direct(&input, false)?;
+    let sector = direct.as_ref().map_or(u32::from(boot.bytes_per_sector), |(_, sector)| *sector);
+    let reader = direct.as_mut().map_or(&mut input, |(file, _)| file);
+    let mut ranges = ranges.finish()?;
+    let mut pending: Option<(u64, u64)> = None;
+    let mut scan = |first: u64, last: u64| -> io::Result<()> {
+        let report = scan_surface_reader(
+            reader,
+            first * u64::from(boot.cluster_bytes)..last * u64::from(boot.cluster_bytes),
+            sector,
+            &mut |_, _| Ok(()),
+            &mut |_, _| Ok(()),
+            progress,
+        )?;
+        if report.unreadable_bytes != 0 {
+            return Err(reject(
+                "native surface damage requires --recover-in-place with --archive and --loss-map; log retained",
+            ));
+        }
+        Ok(())
+    };
+    while let Some([first, last, ..]) = checker::consistency::inventory_next(&mut ranges)? {
+        if let Some((start, end)) = pending {
+            if first <= end {
+                pending = Some((start, end.max(last)));
+                continue;
+            }
+            scan(start, end)?;
+        }
+        pending = Some((first, last));
+    }
+    if let Some((first, last)) = pending {
+        scan(first, last)?;
+    }
+    Ok(())
+}
+
+pub(super) fn native_spotfix_plan(source: &Path, progress: &mut dyn FnMut(RepairProgress)) -> io::Result<RepairPlan> {
+    Ok(native_spotfix_outcome(source, progress)?.plan)
+}
+
+// Windows /spotfix: an unusable log forces a full check and stays retained; a
+// verifiable log runs record by record (spot_repair). A reset or empty log needs
+// nothing. Plain repair resets the log instead (settle_native_log).
+pub(super) fn native_spotfix_outcome(
+    source: &Path,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> io::Result<SpotOutcome> {
+    let probe = checker::probe(source)?;
+    if probe.info.flags & MOUNT_REPAIR_FLAGS != 0 {
+        return Err(reject("volume requires full structural repair before spot repair"));
+    }
+    let boot = probe.boot;
+    let empty = RepairPlan::new(image_length(&crate::linux::open_image(source)?)?)?;
+    let original = native_log_in_plan(source, boot, &empty)?;
+    if original.state.is_none() && !original.reset && !original.unusable && !original.discarded {
+        return Err(reject("no retained native corruption log; use an external scan queue"));
+    }
+    if native_log_unusable(&original) {
+        return Ok(SpotOutcome { plan: empty, force_full_check: true });
+    }
+    if original.state.is_none_or(|state| state.checkpoint.pending == 0) {
+        return Ok(SpotOutcome { plan: empty, force_full_check: false });
+    }
+    run(source, boot, &original, progress)
+}
+
+// Recovery and spot repair share checkpoint identity and publication ordering.
+// Acknowledgement must follow every repair and precede clean-flag finalizers.
+pub(super) fn acknowledge_native_plan(
+    source: &Path,
+    boot: BootSector,
+    mut patches: RepairPlan,
+    original: &checker::NativeSpotfixStatus,
+    count: u32,
+) -> io::Result<RepairPlan> {
+    let state = original.state.ok_or_else(|| reject("native acknowledgement requires a retained checkpoint"))?;
+    if !state.checksummed || state.invalid_checkpoints != 0 {
+        return Err(reject("native corruption log has unverifiable checkpoints; no writes made"));
+    }
+    let candidate = native_log_in_plan(source, boot, &patches)?;
+    if candidate.fingerprint != original.fingerprint
+        || candidate.commands != original.commands
+        || candidate.state.is_none_or(|candidate| {
+            candidate.geometry != state.geometry
+                || candidate.checkpoint != state.checkpoint
+                || !candidate.checksummed
+                || candidate.invalid_checkpoints != 0
+        })
+    {
+        return Err(reject("native corruption log changed during reconstruction; no writes made"));
+    }
+    if count > state.checkpoint.pending {
+        return Err(reject("native acknowledgement exceeds the pending requests"));
+    }
+    if count != 0 {
+        let mut volume = PlannedImage::volume(source, &patches, boot)?;
+        let mft_image = checker::consistency::mft_image(&mut volume)?;
+        let mft = MftRecord::from_decoded(&mft_image)?;
+        let family = checker::native_spotfix_family(&mut volume, &mft)?
+            .ok_or_else(|| reject("native repair-log family disappeared"))?;
+        let record = MftRecord::from_decoded(&family)?;
+        let data = record.stream(ATTR_DATA, ntfs_rs::corruption::STREAM_NAME)?;
+        for slot in 0..state.geometry.checkpoint_slots {
+            let offset = state.geometry.checkpoint_offset(slot)?;
+            for span in overwrite_spans(data, boot, offset, u64::from(state.geometry.block_bytes))? {
+                let end = span.physical_offset + span.length;
+                for previous in patches.iter() {
+                    let previous = previous?;
+                    if span.physical_offset < previous.physical + previous.after.len() as u64 && previous.physical < end
+                    {
+                        return Err(reject("native acknowledgement overlaps reconstruction; no writes made"));
+                    }
+                }
+            }
+        }
+        let mut positions = checker::consistency::scratch_file()?;
+        let mut failure = None;
+        let mut block = vec![0; state.geometry.block_bytes as usize];
+        ntfs_rs::corruption::visit_log_positions(
+            |offset, output| volume.read_attribute(data, offset, output),
+            state.geometry,
+            &mut block,
+            &mut vec![0; ntfs_rs::corruption::MAX_LOG_RECORD_BYTES],
+            |_, sequence| {
+                positions.write_all(&sequence.to_le_bytes()).map_err(|error| {
+                    failure = Some(error);
+                    ntfs_rs::Error::Io
+                })
+            },
+        )
+        .map_err(|error| failure.unwrap_or_else(|| error.into()))?;
+        drop(volume);
+        positions.rewind()?;
+        let mut current = state;
+        let mut position = [0; std::mem::size_of::<u64>()];
+        positions.read_exact(&mut position)?;
+        for ordinal in 1..=count {
+            let next = if current.checkpoint.pending > 1 {
+                positions.read_exact(&mut position)?;
+                Some(u64::from_le_bytes(position))
+            } else {
+                None
+            };
+            let (advanced, offset) = current.acknowledge_next(next, ordinal, &mut block)?;
+            let mut volume = PlannedImage::volume(source, &patches, boot)?;
+            let mut acknowledgement = RepairPlan::new(patches.length)?;
+            stage_overwrite(&mut volume, data, offset, &block, &mut acknowledgement)?;
+            drop(volume);
+            compose_plan(&mut patches, acknowledgement)?;
+            current = advanced;
+        }
+        let settled = native_log_in_plan(source, boot, &patches)?;
+        if settled.state.is_none_or(|settled| {
+            settled.checkpoint.pending != state.checkpoint.pending - count
+                || settled.invalid_checkpoints != 0
+                || !settled.checksummed
+        }) {
+            return Err(reject("native acknowledgement candidate failed validation"));
+        }
+    }
+    Ok(patches)
 }

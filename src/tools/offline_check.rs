@@ -442,6 +442,9 @@ pub fn run_with_unmount(
         if result != 0 {
             return Ok(result);
         }
+        // Structural repair already replayed and validated the volume; retire
+        // any obsolete replay journal so later mounts do not see stale state.
+        let _ = recovery_journal::retire_pending(&options.device, JournalKind::Replay)?;
     }
     // Preserve an interrupted request exactly. A new maintenance request only
     // changes sizes outside the supported range; fragmentation is not a defect.

@@ -520,3 +520,459 @@ fn obsolete_repair_preserves_current_bytes_and_replaces_journal_durably() {
     std::fs::remove_dir_all(directory).unwrap();
     assert_eq!(std::fs::read(source).unwrap(), original);
 }
+
+#[test]
+fn short_retained_journals_do_not_error_during_routing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("slate-short-journal-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    for (name, bytes) in [("empty.journal", &[][..]), ("partial.journal", b"SLTLRS01partial")] {
+        let path = directory.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(crate::linux::PRIVATE_FILE_MODE)).unwrap();
+        assert!(!retained_native_spotfix(&path).unwrap());
+        assert_eq!(retained_log_resize_request(&path).unwrap(), None);
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[ignore = "requires SLATE_CURRENT_REPAIR_SOURCE pointing to an owned clean disposable image"]
+fn current_repair_recovers_from_obsolete_corrupt_foreign_and_mismatched_journals() {
+    use ntfs_rs::mft::system_record;
+    use std::os::unix::fs::PermissionsExt;
+
+    const CURRENT_BYTE: u8 = 0x33;
+    const OLD_BYTE: u8 = 0x11;
+    const OBSOLETE_BYTE: u8 = 0x22;
+    const BITS_PER_BYTE: u64 = u8::BITS as u64;
+    const JOURNAL_ENTRY_COUNT: u64 = 5;
+    const FOREIGN_SERIAL_DELTA: u64 = 1;
+    const FOREIGN_LENGTH_DELTA: u64 = 4096;
+    const CORRUPT_LOG_MAGIC: &[u8; 4] = b"BAD!";
+
+    let source = std::path::PathBuf::from(std::env::var_os("SLATE_CURRENT_REPAIR_SOURCE").unwrap());
+    let original = std::fs::read(&source).unwrap();
+    let boot = checker::probe(&source).unwrap().boot;
+    let mut volume = Volume::new(Image::open(&source).unwrap(), boot).unwrap();
+    let zero = checker::consistency::mft_image(&mut volume).unwrap();
+    let mft = MftRecord::from_decoded(&zero).unwrap();
+
+    let mut bitmap_raw = vec![0; boot.record_bytes as usize];
+    volume.read_mft_record(&mft, system_record::BITMAP, &mut bitmap_raw).unwrap();
+    let bitmap_record = MftRecord::parse(&mut bitmap_raw, boot.bytes_per_sector).unwrap();
+    let bitmap = bitmap_record.stream(ATTR_DATA, &[]).unwrap();
+    let clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
+    let free = (0..clusters)
+        .find(|cluster| {
+            let mut byte = [0];
+            volume.read_attribute(bitmap, cluster / BITS_PER_BYTE, &mut byte).unwrap();
+            byte[0] & (1 << (cluster % BITS_PER_BYTE)) == 0
+        })
+        .expect("fixture needs one unallocated cluster");
+    let occupied = (0..clusters)
+        .find(|cluster| {
+            let mut byte = [0];
+            volume.read_attribute(bitmap, cluster / BITS_PER_BYTE, &mut byte).unwrap();
+            byte[0] & (1 << (cluster % BITS_PER_BYTE)) != 0
+        })
+        .expect("fixture needs one allocated cluster");
+    let free_physical = free * u64::from(boot.cluster_bytes);
+    let mut bitmap_physical = None;
+    plan_nonresident_overwrite(bitmap, boot, occupied / BITS_PER_BYTE, 1, |span| {
+        bitmap_physical = Some(span.physical_offset);
+        Ok(())
+    })
+    .unwrap();
+    let occupied_bitmap_offset = bitmap_physical.unwrap() as usize;
+    let mut free_bitmap_physical = None;
+    plan_nonresident_overwrite(bitmap, boot, free / BITS_PER_BYTE, 1, |span| {
+        free_bitmap_physical = Some(span.physical_offset);
+        Ok(())
+    })
+    .unwrap();
+    let free_bitmap_offset = free_bitmap_physical.unwrap() as usize;
+
+    let mut vol_raw = vec![0; boot.record_bytes as usize];
+    volume.read_mft_record(&mft, system_record::VOLUME, &mut vol_raw).unwrap();
+    let vol_record = MftRecord::parse(&mut vol_raw, boot.bytes_per_sector).unwrap();
+    let info = ntfs_rs::volume_info::VolumeInfo::from_record(&vol_record).unwrap();
+    let attr = vol_record.stream(ntfs_rs::volume_info::ATTR_VOLUME_INFORMATION, &[]).unwrap();
+    let flags_offset = attr.record_offset()
+        + attr.resident_value_offset().unwrap()
+        + ntfs_rs::volume_info::VOLUME_FLAGS_OFFSET;
+    let mut primary_flags_at = None;
+    plan_nonresident_overwrite(
+        mft.stream(ATTR_DATA, &[]).unwrap(),
+        boot,
+        system_record::VOLUME * u64::from(boot.record_bytes) + flags_offset as u64,
+        2,
+        |span| {
+            primary_flags_at = Some(span.physical_offset);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let primary_flags_at = primary_flags_at.unwrap();
+    let mirror_flags_at = boot.mft_mirror_lcn * u64::from(boot.cluster_bytes)
+        + system_record::VOLUME * u64::from(boot.record_bytes)
+        + flags_offset as u64;
+
+    let mut log_raw = vec![0; boot.record_bytes as usize];
+    volume.read_mft_record(&mft, system_record::LOG, &mut log_raw).unwrap();
+    let log_record = MftRecord::parse(&mut log_raw, boot.bytes_per_sector).unwrap();
+    let log_data = log_record.stream(ATTR_DATA, &[]).unwrap();
+    let mut log_physical = None;
+    plan_nonresident_overwrite(log_data, boot, 0, CORRUPT_LOG_MAGIC.len() as u64, |span| {
+        log_physical = Some(span.physical_offset);
+        Ok(())
+    })
+    .unwrap();
+    let log_physical = log_physical.unwrap() as usize;
+
+    let build_journal = |magic: &[u8; 8], extra: &[u8], volume_len: u64, serial: u64| -> Vec<u8> {
+        let before = info.flags.to_le_bytes().to_vec();
+        let dirty = (info.flags | ntfs_rs::volume_info::VOLUME_IS_DIRTY).to_le_bytes().to_vec();
+        let guards = [
+            Patch::new(primary_flags_at, before.clone(), dirty.clone()),
+            Patch::new(mirror_flags_at, before.clone(), dirty.clone()),
+        ];
+        let mut encoded = magic.to_vec();
+        for word in [0, volume_len, serial, JOURNAL_ENTRY_COUNT] {
+            encoded.extend_from_slice(&word.to_le_bytes());
+        }
+        encoded.extend_from_slice(extra);
+        let changes = guards
+            .iter()
+            .cloned()
+            .chain([Patch::new(free_physical, vec![OLD_BYTE], vec![OBSOLETE_BYTE])])
+            .chain(guards.iter().rev().map(|guard| Patch::new(guard.physical, dirty.clone(), before.clone())));
+        for change in changes {
+            encoded.extend_from_slice(&change.physical.to_le_bytes());
+            encoded.extend_from_slice(&(change.before.len() as u64).to_le_bytes());
+            encoded.extend_from_slice(&change.before);
+            encoded.extend_from_slice(&change.after);
+        }
+        encoded.extend_from_slice(&repair_checksum(0, &encoded).to_le_bytes());
+        encoded
+    };
+
+    let make_repairable = || {
+        let mut damaged = original.clone();
+        damaged[free_physical as usize] = CURRENT_BYTE;
+        // Clear an allocated bit and set an unreferenced free bit, plus mark dirty.
+        damaged[occupied_bitmap_offset] &= !(1 << (occupied % BITS_PER_BYTE));
+        damaged[free_bitmap_offset] |= 1 << (free % BITS_PER_BYTE);
+        let dirty_bytes = (info.flags | ntfs_rs::volume_info::VOLUME_IS_DIRTY).to_le_bytes();
+        damaged[primary_flags_at as usize..primary_flags_at as usize + 2].copy_from_slice(&dirty_bytes);
+        damaged[mirror_flags_at as usize..mirror_flags_at as usize + 2].copy_from_slice(&dirty_bytes);
+        damaged
+    };
+
+    let stale_default = build_journal(InPlaceOperation::Repair.magic(), &[], original.len() as u64, boot.serial_number);
+    let mut bad_crc = stale_default.clone();
+    *bad_crc.last_mut().unwrap() ^= 0xff;
+    let foreign_serial = build_journal(
+        InPlaceOperation::Repair.magic(),
+        &[],
+        original.len() as u64,
+        boot.serial_number.wrapping_add(FOREIGN_SERIAL_DELTA),
+    );
+    let foreign_length = build_journal(
+        InPlaceOperation::Repair.magic(),
+        &[],
+        original.len() as u64 + FOREIGN_LENGTH_DELTA,
+        boot.serial_number,
+    );
+    let quick_options = RepairOptions {
+        index_audit: checker::consistency::AuditOptions {
+            index_check: checker::consistency::IndexCheck::Quick,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let stale_quick = build_journal(
+        InPlaceOperation::RepairWithOptions(quick_options).magic(),
+        &index_policy_word(quick_options.index_audit).to_le_bytes(),
+        original.len() as u64,
+        boot.serial_number,
+    );
+
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("slate-reliable-repair-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+
+    // 1. Stale, truncated, corrupt-CRC, foreign-volume and different-mode
+    // journals must all supersede cleanly and repair real filesystem errors.
+    let cases: Vec<(&str, Vec<u8>, InPlaceOperation<'_>, Vec<u8>)> = vec![
+        ("stale-preimage-repairable", stale_default.clone(), InPlaceOperation::Repair, make_repairable()),
+        ("truncated-empty", Vec::new(), InPlaceOperation::Repair, make_repairable()),
+        ("truncated-short", b"SLTRPR01short".to_vec(), InPlaceOperation::Repair, make_repairable()),
+        ("bad-crc", bad_crc, InPlaceOperation::Repair, make_repairable()),
+        ("foreign-serial", foreign_serial, InPlaceOperation::Repair, make_repairable()),
+        ("foreign-length", foreign_length, InPlaceOperation::Repair, make_repairable()),
+        ("quick-journal-default-repair", stale_quick, InPlaceOperation::Repair, make_repairable()),
+        (
+            "default-journal-quick-repair",
+            stale_default.clone(),
+            InPlaceOperation::RepairWithOptions(quick_options),
+            make_repairable(),
+        ),
+    ];
+    for (name, retained, operation, damaged) in cases {
+        let case = directory.join(name);
+        std::fs::create_dir(&case).unwrap();
+        let image = case.join("volume.img");
+        let journal = case.join("repair.journal");
+        std::fs::write(&image, &damaged).unwrap();
+        std::fs::write(&journal, &retained).unwrap();
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(crate::linux::PRIVATE_FILE_MODE)).unwrap();
+        assert!(!checker::consistency::audit(&image, boot, Default::default()).unwrap().passed(), "{name}");
+        apply_repair_journal(
+            OpenOptions::new().read(true).write(true).open(&image).unwrap(),
+            &journal,
+            true,
+            None,
+            operation,
+            None,
+            &mut |_| {},
+            ResumePolicy::Current,
+        )
+        .unwrap_or_else(|error| panic!("{name} failed: {error}"));
+        let audit = checker::consistency::audit(&image, boot, Default::default()).unwrap();
+        assert!(audit.passed(), "{name}: audit failed after repair");
+        assert!(!checker::probe(&image).unwrap().info.is_dirty(), "{name}: dirty flag remained set");
+        assert!(!journal.exists(), "{name}: active journal was not removed");
+        assert!(journal.with_extension("journal.completed").exists(), "{name}: completed journal missing");
+        let archived: Vec<_> = std::fs::read_dir(&case)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "superseded"))
+            .collect();
+        assert_eq!(archived.len(), 1, "{name}: old journal must be archived");
+        assert_eq!(std::fs::read(&archived[0]).unwrap(), retained, "{name}: archived journal bytes differ");
+        // Verify no staging files leaked.
+        assert!(
+            std::fs::read_dir(&case)
+                .unwrap()
+                .all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".staging-")),
+            "{name}: staging file leaked"
+        );
+    }
+
+    // 2. External volume-flag change (dirty-guard conflict) supersedes cleanly.
+    {
+        let case = directory.join("dirty-guard-conflict");
+        std::fs::create_dir(&case).unwrap();
+        let image = case.join("volume.img");
+        let journal = case.join("repair.journal");
+        let mut flagged = make_repairable();
+        let full_check = (ntfs_rs::volume_info::VOLUME_IS_DIRTY | ntfs_rs::volume_info::VOLUME_FULL_CHECK_REQUIRED)
+            .to_le_bytes();
+        flagged[primary_flags_at as usize..primary_flags_at as usize + 2].copy_from_slice(&full_check);
+        flagged[mirror_flags_at as usize..mirror_flags_at as usize + 2].copy_from_slice(&full_check);
+        std::fs::write(&image, &flagged).unwrap();
+        std::fs::write(&journal, &stale_default).unwrap();
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(crate::linux::PRIVATE_FILE_MODE)).unwrap();
+        apply_repair_journal(
+            OpenOptions::new().read(true).write(true).open(&image).unwrap(),
+            &journal,
+            true,
+            None,
+            InPlaceOperation::Repair,
+            None,
+            &mut |_| {},
+            ResumePolicy::Current,
+        )
+        .unwrap();
+        assert!(checker::consistency::audit(&image, boot, Default::default()).unwrap().passed());
+        assert!(!checker::probe(&image).unwrap().info.needs_check());
+        assert!(!journal.exists());
+    }
+
+    // 3. Primary and mirror $Volume dirty-bit disagreement must repair cleanly.
+    for (name, primary_dirty, mirror_dirty) in [("primary-only-dirty", true, false), ("mirror-only-dirty", false, true)]
+    {
+        let case = directory.join(name);
+        std::fs::create_dir(&case).unwrap();
+        let image = case.join("volume.img");
+        let journal = case.join("repair.journal");
+        let mut mismatched = original.clone();
+        mismatched[occupied_bitmap_offset] &= !(1 << (occupied % BITS_PER_BYTE));
+        let clean_bytes = (info.flags & !ntfs_rs::volume_info::VOLUME_IS_DIRTY).to_le_bytes();
+        let dirty_bytes = (info.flags | ntfs_rs::volume_info::VOLUME_IS_DIRTY).to_le_bytes();
+        mismatched[primary_flags_at as usize..primary_flags_at as usize + 2]
+            .copy_from_slice(if primary_dirty { &dirty_bytes } else { &clean_bytes });
+        mismatched[mirror_flags_at as usize..mirror_flags_at as usize + 2]
+            .copy_from_slice(if mirror_dirty { &dirty_bytes } else { &clean_bytes });
+        std::fs::write(&image, &mismatched).unwrap();
+        apply_in_place_journal(
+            OpenOptions::new().read(true).write(true).open(&image).unwrap(),
+            &journal,
+            false,
+            None,
+            InPlaceOperation::Repair,
+            None,
+            &mut |_| {},
+        )
+        .unwrap_or_else(|error| panic!("{name} failed: {error}"));
+        assert!(checker::consistency::audit(&image, boot, Default::default()).unwrap().passed(), "{name}");
+        assert!(!checker::probe(&image).unwrap().info.is_dirty(), "{name}");
+        assert!(!journal.exists(), "{name}");
+    }
+
+    // 4. Unrepairable corruption (damaged $LogFile) refuses without modifying
+    // either the volume or the retained journal.
+    {
+        let case = directory.join("unrepairable-refused");
+        std::fs::create_dir(&case).unwrap();
+        let image = case.join("volume.img");
+        let journal = case.join("repair.journal");
+        let mut unrepairable = make_repairable();
+        unrepairable[log_physical..log_physical + CORRUPT_LOG_MAGIC.len()].copy_from_slice(CORRUPT_LOG_MAGIC);
+        std::fs::write(&image, &unrepairable).unwrap();
+        std::fs::write(&journal, &stale_default).unwrap();
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(crate::linux::PRIVATE_FILE_MODE)).unwrap();
+        let error = apply_repair_journal(
+            OpenOptions::new().read(true).write(true).open(&image).unwrap(),
+            &journal,
+            true,
+            None,
+            InPlaceOperation::Repair,
+            None,
+            &mut |_| {},
+            ResumePolicy::Current,
+        )
+        .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert_eq!(std::fs::read(&journal).unwrap(), stale_default);
+        assert_eq!(std::fs::read(&image).unwrap(), unrepairable);
+        assert_eq!(std::fs::read_dir(&case).unwrap().count(), 2);
+    }
+
+    // 5. Fresh non-superseding repair refuses AlreadyExists without leaving staging files.
+    {
+        let case = directory.join("existing-journal-refused");
+        std::fs::create_dir(&case).unwrap();
+        let image = case.join("volume.img");
+        let journal = case.join("repair.journal");
+        std::fs::write(&image, make_repairable()).unwrap();
+        std::fs::write(&journal, b"keep-existing").unwrap();
+        let error = apply_in_place_journal(
+            OpenOptions::new().read(true).write(true).open(&image).unwrap(),
+            &journal,
+            false,
+            None,
+            InPlaceOperation::Repair,
+            None,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&journal).unwrap(), b"keep-existing");
+        assert_eq!(std::fs::read_dir(&case).unwrap().count(), 2);
+    }
+
+    std::fs::remove_dir_all(directory).unwrap();
+    assert_eq!(std::fs::read(source).unwrap(), original);
+}
+
+#[test]
+#[ignore = "requires SLATE_CURRENT_REPAIR_SOURCE with a disposable NTFS image"]
+fn structural_repair_reclaims_slate_orphans_instead_of_reconnecting() {
+    use ntfs_rs::resident_writer::{WriteIo, Writer, METADATA_SCRATCH_BYTES};
+    use ntfs_rs::volume::ReadAt;
+    use std::os::unix::fs::FileExt;
+
+    struct RwImage(File);
+
+    impl ReadAt for RwImage {
+        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> ntfs_rs::Result<()> {
+            self.0.read_exact_at(buf, offset).map_err(|_| ntfs_rs::Error::Io)
+        }
+    }
+
+    impl WriteIo for RwImage {
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> ntfs_rs::Result<()> {
+            self.0.write_all_at(buf, offset).map_err(|_| ntfs_rs::Error::Io)
+        }
+
+        fn flush(&mut self) -> ntfs_rs::Result<()> {
+            self.0.sync_all().map_err(|_| ntfs_rs::Error::Io)
+        }
+    }
+
+    let source = std::env::var_os("SLATE_CURRENT_REPAIR_SOURCE").expect("set SLATE_CURRENT_REPAIR_SOURCE");
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = std::env::temp_dir().join(format!("slate-orphan-repair-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let image_path = directory.join("volume.img");
+    let repaired_path = directory.join("repaired.img");
+    std::fs::copy(&source, &image_path).unwrap();
+
+    let before_audit = checker::check_device(&image_path, Default::default(), None).unwrap();
+    assert!(before_audit.passed());
+    let baseline_allocated = before_audit.audit.allocated_clusters;
+
+    let boot = checker::probe(&image_path).unwrap().boot;
+    let file = OpenOptions::new().read(true).write(true).open(&image_path).unwrap();
+    let mut image = RwImage(file.try_clone().unwrap());
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    let mut writer = Writer::prepare(&mut image, boot, &mut scratch).unwrap();
+    writer.initialize(&mut image, &mut scratch).unwrap();
+    let root = {
+        let mut volume = Volume::new(&mut image, boot).unwrap();
+        let zero = checker::consistency::mft_image(&mut volume).unwrap();
+        let mft = MftRecord::from_decoded(&zero).unwrap();
+        let mut raw = vec![0; boot.record_bytes as usize];
+        volume.read_mft_record(&mft, ntfs_rs::mft::system_record::ROOT, &mut raw).unwrap();
+        let record = MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+        ntfs_rs::mft::file_reference(ntfs_rs::mft::system_record::ROOT, record.sequence_number().unwrap()).unwrap()
+    };
+    let mut descriptor = [0_u8; ntfs_rs::security_create::RECOVERY_DESCRIPTOR_BYTES];
+    let sd_len = ntfs_rs::security_create::recovery_descriptor(&mut descriptor).unwrap();
+    let reference = writer
+        .file_lifecycle(&mut image, root, "deleted-large.bin", None, &descriptor[..sd_len], 0, &mut scratch)
+        .unwrap();
+    let payload = vec![0x3c_u8; 16 * boot.cluster_bytes as usize];
+    writer.write(&mut image, reference, 0, &payload, &mut scratch).unwrap();
+    writer.remove_node(&mut image, root, "deleted-large.bin", reference, true, &mut scratch).unwrap();
+    writer.drain(&mut image, &mut scratch).unwrap();
+    drop(image);
+    file.sync_all().unwrap();
+    drop(file);
+
+    // Structural repair must retire the $SLATE_ORPHAN and free its clusters
+    // instead of reconnecting it into found.000.
+    repair_to(&image_path, &repaired_path, None, &mut |_| {}, RepairOptions::default()).unwrap();
+    let after_audit = checker::check_device(&repaired_path, Default::default(), None).unwrap();
+    assert!(after_audit.passed());
+    assert!(
+        after_audit.audit.allocated_clusters <= baseline_allocated,
+        "expected orphan clusters to be freed (before={}, after={})",
+        baseline_allocated,
+        after_audit.audit.allocated_clusters
+    );
+    let mut volume = checker::open_volume(&repaired_path).unwrap();
+    let zero = checker::consistency::mft_image(&mut volume).unwrap();
+    let mft = MftRecord::from_decoded(&zero).unwrap();
+    let mut raw = vec![0; boot.record_bytes as usize];
+    volume.read_mft_record(&mft, ntfs_rs::mft::system_record::ROOT, &mut raw).unwrap();
+    let root_record = MftRecord::parse(&mut raw, boot.bytes_per_sector).unwrap();
+    let mut found_dir = false;
+    let mut buf = vec![0; boot.index_block_bytes as usize];
+    volume
+        .visit_directory(&root_record, &mut buf, |entry| {
+            let name: String = entry.name.code_units().map(|c| char::from_u32(u32::from(c)).unwrap_or('?')).collect();
+            if name.to_ascii_lowercase().starts_with("found.") {
+                found_dir = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(!found_dir, "reclaimed $SLATE_ORPHAN must not create found.000");
+
+    std::fs::remove_dir_all(directory).unwrap();
+}
