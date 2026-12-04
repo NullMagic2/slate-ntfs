@@ -9,12 +9,44 @@
 #[path = "ntfs_parser.rs"]
 mod parser;
 
+use core::fmt::{self, Write};
+
+const PANIC_MESSAGE_BYTES: usize = 256;
+
 extern "C" {
-    fn ntfs_rs_panic() -> !;
+    fn ntfs_rs_panic(message: *const u8, length: usize) -> !;
+}
+
+struct PanicBuffer {
+    bytes: [u8; PANIC_MESSAGE_BYTES],
+    length: usize,
+}
+
+impl PanicBuffer {
+    fn new() -> Self {
+        Self { bytes: [0; PANIC_MESSAGE_BYTES], length: 0 }
+    }
+}
+
+impl Write for PanicBuffer {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let remaining = self.bytes.len().saturating_sub(self.length);
+        let take = text.len().min(remaining);
+        if take != 0 {
+            self.bytes[self.length..self.length + take].copy_from_slice(&text.as_bytes()[..take]);
+            self.length += take;
+        }
+        Ok(())
+    }
 }
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    // SAFETY: The C bridge defines this non-returning kernel BUG handler.
-    unsafe { ntfs_rs_panic() }
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    let mut buffer = PanicBuffer::new();
+    if let Some(location) = info.location() {
+        let _ = write!(buffer, "{}:{}:{}: ", location.file(), location.line(), location.column());
+    }
+    let _ = write!(buffer, "{}", info.message());
+    // SAFETY: The C bridge logs length bytes from buffer before calling BUG().
+    unsafe { ntfs_rs_panic(buffer.bytes.as_ptr(), buffer.length) }
 }

@@ -154,9 +154,10 @@ pub unsafe extern "C" fn ntfs_rs_volume_identity(
         let out = unsafe { core::slice::from_raw_parts_mut(label, 256) };
         out.fill(0);
         let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, EA_SCRATCH_BYTES) };
-        let (zero, rest) = scratch.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
-        let (raw, rest) = rest.split_at_mut(boot.record_bytes as usize);
-        let (resolved, rest) = rest.split_at_mut(format::tx::RECORD_IMAGE);
+        let record_bytes = boot.record_bytes as usize;
+        let (zero, rest) = scratch.split_at_mut_checked(mft_space_bytes(record_bytes)).ok_or(Error::Truncated)?;
+        let (raw, rest) = rest.split_at_mut_checked(record_bytes).ok_or(Error::Truncated)?;
+        let (resolved, rest) = rest.split_at_mut_checked(format::tx::RECORD_IMAGE).ok_or(Error::Truncated)?;
         let mut volume = Volume::new(Device { context, callback }, boot)?;
         let mft = volume.load_mft(zero)?;
         volume.read_mft_record(&mft, 3, raw)?;
@@ -221,9 +222,10 @@ pub unsafe extern "C" fn ntfs_rs_trim_free(
             return Ok(());
         }
         let scratch = unsafe { core::slice::from_raw_parts_mut(scratch, EA_SCRATCH_BYTES) };
-        let (zero, rest) = scratch.split_at_mut(mft_space_bytes(boot.record_bytes as usize));
-        let (raw, rest) = rest.split_at_mut(boot.record_bytes as usize);
-        let (family, rest) = rest.split_at_mut(format::tx::RECORD_IMAGE);
+        let record_bytes = boot.record_bytes as usize;
+        let (zero, rest) = scratch.split_at_mut_checked(mft_space_bytes(record_bytes)).ok_or(Error::Truncated)?;
+        let (raw, rest) = rest.split_at_mut_checked(record_bytes).ok_or(Error::Truncated)?;
+        let (family, rest) = rest.split_at_mut_checked(format::tx::RECORD_IMAGE).ok_or(Error::Truncated)?;
         let mut volume = Volume::new(Device { context, callback: read }, boot)?;
         let mft = volume.load_mft(zero)?;
         volume.read_mft_record(&mft, 6, raw)?;
@@ -236,7 +238,7 @@ pub unsafe extern "C" fn ntfs_rs_trim_free(
         }
         let mut run = None;
         let mut at = from;
-        let mut bytes = [0u8; 4096];
+        let (bytes, _) = rest.split_at_mut_checked(4096).ok_or(Error::Truncated)?;
         while at < to {
             let first = at / 8;
             let n = ((to.div_ceil(8) - first) as usize).min(bytes.len());
@@ -887,7 +889,7 @@ fn enumerate_directory(
         })
     };
     let mut name = [0_u8; 1024];
-    volume.search_directory(&parent, &mut index_space[..], order, |entry| {
+    let walk = volume.search_directory(&parent, &mut index_space[..], order, |entry| {
         // Ordinals count representable names, including hidden entries.
         let Some(length) = linux_name(entry.name, &mut name) else {
             return Ok(());
@@ -931,13 +933,19 @@ fn enumerate_directory(
             };
             if result > 0 {
                 full = true;
+                return Err(Error::NoSpace);
             } else if result < 0 {
                 return Err(Error::Io);
             }
         }
         ordinal = ordinal.checked_add(1).ok_or(Error::Overflow)?;
         Ok(())
-    })
+    });
+    match walk {
+        Ok(()) => Ok(()),
+        Err(Error::NoSpace) if full => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn ffi_error(error: Error) -> c_int {
@@ -1674,12 +1682,21 @@ pub unsafe extern "C" fn ntfs_rs_map_file(
                     continue;
                 };
                 let logical = run.vcn.checked_mul(cluster).ok_or(Error::Overflow)?;
-                let stop = (run.vcn + run.len).checked_mul(cluster).ok_or(Error::Overflow)?.min(end);
+                let stop = run
+                    .vcn
+                    .checked_add(run.len)
+                    .and_then(|v| v.checked_mul(cluster))
+                    .ok_or(Error::Overflow)?
+                    .min(end);
                 let mut from = logical.max(start);
                 while from < stop && status == 0 {
                     let to = if from < initialized { stop.min(initialized) } else { stop };
                     let flags = u32::from(to == allocation) | if from >= initialized { 0x800 } else { 0 };
-                    status = unsafe { emit(emit_context, from, lcn * cluster + from - logical, to - from, flags) };
+                    let physical = lcn
+                        .checked_mul(cluster)
+                        .and_then(|base| base.checked_add(from - logical))
+                        .ok_or(Error::Overflow)?;
+                    status = unsafe { emit(emit_context, from, physical, to - from, flags) };
                     from = to;
                 }
             }

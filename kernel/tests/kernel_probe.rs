@@ -512,6 +512,153 @@ fn listing_resumes_after_deleted_names() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// Stopping early when the directory batch callback reports full avoids
+/// scanning remaining index blocks, and torn index reads fail with -EINVAL.
+#[test]
+fn readdir_stops_early_and_torn_lookup_returns_einval() {
+    use kernel_adapter::format::resident_writer::{Writer, METADATA_SCRATCH_BYTES};
+    use kernel_adapter::format::{batch::BATCH_BYTES, boot::BootSector, file_lifecycle::NodeKind};
+    const ENTRIES: usize = 300;
+    let Some(source) = std::env::var_os("SLATE_LIFECYCLE_SOURCE") else {
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("slate-probe-early-{}.img", std::process::id()));
+    std::fs::copy(source, &path).unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut image = HeldImage { file, held: Vec::new() };
+    let mut boot = [0_u8; 512];
+    image.file.read_exact(&mut boot).unwrap();
+    let parsed = BootSector::parse(&boot).unwrap();
+    let mut scratch = vec![0; METADATA_SCRATCH_BYTES];
+    let mut writer = Writer::prepare(&mut image, parsed, &mut scratch).unwrap();
+    writer.attach_batch(Box::leak(vec![0; BATCH_BYTES].into_boxed_slice())).unwrap();
+    writer.initialize(&mut image, &mut scratch).unwrap();
+    let mut sd = [0_u8; 20];
+    sd[0] = 1;
+    sd[2..4].copy_from_slice(&0x8004_u16.to_le_bytes());
+    let root = (5_u64 << 48) | 5;
+    let directory =
+        writer.create_node(&mut image, root, "early", NodeKind::Directory, &sd, 0, None, &[], &mut scratch).unwrap();
+    let mut target_ref = 0;
+    for index in 0..ENTRIES {
+        let created = writer
+            .file_lifecycle(&mut image, directory, &format!("entry-{index:03}"), None, &sd, 0, &mut scratch)
+            .unwrap();
+        if index == 250 {
+            target_ref = created;
+        }
+    }
+    writer.checkpoint(&mut image, &mut scratch).unwrap();
+
+    struct CountingReader {
+        file: File,
+        reads: usize,
+        corrupt_indx_once: bool,
+    }
+    unsafe extern "C" fn counting_read(context: *mut c_void, offset: u64, output: *mut u8, length: usize) -> i32 {
+        let reader = unsafe { &mut *(context as *mut CountingReader) };
+        let buffer = unsafe { std::slice::from_raw_parts_mut(output, length) };
+        reader.reads += 1;
+        if reader.file.seek(SeekFrom::Start(offset)).and_then(|_| reader.file.read_exact(buffer)).is_err() {
+            return -5;
+        }
+        if reader.corrupt_indx_once && buffer.starts_with(b"INDX") {
+            reader.corrupt_indx_once = false;
+            buffer[0] = b'X';
+        }
+        0
+    }
+
+    let mut listing = vec![0_u8; kernel_adapter::ntfs_rs_lookup_scratch_size()];
+    let mut full_reader = CountingReader { file: image.file.try_clone().unwrap(), reads: 0, corrupt_indx_once: false };
+    let mut full_batch = ListingBatch { limit: ENTRIES + 1, entries: Vec::new(), last_key: Vec::new() };
+    let status = unsafe {
+        kernel_adapter::ntfs_rs_readdir(
+            boot.as_ptr(),
+            boot.len(),
+            (&mut full_reader as *mut CountingReader).cast(),
+            counting_read,
+            listing.as_mut_ptr(),
+            listing.len(),
+            directory,
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            std::ptr::null(),
+            (&mut full_batch as *mut ListingBatch).cast(),
+            collect_name,
+        )
+    };
+    assert_eq!(status, 0);
+    assert_eq!(full_batch.entries.len(), ENTRIES);
+
+    let mut short_reader = CountingReader { file: image.file.try_clone().unwrap(), reads: 0, corrupt_indx_once: false };
+    let mut short_batch = ListingBatch { limit: 1, entries: Vec::new(), last_key: Vec::new() };
+    let status = unsafe {
+        kernel_adapter::ntfs_rs_readdir(
+            boot.as_ptr(),
+            boot.len(),
+            (&mut short_reader as *mut CountingReader).cast(),
+            counting_read,
+            listing.as_mut_ptr(),
+            listing.len(),
+            directory,
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            std::ptr::null(),
+            (&mut short_batch as *mut ListingBatch).cast(),
+            collect_name,
+        )
+    };
+    assert_eq!(status, 0);
+    assert_eq!(short_batch.entries.len(), 1);
+    assert!(short_reader.reads < full_reader.reads, "early stop must skip remaining blocks");
+
+    let target_name = b"entry-250";
+    let mut found = 0_u64;
+    let mut torn_reader = CountingReader { file: image.file.try_clone().unwrap(), reads: 0, corrupt_indx_once: true };
+    let status = unsafe {
+        kernel_adapter::ntfs_rs_lookup_name(
+            boot.as_ptr(),
+            boot.len(),
+            (&mut torn_reader as *mut CountingReader).cast(),
+            counting_read,
+            listing.as_mut_ptr(),
+            listing.len(),
+            directory,
+            target_name.as_ptr(),
+            target_name.len(),
+            &mut found,
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(status, -22);
+
+    let status = unsafe {
+        kernel_adapter::ntfs_rs_lookup_name(
+            boot.as_ptr(),
+            boot.len(),
+            (&mut torn_reader as *mut CountingReader).cast(),
+            counting_read,
+            listing.as_mut_ptr(),
+            listing.len(),
+            directory,
+            target_name.as_ptr(),
+            target_name.len(),
+            &mut found,
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(status, 0);
+    assert_eq!(found, target_ref);
+
+    writer.finish(&mut image, &mut scratch).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
 /// FFI write_result classifies session failures strictly by writer.failed():
 /// clean refusals (including pre-write read EIO) never trigger ntfs_rs_write_failure,
 /// while session-ending failures (including Error::Io and InvalidLog) report their

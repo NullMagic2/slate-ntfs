@@ -320,7 +320,7 @@ extern int ntfs_rs_get_ea(const unsigned char *, void *, ntfs_rs_read_t, unsigne
 			  unsigned char *output, size_t output_length);
 extern int ntfs_rs_list_ea(const unsigned char *, void *, ntfs_rs_read_t, unsigned char *,
 			   u64 reference, unsigned char *output, size_t output_length);
-void __noreturn ntfs_rs_panic(void);
+void __noreturn ntfs_rs_panic(const unsigned char *message, size_t length);
 extern int ntfs_rs_validate_sidmap(const unsigned char *, size_t);
 extern size_t ntfs_rs_sidmap_size(void);
 extern int ntfs_rs_compile_sidmap(const unsigned char *, size_t, void *, size_t);
@@ -645,7 +645,7 @@ void ntfs_rs_write_failure(void *context, const char *reason, size_t length)
 
 static bool ntfs_rs_native(const struct inode *inode)
 {
-	const struct ntfs_rs_inode *p = inode->i_private;
+	const struct ntfs_rs_inode *p = READ_ONCE(inode->i_private);
 	return p && p->native_mode;
 }
 
@@ -654,7 +654,7 @@ static bool ntfs_rs_native(const struct inode *inode)
 
 static unsigned int ntfs_rs_limits(const struct inode *inode)
 {
-	const struct ntfs_rs_inode *p = inode->i_private;
+	const struct ntfs_rs_inode *p = READ_ONCE(inode->i_private);
 	return p ? p->limits : 0;
 }
 
@@ -703,20 +703,21 @@ static bool ntfs_rs_readonly(const struct inode *inode)
 
 static bool ntfs_rs_presentation(const struct inode *inode)
 {
-    const struct ntfs_rs_inode *private = inode ? inode->i_private : NULL;
+    const struct ntfs_rs_inode *private = inode ? READ_ONCE(inode->i_private) : NULL;
 
     return private && private->presentation_list;
 }
 
 static struct inode *ntfs_rs_canonical(struct inode *inode)
 {
-	struct ntfs_rs_inode *p = inode->i_private;
+	struct ntfs_rs_inode *p = READ_ONCE(inode->i_private);
 	return p && p->canonical ? p->canonical : inode;
 }
 
 static struct ntfs_rs_inode *ntfs_rs_shared(struct inode *inode)
 {
-	return ntfs_rs_canonical(inode)->i_private;
+	struct inode *canonical = ntfs_rs_canonical(inode);
+	return READ_ONCE(canonical->i_private);
 }
 
 extern u32 ntfs_rs_efs_unwrap(const u8 *hash, const u8 *wrapped, size_t length, u8 *key);
@@ -1000,31 +1001,49 @@ static void ntfs_rs_notify_peers(struct inode *origin, u32 mask, const struct qs
 }
 
 static int ntfs_rs_resolve_name(struct inode *parent, const struct qstr *name, u64 *reference);
-static int ntfs_rs_read_at(void *context, u64 offset, unsigned char *output, size_t length);
+static int ntfs_rs_read_unlocked(void *context, u64 offset, unsigned char *output, size_t length);
 
 /* Whether a positive dentry from an older namespace epoch still names its
  * inode. Declaring it stale makes the VFS run d_invalidate, which unmounts
- * every mount beneath it, such as a container's bind mount of a game folder,
- * so only a name that has gone or now names another file may be dropped. */
+ * every mount beneath it, so only a gone or replaced name may be dropped. */
 static int ntfs_rs_still_named(struct inode *parent, const struct qstr *name,
 		struct dentry *dentry, unsigned long epoch)
 {
-	u64 reference;
-	int result = ntfs_rs_resolve_name(parent, name, &reference);
+	struct inode *inode;
+	bool presentation;
+	u64 expected, reference;
+	int result;
 
-	if (result == -ENOENT) {
-        if (!ntfs_rs_presentation(d_inode(dentry)))
-            return 0;
-        WRITE_ONCE(dentry->d_fsdata, (void *)epoch);
-        return 1;
-    }
-	if (result)
-		return result;
-	if (ntfs_rs_presentation(d_inode(dentry)))
-        return 0;
-    if (reference != NTFS_RS_REF(d_inode(dentry)))
+	/* Snapshot the dentry's inode identity before sleeping: a concurrent
+	 * d_delete can turn dentry negative while the parent lock is not held. */
+	spin_lock(&dentry->d_lock);
+	inode = d_inode(dentry);
+	if (!inode) {
+		spin_unlock(&dentry->d_lock);
 		return 0;
+	}
+	presentation = ntfs_rs_presentation(inode);
+	expected = NTFS_RS_REF(inode);
+	spin_unlock(&dentry->d_lock);
+
+	result = ntfs_rs_resolve_name(parent, name, &reference);
+	if (result == -ENOENT) {
+		if (!presentation)
+			return 0;
+	} else if (result) {
+		return result;
+	} else if (presentation || reference != expected) {
+		return 0;
+	}
+	spin_lock(&dentry->d_lock);
+	inode = d_inode(dentry);
+	if (!inode || ntfs_rs_presentation(inode) != presentation ||
+	    (!presentation && NTFS_RS_REF(inode) != expected)) {
+		spin_unlock(&dentry->d_lock);
+		return 0;
+	}
 	WRITE_ONCE(dentry->d_fsdata, (void *)epoch);
+	spin_unlock(&dentry->d_lock);
 	return 1;
 }
 
@@ -1040,20 +1059,35 @@ static int ntfs_rs_revalidate(struct dentry *dentry, unsigned int flags)
 #endif
 {
 	struct inode *parent;
+	const struct inode *target;
+	struct ntfs_rs_inode *shared;
 	unsigned long epoch;
 	if (IS_ROOT(dentry))
-        return 1;
-    if (ntfs_rs_presentation(d_inode(dentry)) && (flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET))) {
-        return flags & LOOKUP_RCU ? -ECHILD : 0;
-    }
+		return 1;
+	target = (flags & LOOKUP_RCU) ? d_inode_rcu(dentry) : d_inode(dentry);
+	if (ntfs_rs_presentation(target) && (flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET)))
+		return flags & LOOKUP_RCU ? -ECHILD : 0;
 	/* A mounted dentry cannot be replaced while the mount is attached.
 	 * Revalidating it as stale would hide the mounted filesystem. */
 	if (d_mountpoint(dentry))
 		return 1;
-	parent = d_inode(dentry->d_parent);
+#ifdef NTFS_RS_REVALIDATE_PARENT
+	parent = parent_arg;
+#else
+	{
+		struct dentry *parent_dentry = READ_ONCE(dentry->d_parent);
+
+		parent = parent_dentry ?
+			((flags & LOOKUP_RCU) ? d_inode_rcu(parent_dentry) : d_inode(parent_dentry)) :
+			NULL;
+	}
+#endif
 	if (!parent)
-		return 0;
-	epoch = atomic_long_read(&ntfs_rs_shared(parent)->directory_epoch);
+		return flags & LOOKUP_RCU ? -ECHILD : 0;
+	shared = ntfs_rs_shared(parent);
+	if (!shared)
+		return flags & LOOKUP_RCU ? -ECHILD : 0;
+	epoch = atomic_long_read(&shared->directory_epoch);
 	if ((unsigned long)READ_ONCE(dentry->d_fsdata) == epoch)
 		return 1;
 	if (d_really_is_negative(dentry))
@@ -1125,22 +1159,32 @@ static void ntfs_rs_scratch_put(const struct ntfs_rs_super *shared, unsigned cha
 static int ntfs_rs_resolve_name(struct inode *parent, const struct qstr *name, u64 *reference)
 {
 	struct super_block *sb = parent->i_sb;
-	const struct ntfs_rs_super *state = sb->s_fs_info;
+	struct ntfs_rs_super *state = sb->s_fs_info;
 	unsigned char *scratch = ntfs_rs_scratch_get(state, NTFS_RS_LOOKUP_BYTES);
 	int result;
 
 	if (!scratch)
 		return -ENOMEM;
-	result = ntfs_rs_lookup_name(state->boot, 512, sb, ntfs_rs_read_at,
+	/* Hold io_lock across the full B-tree walk so concurrent writers
+	 * cannot mutate MFT or index blocks between reads. */
+	down_read(&state->io_lock);
+	result = ntfs_rs_lookup_name(state->boot, 512, sb, ntfs_rs_read_unlocked,
 				     scratch, NTFS_RS_LOOKUP_BYTES, NTFS_RS_REF(parent),
 				     name->name, name->len,
 				     reference, state->upcase);
+	up_read(&state->io_lock);
 	ntfs_rs_scratch_put(state, scratch, NTFS_RS_LOOKUP_BYTES);
 	return result;
 }
 
-void __noreturn ntfs_rs_panic(void)
+void __noreturn ntfs_rs_panic(const unsigned char *message, size_t length)
 {
+	int shown = (int)min_t(size_t, length, INT_MAX);
+
+	if (message && shown > 0)
+		pr_emerg("slate-ntfs: Rust panic: %.*s\n", shown, message);
+	else
+		pr_emerg("slate-ntfs: Rust panic\n");
 	BUG();
 }
 
@@ -1221,7 +1265,8 @@ size_t ntfs_rs_table_copy(void *context, unsigned char *output, size_t capacity)
 		return 0;
 	spin_lock(&state->table_lock);
 	length = state->table_bytes <= capacity ? state->table_bytes : 0;
-	memcpy(output, state->table, length);
+	if (length)
+		memcpy(output, state->table, length);
 	spin_unlock(&state->table_lock);
 	return length;
 }
@@ -1464,18 +1509,6 @@ static int ntfs_rs_direct_read_at(void *context, u64 offset, unsigned char *outp
     if (!error)
         ntfs_rs_overlay_held(state, offset, output, length);
     return error;
-}
-
-static int ntfs_rs_read_at(void *context, u64 offset, unsigned char *output, size_t length)
-{
-	struct super_block *sb = context;
-	struct ntfs_rs_super *state = sb->s_fs_info;
-	int result;
-	/* Also exclude writer initialization during a read-only -> writable remount. */
-	down_read(&state->io_lock);
-	result = ntfs_rs_read_unlocked(context, offset, output, length);
-	up_read(&state->io_lock);
-	return result;
 }
 
 /* Stage device bytes in the block device's page cache. sync_blockdev in
@@ -2816,6 +2849,8 @@ static int ntfs_rs_permission(NTFS_RS_CALLBACK_IDMAP struct inode *inode, int ma
 	NTFS_RS_CALLBACK_IDMAP_INIT;
 	u32 rights = 0;
 	struct ntfs_rs_inode *private = ntfs_rs_shared(inode);
+	if (!private)
+		return (mask & MAY_NOT_BLOCK) ? -ECHILD : -ESTALE;
 	if ((mask & MAY_EXEC) && S_ISREG(inode->i_mode) && (ntfs_rs_limits(inode) & NTFS_RS_VIEW_NOEXEC))
 		return -EACCES;
 	if (!ntfs_rs_native(inode) && private && READ_ONCE(private->unix_mode) &&
@@ -2879,8 +2914,10 @@ static int ntfs_rs_getattr(NTFS_RS_CALLBACK_IDMAP const struct path *path,
         bool settled = atomic_read(&shared->writers) <= 0;
         if (!scratch) return -ENOMEM;
         if (settled) atomic_set(&shared->blocks_known, 1);
-        result = ntfs_rs_stat(state->boot, 512, inode->i_sb, ntfs_rs_read_at,
+        down_read(&state->io_lock);
+        result = ntfs_rs_stat(state->boot, 512, inode->i_sb, ntfs_rs_read_unlocked,
             scratch, ntfs_rs_ea_scratch_size(), inode->i_ino, inode->i_generation, &info);
+        up_read(&state->io_lock);
         ntfs_rs_scratch_put(state, scratch, ntfs_rs_ea_scratch_size());
         if (result) { atomic_set(&shared->blocks_known, 0); return result; }
         inode->i_blocks = DIV_ROUND_UP_ULL(info.allocated, 512);
@@ -3164,9 +3201,11 @@ static int ntfs_rs_hidden_show(struct seq_file *seq, void *unused)
     scratch = ntfs_rs_scratch_get(state, NTFS_RS_SCRATCH_BYTES);
     if (!scratch)
         return -ENOMEM;
+    down_read(&state->io_lock);
     result = ntfs_rs_hidden_names(state->boot, sizeof(state->boot), inode->i_sb,
-        ntfs_rs_read_at, scratch, NTFS_RS_SCRATCH_BYTES, NTFS_RS_REF(parent),
+        ntfs_rs_read_unlocked, scratch, NTFS_RS_SCRATCH_BYTES, NTFS_RS_REF(parent),
         ntfs_rs_visibility_flags(parent), seq, ntfs_rs_hidden_emit);
+    up_read(&state->io_lock);
     ntfs_rs_scratch_put(state, scratch, NTFS_RS_SCRATCH_BYTES);
     return result;
 }
@@ -3174,12 +3213,15 @@ static int ntfs_rs_hidden_show(struct seq_file *seq, void *unused)
 static int ntfs_rs_hidden_permission(NTFS_RS_CALLBACK_IDMAP struct inode *inode, int mask)
 {
     NTFS_RS_CALLBACK_IDMAP_INIT;
+    struct inode *parent = ntfs_rs_canonical(inode);
 
     if (mask & (MAY_WRITE | MAY_APPEND))
         return -EROFS;
     if (mask & MAY_EXEC)
         return -EACCES;
-    return ntfs_rs_permission(NTFS_RS_CALLBACK_IDMAP_FORWARD ntfs_rs_canonical(inode),
+    if (parent == inode)
+        return (mask & MAY_NOT_BLOCK) ? -ECHILD : -ESTALE;
+    return ntfs_rs_permission(NTFS_RS_CALLBACK_IDMAP_FORWARD parent,
         MAY_READ | MAY_EXEC | (mask & MAY_NOT_BLOCK));
 }
 
@@ -3271,7 +3313,7 @@ static struct dentry *ntfs_rs_lookup(struct inode *parent,
 {
 	struct super_block *sb = parent->i_sb;
 	struct ntfs_rs_node info;
-	const struct ntfs_rs_super *state = sb->s_fs_info;
+	struct ntfs_rs_super *state = sb->s_fs_info;
 	struct inode *inode;
 	struct dentry *alias = NULL;
 	void *epoch;
@@ -3279,58 +3321,58 @@ static struct dentry *ntfs_rs_lookup(struct inode *parent,
 	u64 reference;
 	int result;
 
-	(void)flags;
+	scratch = ntfs_rs_scratch_get(state, NTFS_RS_LOOKUP_BYTES);
+	if (!scratch)
+		return ERR_PTR(-ENOMEM);
+	/* Hold one read lock across epoch, index lookup and record stat so
+	 * concurrent mutations cannot tear the tree or reuse the record. */
+	down_read(&state->io_lock);
 	epoch = (void *)atomic_long_read(&ntfs_rs_shared(parent)->directory_epoch);
+	result = ntfs_rs_lookup_name(state->boot, 512, sb, ntfs_rs_read_unlocked,
+				     scratch, NTFS_RS_LOOKUP_BYTES, NTFS_RS_REF(parent),
+				     dentry->d_name.name, dentry->d_name.len,
+				     &reference, state->upcase);
+	if (!result)
+		result = ntfs_rs_stat(state->boot, 512, sb, ntfs_rs_read_unlocked,
+				      scratch, ntfs_rs_ea_scratch_size(),
+				      reference & NTFS_RS_RECORD_MASK, reference >> 48,
+				      &info);
+	up_read(&state->io_lock);
+	ntfs_rs_scratch_put(state, scratch, NTFS_RS_LOOKUP_BYTES);
 	dentry->d_fsdata = epoch;
-	result = ntfs_rs_resolve_name(parent, &dentry->d_name, &reference);
 	if (result == -ENOENT) {
-        if (!(flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET)) &&
-            dentry->d_name.len == sizeof(ntfs_rs_hidden_name) - 1 &&
-            !memcmp(dentry->d_name.name, ntfs_rs_hidden_name, sizeof(ntfs_rs_hidden_name) - 1)) {
-            inode = ntfs_rs_hidden_inode(parent);
-            if (IS_ERR(inode))
-                return ERR_CAST(inode);
-            d_add(dentry, inode);
-            return NULL;
-        }
-        d_add(dentry, NULL);
+		if (!(flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET)) &&
+		    dentry->d_name.len == sizeof(ntfs_rs_hidden_name) - 1 &&
+		    !memcmp(dentry->d_name.name, ntfs_rs_hidden_name, sizeof(ntfs_rs_hidden_name) - 1)) {
+			inode = ntfs_rs_hidden_inode(parent);
+			if (IS_ERR(inode))
+				return ERR_CAST(inode);
+			d_add(dentry, inode);
+			return NULL;
+		}
+		d_add(dentry, NULL);
 		return NULL;
 	}
 	if (result)
 		return ERR_PTR(result);
-	scratch = ntfs_rs_scratch_get(state, NTFS_RS_LOOKUP_BYTES);
-	if (!scratch) {
-		return ERR_PTR(-ENOMEM);
-	}
-	result = ntfs_rs_stat(state->boot, 512, sb, ntfs_rs_read_at,
-			      scratch, ntfs_rs_ea_scratch_size(),
-			      reference & NTFS_RS_RECORD_MASK, reference >> 48,
-			      &info);
-	if (result)
-		goto out;
 
-    inode = ntfs_rs_get_inode(sb, &info, ntfs_rs_native(parent), ntfs_rs_limits(parent), NULL);
-	if (IS_ERR(inode)) {
-		result = PTR_ERR(inode);
-		goto out;
-	}
+	inode = ntfs_rs_get_inode(sb, &info, ntfs_rs_native(parent), ntfs_rs_limits(parent), NULL);
+	if (IS_ERR(inode))
+		return ERR_CAST(inode);
 	/* Exportfs reconnects file handles through anonymous aliases.  Positive
 	 * lookup must splice those aliases into the namespace instead of blindly
 	 * adding a second dentry for the same inode.  This is also the contract
 	 * required by filesystems that set s_export_op. */
 	alias = d_splice_alias(inode, dentry);
-	if (IS_ERR(alias)) {
-		result = PTR_ERR(alias);
-		alias = NULL;
-	} else if (alias) {
+	if (IS_ERR(alias))
+		return alias;
+	if (alias) {
 		/* d_splice_alias may return a previously disconnected dentry rather
 		 * than the candidate passed above.  Give that alias the same namespace
 		 * epoch so the cross-view revalidator does not immediately discard it. */
 		alias->d_fsdata = epoch;
 	}
-out:
-	ntfs_rs_scratch_put(state, scratch, NTFS_RS_LOOKUP_BYTES);
-	return result ? ERR_PTR(result) : alias;
+	return alias;
 }
 
 static int ntfs_rs_open(struct inode *, struct file *);
@@ -3346,42 +3388,47 @@ struct ntfs_rs_dir_file {
     unsigned char key[NAME_MAX * sizeof(u16)];
 };
 
-struct ntfs_rs_dir_walk {
-    struct dir_context *position;
-    struct ntfs_rs_dir_file *cursor;
-    bool resuming;
+struct ntfs_rs_dir_item {
+    u64 reference;
+    u64 ordinal;
+    u32 kind;
+    u16 name_length;
+    u16 key_length;
 };
 
-static int ntfs_rs_emit(void *context, const unsigned char *name,
-                        size_t length, u64 reference, u64 ordinal, u32 kind,
-                        const unsigned char *key, size_t key_length)
-{
-    struct ntfs_rs_dir_walk *walk = context;
-    struct dir_context *position = walk->position;
-    loff_t next;
+struct ntfs_rs_dir_batch {
+    unsigned char *data;
+    size_t used;
+    size_t capacity;
+    bool full;
+};
 
-    if (!length || length > NAME_MAX || key_length > sizeof(walk->cursor->key))
+static int ntfs_rs_collect_dir(void *context, const unsigned char *name,
+                               size_t length, u64 reference, u64 ordinal, u32 kind,
+                               const unsigned char *key, size_t key_length)
+{
+    struct ntfs_rs_dir_batch *batch = context;
+    struct ntfs_rs_dir_item item;
+    size_t total;
+
+    if (!length || length > NAME_MAX || key_length > NAME_MAX * sizeof(u16))
         return -ENAMETOOLONG;
     if (ordinal > LLONG_MAX - 3)
         return -EOVERFLOW;
-    /* Hidden entries consume Rust ordinals. Counting only emitted names
-     * resumes too early on the next getdents buffer. Keep the current entry
-     * cookie when the buffer is full; dots retain positions zero and one.
-     * A name-based resume numbers on from the cursor instead. */
-    if (!walk->resuming)
-        position->pos = ordinal + 2;
-    next = walk->resuming ? position->pos + 1 : (loff_t)ordinal + 3;
-    /* kind is the entry's file type as the index tells it, or 0. Programs
-     * take a stated type as the answer and DT_UNKNOWN as a reason to stat. */
-    if (!dir_emit(position, name, length, reference & NTFS_RS_RECORD_MASK,
-                  kind ? S_DT(kind) : DT_UNKNOWN))
+    total = ALIGN(sizeof(item) + length + key_length, sizeof(u64));
+    if (total > batch->capacity - batch->used) {
+        batch->full = true;
         return 1;
-    position->pos = next;
-    if (walk->cursor) {
-        memcpy(walk->cursor->key, key, key_length);
-        walk->cursor->length = key_length;
-        walk->cursor->pos = next;
     }
+    item.reference = reference;
+    item.ordinal = ordinal;
+    item.kind = kind;
+    item.name_length = (u16)length;
+    item.key_length = (u16)key_length;
+    memcpy(batch->data + batch->used, &item, sizeof(item));
+    memcpy(batch->data + batch->used + sizeof(item), name, length);
+    memcpy(batch->data + batch->used + sizeof(item) + length, key, key_length);
+    batch->used += total;
     return 0;
 }
 
@@ -3389,36 +3436,89 @@ static int ntfs_rs_iterate(struct file *file, struct dir_context *position)
 {
 	struct inode *inode = file_inode(file);
 	struct super_block *sb = inode->i_sb;
-	const struct ntfs_rs_super *state = sb->s_fs_info;
+	struct ntfs_rs_super *state = sb->s_fs_info;
 	struct ntfs_rs_dir_file *cursor = file->private_data;
-	struct ntfs_rs_dir_walk walk = { position, cursor, false };
 	unsigned char resume[sizeof(cursor->key)];
-	size_t resume_length = 0;
+	struct ntfs_rs_dir_batch batch;
 	size_t scratch_bytes;
 	unsigned char *scratch;
 	u64 reference;
-	int result;
+	bool emitted = false;
+	int result = 0;
 
 	if (!dir_emit_dots(file, position))
 		return 0;
-	/* Continue after the last returned name only when this read starts where
-	 * the previous one stopped; a seek or rewind uses the ordinal position. */
-	if (cursor && cursor->length && cursor->pos == position->pos) {
-		memcpy(resume, cursor->key, cursor->length);
-		resume_length = cursor->length;
-		walk.resuming = true;
-	}
-	/* Past the first call's needs, the space holds index blocks per level. */
-	scratch_bytes = resume_length || state->upcase ? NTFS_RS_LOOKUP_BYTES : NTFS_RS_SCRATCH_BYTES;
+	/* Reserve lookup scratch so a multi-batch read can resume by key. */
+	scratch_bytes = (cursor || state->upcase) ? NTFS_RS_LOOKUP_BYTES : NTFS_RS_SCRATCH_BYTES;
 	scratch = ntfs_rs_scratch_get(state, scratch_bytes);
-	if (!scratch) {
+	batch.data = kvmalloc(NTFS_RS_BUFFER_BYTES, GFP_NOFS);
+	batch.capacity = NTFS_RS_BUFFER_BYTES;
+	if (!scratch || !batch.data) {
+		kvfree(batch.data);
+		ntfs_rs_scratch_put(state, scratch, scratch_bytes);
 		return -ENOMEM;
 	}
 	reference = inode->i_ino | ((u64)inode->i_generation << 48);
-	result = ntfs_rs_readdir(state->boot, 512, sb, ntfs_rs_read_at,
-				 scratch, scratch_bytes, reference,
-				 position->pos - 2, resume_length ? resume : NULL, resume_length,
-				 ntfs_rs_visibility_flags(inode), state->upcase, &walk, ntfs_rs_emit);
+	for (;;) {
+		size_t resume_length = 0;
+		size_t offset = 0;
+		bool resuming = false;
+
+		/* Continue after the last returned name only when this read starts where
+		 * the previous one stopped; a seek or rewind uses the ordinal position. */
+		if (cursor && cursor->length && cursor->pos == position->pos) {
+			memcpy(resume, cursor->key, cursor->length);
+			resume_length = cursor->length;
+			resuming = true;
+		}
+		batch.used = 0;
+		batch.full = false;
+		/* Snapshot one batch under io_lock, then copy to userspace unlocked
+		 * so a page fault on the caller's buffer cannot deadlock io_lock. */
+		down_read(&state->io_lock);
+		result = ntfs_rs_readdir(state->boot, 512, sb, ntfs_rs_read_unlocked,
+					 scratch, scratch_bytes, reference,
+					 position->pos - 2, resume_length ? resume : NULL, resume_length,
+					 ntfs_rs_visibility_flags(inode), state->upcase,
+					 &batch, ntfs_rs_collect_dir);
+		up_read(&state->io_lock);
+		if (result) {
+			if (emitted)
+				result = 0;
+			break;
+		}
+		while (offset < batch.used) {
+			struct ntfs_rs_dir_item item;
+			const unsigned char *name;
+			const unsigned char *key;
+			loff_t next;
+
+			memcpy(&item, batch.data + offset, sizeof(item));
+			name = batch.data + offset + sizeof(item);
+			key = name + item.name_length;
+			offset += ALIGN(sizeof(item) + item.name_length + item.key_length, sizeof(u64));
+			/* Hidden entries consume Rust ordinals. Keep the current entry
+			 * cookie when the buffer is full; dots retain positions zero and one. */
+			if (!resuming)
+				position->pos = item.ordinal + 2;
+			next = resuming ? position->pos + 1 : (loff_t)item.ordinal + 3;
+			if (!dir_emit(position, name, item.name_length,
+				      item.reference & NTFS_RS_RECORD_MASK,
+				      item.kind ? S_DT(item.kind) : DT_UNKNOWN))
+				goto done;
+			emitted = true;
+			position->pos = next;
+			if (cursor) {
+				memcpy(cursor->key, key, item.key_length);
+				cursor->length = item.key_length;
+				cursor->pos = next;
+			}
+		}
+		if (!batch.full || !batch.used)
+			break;
+	}
+done:
+	kvfree(batch.data);
 	ntfs_rs_scratch_put(state, scratch, scratch_bytes);
 	return result;
 }
@@ -3598,20 +3698,25 @@ static void ntfs_rs_fill_pages(struct inode *inode, struct page **pages, unsigne
 			       unsigned char *scratch, unsigned char *buffer)
 {
 	struct super_block *sb = inode->i_sb;
-	const struct ntfs_rs_super *state = sb->s_fs_info;
+	struct ntfs_rs_super *state = sb->s_fs_info;
 	loff_t position = page_offset(pages[0]);
-	size_t amount = position >= i_size_read(inode) ? 0 :
-		min_t(u64, count * PAGE_SIZE, i_size_read(inode) - position);
+	size_t amount = 0;
 	int result = buffer ? 0 : -ENOMEM;
 	unsigned int i;
 
 	for (i = 1; i < count; i++)
 		if (page_offset(pages[i]) != position + i * PAGE_SIZE)
 			result = -EIO;
-	if (!result && amount)
-		result = ntfs_rs_read_file(state->boot, 512, sb, ntfs_rs_read_at, scratch,
-					   state->read_scratch_bytes, NTFS_RS_REF(inode),
-					   position, buffer, amount);
+	if (!result) {
+		down_read(&state->io_lock);
+		amount = position >= i_size_read(inode) ? 0 :
+			min_t(u64, count * PAGE_SIZE, i_size_read(inode) - position);
+		if (amount)
+			result = ntfs_rs_read_file(state->boot, 512, sb, ntfs_rs_read_unlocked, scratch,
+						   state->read_scratch_bytes, NTFS_RS_REF(inode),
+						   position, buffer, amount);
+		up_read(&state->io_lock);
+	}
 	/* Successful Rust reads initialize the complete requested range,
 	 * including sparse/uninitialized data. Only the EOF tail needs clearing. */
 	if (!result)
@@ -3657,20 +3762,28 @@ static int ntfs_rs_fill_page(struct page *page)
 	/* The synchronous reader fills this locked page directly. kmap_local
 	 * permits scheduling; no mapping escapes this task or the read call. */
 	mapped = kmap_local_page(page);
-	amount = position >= i_size_read(inode) ? 0 :
-		min_t(u64, PAGE_SIZE, i_size_read(inode) - position);
-	if (encrypted && amount) {
+	if (encrypted) {
         down_write(&state->io_lock);
-        state->vm_key = ntfs_rs_shared(inode)->mapping_key;
-        result = state->vm_key ? ntfs_rs_read_efs(state->boot, 512, sb, ntfs_rs_read_unlocked, scratch,
-            state->read_scratch_bytes, NTFS_RS_REF(inode), position, mapped, amount) : -EACCES;
-        state->vm_key = NULL;
+        amount = position >= i_size_read(inode) ? 0 :
+            min_t(u64, PAGE_SIZE, i_size_read(inode) - position);
+        if (amount) {
+            state->vm_key = ntfs_rs_shared(inode)->mapping_key;
+            result = state->vm_key ? ntfs_rs_read_efs(state->boot, 512, sb, ntfs_rs_read_unlocked, scratch,
+                state->read_scratch_bytes, NTFS_RS_REF(inode), position, mapped, amount) : -EACCES;
+            state->vm_key = NULL;
+        }
         up_write(&state->io_lock);
-    } else if (amount)
-        result = ntfs_rs_read_file(state->boot, 512, sb,
-					   ntfs_rs_read_at, scratch,
+    } else {
+        down_read(&state->io_lock);
+        amount = position >= i_size_read(inode) ? 0 :
+            min_t(u64, PAGE_SIZE, i_size_read(inode) - position);
+        if (amount)
+            result = ntfs_rs_read_file(state->boot, 512, sb,
+					   ntfs_rs_read_unlocked, scratch,
 					   state->read_scratch_bytes, NTFS_RS_REF(inode),
 					   position, mapped, amount);
+        up_read(&state->io_lock);
+    }
 	if (!result) {
 		memset((unsigned char *)mapped + amount, 0, PAGE_SIZE - amount);
 	}
@@ -6403,8 +6516,10 @@ static struct dentry *ntfs_rs_handle_inode(struct super_block *sb, u64 reference
     if (!xa_load(&state->visibility, policy >> 3) || !(reference >> 48)) return ERR_PTR(-ESTALE);
     scratch = kvzalloc(ntfs_rs_ea_scratch_size(), GFP_NOFS);
     if (!scratch) return ERR_PTR(-ENOMEM);
-    error = ntfs_rs_stat(state->boot, 512, sb, ntfs_rs_read_at, scratch,
+    down_read(&state->io_lock);
+    error = ntfs_rs_stat(state->boot, 512, sb, ntfs_rs_read_unlocked, scratch,
         ntfs_rs_ea_scratch_size(), reference & NTFS_RS_RECORD_MASK, reference >> 48, &info);
+    up_read(&state->io_lock);
     kvfree(scratch);
     if (error || !info.links) return ERR_PTR(error == -ENOMEM ? error : -ESTALE);
     return d_obtain_alias(ntfs_rs_get_inode(sb, &info, policy & 1, policy >> 1, NULL));
@@ -6477,9 +6592,11 @@ static int ntfs_rs_get_name(struct dentry *parent, char *name, struct dentry *ch
     unsigned char *scratch = kvmalloc(NTFS_RS_SCRATCH_BYTES, GFP_NOFS);
     int error;
     if (!scratch) return -ENOMEM;
-    error = ntfs_rs_readdir(state->boot, 512, inode->i_sb, ntfs_rs_read_at,
+    down_read(&state->io_lock);
+    error = ntfs_rs_readdir(state->boot, 512, inode->i_sb, ntfs_rs_read_unlocked,
         scratch, NTFS_RS_SCRATCH_BYTES, NTFS_RS_REF(inode), 0, NULL, 0,
         7, state->upcase, &query, ntfs_rs_find_export_name);
+    up_read(&state->io_lock);
     kvfree(scratch);
     return error < 0 ? error : query.found ? 0 : -ENOENT;
 }
@@ -6714,7 +6831,7 @@ static int ntfs_rs_fill_super(struct super_block *sb, struct fs_context *fc)
 	scratch = kvmalloc(NTFS_RS_LOOKUP_BYTES, GFP_KERNEL);
 	state->upcase = kvmalloc(NTFS_RS_UPCASE_BYTES, GFP_KERNEL);
 	if (!scratch || !state->upcase ||
-	    ntfs_rs_read_upcase(state->boot, sizeof(state->boot), sb, ntfs_rs_read_at,
+	    ntfs_rs_read_upcase(state->boot, sizeof(state->boot), sb, ntfs_rs_read_unlocked,
 			scratch, NTFS_RS_LOOKUP_BYTES, state->upcase)) {
 		kvfree(state->upcase);
 		state->upcase = NULL;
@@ -6726,7 +6843,7 @@ static int ntfs_rs_fill_super(struct super_block *sb, struct fs_context *fc)
         unsigned char label[FSLABEL_MAX], uuid[8];
         scratch = kvzalloc(ntfs_rs_ea_scratch_size(), GFP_KERNEL);
         if (!scratch) return -ENOMEM;
-        result = ntfs_rs_volume_identity(state->boot, sb, ntfs_rs_read_at, scratch, label, uuid);
+        result = ntfs_rs_volume_identity(state->boot, sb, ntfs_rs_read_unlocked, scratch, label, uuid);
         kvfree(scratch);
         if (result) {
             pr_err_ratelimited("slate-ntfs: %s volume identity failed: %d\n", sb->s_id, result);
@@ -6739,10 +6856,10 @@ static int ntfs_rs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!scratch) {
 		return -ENOMEM;
 	}
-	result = ntfs_rs_probe(state->boot, 512, sb, ntfs_rs_read_at,
+	result = ntfs_rs_probe(state->boot, 512, sb, ntfs_rs_read_unlocked,
 			       scratch, NTFS_RS_SCRATCH_BYTES);
 	if (!result)
-		result = ntfs_rs_stat(state->boot, 512, sb, ntfs_rs_read_at,
+		result = ntfs_rs_stat(state->boot, 512, sb, ntfs_rs_read_unlocked,
 				      scratch, ntfs_rs_ea_scratch_size(),
 				      5, 0, &root_info);
 	if (scratch != state->op_scratch) kvfree(scratch);

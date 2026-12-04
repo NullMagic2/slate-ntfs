@@ -1200,14 +1200,21 @@ impl<R: ReadAt> Volume<R> {
             && record.attributes().any(|a| a.is_ok_and(|a| a.kind == ATTR_ATTRIBUTE_LIST))
         {
             let spare = block_buffer.len().saturating_sub(self.directory_scratch_bytes()) / block_bytes;
-            if block_buffer.len() < block_bytes + 2 * super::tx::RECORD_IMAGE + self.boot.record_bytes as usize {
+            let record_bytes = self.boot.record_bytes as usize;
+            let min_bytes = block_bytes
+                .checked_add(2 * super::tx::RECORD_IMAGE)
+                .and_then(|n| n.checked_add(record_bytes))
+                .ok_or(Error::Overflow)?;
+            if block_buffer.len() < min_bytes {
                 return Err(Error::Truncated);
             }
-            let (block, rest) = block_buffer.split_at_mut((1 + spare).min(INDEX_LEVEL_BUFFERS) * block_bytes);
-            let (image, rest) = rest.split_at_mut(super::tx::RECORD_IMAGE);
-            let record_bytes = self.boot.record_bytes as usize;
-            let map = mft_space_bytes(record_bytes).min(rest.len() - record_bytes - super::tx::RECORD_IMAGE);
-            let (zero, rest) = rest.split_at_mut(map);
+            let block_span = (1 + spare).min(INDEX_LEVEL_BUFFERS).checked_mul(block_bytes).ok_or(Error::Overflow)?;
+            let (block, rest) = block_buffer.split_at_mut_checked(block_span).ok_or(Error::Truncated)?;
+            let (image, rest) = rest.split_at_mut_checked(super::tx::RECORD_IMAGE).ok_or(Error::Truncated)?;
+            let resolve_reserve = record_bytes.checked_add(super::tx::RECORD_IMAGE).ok_or(Error::Overflow)?;
+            let map =
+                mft_space_bytes(record_bytes).min(rest.len().checked_sub(resolve_reserve).ok_or(Error::Truncated)?);
+            let (zero, rest) = rest.split_at_mut_checked(map).ok_or(Error::Truncated)?;
             let mft = self.load_mft(zero)?;
             self.resolve_record(&mft, record, image, rest)?;
             let record = MftRecord::from_decoded(image)?;
