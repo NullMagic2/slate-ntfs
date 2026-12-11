@@ -23,63 +23,65 @@ use std::path::Path;
 #[path = "recovery.rs"]
 mod models;
 
-#[path = "spot_repair.rs"]
-mod spot_repair;
 #[path = "recovery_bootstrap.rs"]
 mod bootstrap;
-#[path = "recovery_directories.rs"]
-mod directories;
-#[path = "recovery_families.rs"]
-mod families;
 #[path = "recovery_clusters.rs"]
 mod clusters;
-#[path = "recovery_system_metadata.rs"]
-mod system_metadata;
-#[path = "recovery_rescue.rs"]
-mod rescue;
-#[path = "recovery_journal_apply.rs"]
-mod journal_apply;
-#[path = "recovery_surface.rs"]
-mod surface;
+#[path = "recovery_directories.rs"]
+mod directories;
 #[path = "recovery_evidence.rs"]
 mod evidence;
+#[path = "recovery_families.rs"]
+mod families;
+#[path = "recovery_journal_apply.rs"]
+mod journal_apply;
+#[path = "recovery_rescue.rs"]
+mod rescue;
+#[path = "spot_repair.rs"]
+mod spot_repair;
+#[path = "recovery_surface.rs"]
+mod surface;
+#[path = "recovery_system_metadata.rs"]
+mod system_metadata;
 
 pub(crate) use bootstrap::bootstrap_boot;
 use bootstrap::*;
-use directories::*;
-pub(crate) use families::{family_key_order, FamilyKey, FamilyKeysBuilder};
-use families::*;
 use clusters::*;
-pub(crate) use system_metadata::{
-    audit_system_metadata_with_index_check, cached_name_fields, filename_directory_type, filename_index_information,
-    filename_value_error, root_filename_valid,
-};
-use system_metadata::*;
-pub(crate) use journal_apply::{retained_log_resize_request, retry_device_read, validate_log_size};
+use directories::*;
+pub use evidence::export_repair_evidence;
+use families::*;
+pub(crate) use families::{family_key_order, FamilyKey, FamilyKeysBuilder};
+use family::{RepairFamily, RepairSpace, StreamChange};
+use journal_apply::*;
 pub use journal_apply::{
     native_spotfix_in_place, recover_archive_in_place, recover_archive_in_place_with_options, repair_in_place,
     resize_log_in_place, resume_current_repair, spotfix_commands_in_place, spotfix_in_place,
 };
-use journal_apply::*;
-pub use rescue::{
-    extract_rescue_to, recover_rescue_to, recover_rescue_to_with_options, reintegrate_rescue_to, repair_rescue_to,
-    rescue_to_with_progress, FileRecoveryReport,
+pub(crate) use journal_apply::{
+    quick_repair_in_place, retained_log_resize_request, retry_device_read, validate_log_size,
 };
-use rescue::*;
-pub use surface::{surface_check, SurfaceReport};
-use surface::*;
-pub use evidence::export_repair_evidence;
-#[cfg(test)]
-use spot_repair::native_log_unusable;
-use spot_repair::{
-    acknowledge_native_plan, native_log_in_plan, native_spotfix_outcome, native_spotfix_plan, settle_native_log,
-};
-use family::{RepairFamily, RepairSpace, StreamChange};
 pub use models::journal as recovery_journal;
 pub(crate) use models::plan::WriteViewStats;
 pub(crate) use models::plan::WRITE_VIEW_BYTES;
 use models::plan::{Patch, PatchSet, PlannedImage, RepairPlan, ReplayPlan};
 use models::{completion, family, growth, log, log_resize, metadata, relocation, replay, reserved, semantic, widths};
+use rescue::*;
+pub use rescue::{
+    extract_rescue_to, recover_rescue_to, recover_rescue_to_with_options, reintegrate_rescue_to, repair_rescue_to,
+    rescue_to_with_progress, FileRecoveryReport,
+};
+#[cfg(test)]
+use spot_repair::native_log_unusable;
+use spot_repair::{
+    acknowledge_native_plan, native_log_in_plan, native_spotfix_outcome, native_spotfix_plan, settle_native_log,
+};
+use surface::*;
+pub use surface::{surface_check, SurfaceReport};
+use system_metadata::*;
+pub(crate) use system_metadata::{
+    audit_system_metadata_with_index_check, cached_name_fields, filename_directory_type, filename_index_information,
+    filename_value_error, root_filename_valid,
+};
 #[cfg(test)]
 #[path = "../tests/recovery/planner.rs"]
 mod recovery_semantic_checks;
@@ -198,9 +200,11 @@ impl Phase {
     }
 }
 
-/// Live, phase-relative work coverage in 512-byte sectors. Repeated phases
-/// (for revalidation) restart their counters. This is not an I/O traffic meter
-/// or an invented overall percentage. Unknown phase totals use percentage -1.
+pub const COMPLETE_PERCENT: u32 = 100;
+pub const UNKNOWN_PERCENT: f64 = -1.0;
+
+/// Phase-relative coverage uses 512-byte sectors; repeated phases restart it.
+/// Overall progress is an explicitly budgeted estimate, not elapsed-time coverage.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct RepairProgress {
@@ -209,17 +213,17 @@ pub struct RepairProgress {
     pub completed_sectors: u64,
     pub total_sectors: u64,
     pub percentage: f64,
+    /// Estimated whole-operation coverage, or -1 when no stage budget is supplied.
+    pub overall_percentage: f64,
 }
 
 impl RepairProgress {
     pub fn new(phase: Phase, completed_sectors: u64, total_sectors: u64) -> Self {
-        const COMPLETE: f64 = 100.0;
-        const UNKNOWN: f64 = -1.0;
-
         let percentage = match (phase, total_sectors) {
-            (Phase::Complete, _) => COMPLETE,
-            (_, 0) => UNKNOWN,
-            _ => (completed_sectors as f64 / total_sectors as f64 * COMPLETE).min(COMPLETE),
+            (Phase::Complete, _) => f64::from(COMPLETE_PERCENT),
+            (_, 0) => UNKNOWN_PERCENT,
+            _ => (completed_sectors as f64 * f64::from(COMPLETE_PERCENT) / total_sectors as f64)
+                .min(f64::from(COMPLETE_PERCENT)),
         };
         Self {
             phase: phase as u32,
@@ -227,7 +231,16 @@ impl RepairProgress {
             completed_sectors,
             total_sectors,
             percentage,
+            overall_percentage: UNKNOWN_PERCENT,
         }
+    }
+
+    /// Map a nested operation into its caller's estimated stage budget.
+    pub fn within(mut self, start: u32, end: u32) -> Self {
+        let percent = if self.overall_percentage >= 0.0 { self.overall_percentage } else { self.percentage };
+        self.overall_percentage = f64::from(start)
+            + f64::from(end - start) * percent.clamp(0.0, f64::from(COMPLETE_PERCENT)) / f64::from(COMPLETE_PERCENT);
+        self
     }
 }
 
@@ -237,8 +250,9 @@ impl std::fmt::Display for RepairProgress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "progress phase={} completed_sectors={} total_sectors={} sector_bytes={} percentage={}",
-            self.phase, self.completed_sectors, self.total_sectors, self.sector_bytes, self.percentage
+            "progress phase={} completed_sectors={} total_sectors={} sector_bytes={} percentage={} overall_percentage={}",
+            self.phase, self.completed_sectors, self.total_sectors, self.sector_bytes, self.percentage,
+            self.overall_percentage
         )
     }
 }
@@ -248,13 +262,18 @@ impl RepairProgress {
     pub fn parse_line(line: &str) -> Option<Self> {
         let mut fields = line.strip_prefix("progress ")?.split(' ');
         let mut field = |name: &str| fields.next()?.strip_prefix(name)?.strip_prefix('=');
-        Some(Self {
+        let mut progress = Self {
             phase: field("phase")?.parse().ok()?,
             completed_sectors: field("completed_sectors")?.parse().ok()?,
             total_sectors: field("total_sectors")?.parse().ok()?,
             sector_bytes: field("sector_bytes")?.parse().ok()?,
             percentage: field("percentage")?.parse().ok()?,
-        })
+            overall_percentage: UNKNOWN_PERCENT,
+        };
+        if let Some(value) = fields.next() {
+            progress.overall_percentage = value.strip_prefix("overall_percentage=")?.parse().ok()?;
+        }
+        Some(progress)
     }
 }
 
@@ -443,6 +462,10 @@ pub(crate) struct PlanInputs<'a> {
     pub(crate) native_log_authorized: bool,
 }
 
+// Bootstrap, records, families, allocation, indexes, families, security,
+// system metadata, candidate audit, final audit and journal settlement.
+const PLAN_PROGRESS_BOUNDS: &[u32] = &[0, 5, 20, 28, 38, 54, 60, 65, 70, 82, 94, 100];
+
 fn structural_repair_plan(
     source: &Path,
     progress: &mut dyn FnMut(RepairProgress),
@@ -458,7 +481,8 @@ fn structural_repair_plan(
         unresolved,
         native_log_authorized,
     } = inputs;
-    progress(RepairProgress::new(Phase::Planning, 0, 0));
+    let mut progress = crate::progress_display::ProgressStages::new(progress, PLAN_PROGRESS_BOUNDS);
+    progress.report(RepairProgress::new(Phase::Planning, 0, 0));
     let (boot, initial) = bootstrap_repairs(source).map_err(stage("bootstrapping structural repair"))?;
     // Only this primary plan receives the auxiliary allowance. Nested staging
     // plans remain file backed, so concurrent plans cannot multiply the budget.
@@ -478,7 +502,7 @@ fn structural_repair_plan(
         let pending = checker::inspect_recovery(projected()?, boot)
             .is_ok_and(|recovery| recovery.log == ntfs_rs::logfile::LogState::ReplayRequired);
         if pending && !frozen_preflight {
-            progress(RepairProgress::new(Phase::Replay, 0, 0));
+            progress.report(RepairProgress::new(Phase::Replay, 0, 0));
             let replay = plan_reader(projected, boot).map_err(stage("replaying the journal before repair"))?;
             for patch in replay.preparation.iter().chain(replay.patches.iter()).chain(replay.publication.iter()) {
                 replayed.push(patch?)?;
@@ -494,11 +518,13 @@ fn structural_repair_plan(
         family::mft_resident_bitmap_repairs(&mut volume, &mft, false, |patch| resident_bitmap.push(patch))?;
     }
     compose_plan(&mut patches, resident_bitmap)?;
-    record_repairs(source, boot, &mut patches, progress).map_err(stage("repairing MFT records"))?;
+    progress.next();
+    record_repairs(source, boot, &mut patches, &mut progress.callback()).map_err(stage("repairing MFT records"))?;
     dead_base_extension_repairs(source, boot, &mut patches)
         .map_err(stage("freeing empty extensions of absent bases"))?;
     reserved::ensure_bitmap(source, boot, &mut patches).map_err(stage("repairing the volume bitmap stream"))?;
-    family_repairs(source, boot, &mut patches, progress, false)
+    progress.next();
+    family_repairs(source, boot, &mut patches, &mut progress.callback(), false)
         .map_err(stage("repairing attribute families before directory repair"))?;
     reserved::canonical_streams(source, boot, &mut patches).map_err(stage("repairing reserved metadata streams"))?;
     let mount_work = {
@@ -512,16 +538,18 @@ fn structural_repair_plan(
     }
     let nt4_mount = mount_work & VOLUME_MOUNTED_ON_NT4 != 0 && !mount_work_applied;
     usn_deletion(source, boot, &mut patches).map_err(stage("processing change journal deletion"))?;
-    progress(RepairProgress::new(Phase::Allocation, 0, 0));
+    progress.next();
+    progress.report(RepairProgress::new(Phase::Allocation, 0, 0));
     let no_bad = checker::consistency::scratch_file()?;
     badclus_repairs(source, boot, &mut patches, bad.unwrap_or(&no_bad), options.rescan_bad_clusters)
         .map_err(stage("repairing bad-cluster metadata"))?;
     let mut truncated = checker::consistency::DiskInventory::new();
     let discarded = options.discard_crosslinked_data.then_some(&mut truncated);
-    crosslink_repairs(source, boot, &mut patches, unresolved, discarded, progress)
+    crosslink_repairs(source, boot, &mut patches, unresolved, discarded, &mut progress.callback())
         .map_err(stage("repairing cluster ownership"))?;
     reserved::restart_copies(source, boot, &mut patches).map_err(stage("repairing journal restart copies"))?;
-    progress(RepairProgress::new(Phase::Directories, 0, 0));
+    progress.next();
+    progress.report(RepairProgress::new(Phase::Directories, 0, 0));
     metadata::optional_attribute_repairs(source, boot, &mut patches)
         .map_err(stage("repairing optional and unrecognized attributes"))?;
     metadata::system_table_repairs(source, boot, &mut patches).map_err(stage("repairing system tables"))?;
@@ -530,23 +558,33 @@ fn structural_repair_plan(
         .map_err(stage("repairing namespace links"))?;
     metadata::file_repairs(source, boot, &mut patches)
         .map_err(stage("repairing file metadata before directory repair"))?;
-    directory_repairs_with_options(source, boot, &mut patches, options.index_audit, changed_names, progress)
-        .map_err(stage("repairing directory indexes"))?;
+    directory_repairs_with_options(
+        source,
+        boot,
+        &mut patches,
+        options.index_audit,
+        changed_names,
+        &mut progress.callback(),
+    )
+    .map_err(stage("repairing directory indexes"))?;
     if options.discard_crosslinked_data {
         models::summaries::refresh_truncated_streams(source, boot, &mut patches, truncated.finish()?)?;
     }
     // Index rebuilding can move attributes between physical members. Restore
     // list membership before resolving families for their final link counts.
-    family_repairs(source, boot, &mut patches, progress, true)
+    progress.next();
+    family_repairs(source, boot, &mut patches, &mut progress.callback(), true)
         .map_err(stage("repairing attribute families after directory repair"))?;
     metadata::file_repairs(source, boot, &mut patches)
         .map_err(stage("repairing file metadata after directory repair"))?;
-    progress(RepairProgress::new(Phase::Security, 0, 0));
+    progress.next();
+    progress.report(RepairProgress::new(Phase::Security, 0, 0));
     security_repairs(source, boot, &mut patches).map_err(stage("repairing security metadata"))?;
     if options.cleanup_security {
         metadata::security_cleanup(source, boot, &mut patches).map_err(stage("compacting security metadata"))?;
     }
-    progress(RepairProgress::new(Phase::MetadataIndexes, 0, 0));
+    progress.next();
+    progress.report(RepairProgress::new(Phase::MetadataIndexes, 0, 0));
     metadata::reparse_repairs(source, boot, &mut patches).map_err(stage("repairing reparse metadata"))?;
     semantic::object_id_repairs(source, boot, &mut patches, options.index_audit.index_check)
         .map_err(stage("repairing object-ID metadata"))?;
@@ -562,7 +600,8 @@ fn structural_repair_plan(
         family::mft_bitmap_padding_repairs(&mut volume, &mft, |patch| padding.push(patch))?;
     }
     compose_plan(&mut patches, padding)?;
-    progress(RepairProgress::new(Phase::Audit, 0, 0));
+    progress.next();
+    progress.report(RepairProgress::new(Phase::Audit, 0, 0));
     let reader = || -> io::Result<_> { Ok(PlannedImage::open(source, &patches)?) };
     let mut volume = Volume::new(reader()?, boot)?;
     let zero = checker::consistency::mft_image(&mut volume)?;
@@ -622,7 +661,7 @@ fn structural_repair_plan(
         |_| Ok(()),
         options.index_audit,
         patches.index_cache_bytes,
-        progress,
+        &mut progress.callback(),
     )?;
     if !audit.complete
         || audit.errors
@@ -668,6 +707,7 @@ fn structural_repair_plan(
     models::summaries::refresh_index_summaries(source, boot, &mut patches, &audit)
         .map_err(stage("refreshing cached directory entry metadata"))?;
     let proposed = PlannedImage::open(source, &patches)?;
+    progress.next();
     let final_audit = checker::consistency::audit_reader_with_progress(
         proposed,
         boot,
@@ -675,7 +715,7 @@ fn structural_repair_plan(
         |_| Ok(()),
         options.index_audit,
         patches.index_cache_bytes,
-        progress,
+        &mut progress.callback(),
     )?;
     if !final_audit.passed()
         || final_audit.findings.iter().any(|finding| finding.code == checker::consistency::STALE_DIRECTORY_ENTRY)
@@ -688,10 +728,14 @@ fn structural_repair_plan(
         }
     }
     // Preflight only assesses feasibility; the offline repair settles the log.
+    progress.next();
     if native_log_authorized || frozen_preflight {
+        progress.report(RepairProgress::new(Phase::Complete, 0, 0));
         return Ok(patches);
     }
-    settle_native_log(source, boot, patches, false, progress)
+    let patches = settle_native_log(source, boot, patches, false, &mut progress.callback())?;
+    progress.report(RepairProgress::new(Phase::Complete, 0, 0));
+    Ok(patches)
 }
 
 /// Confirm that recovery has no pending preparation, redo or publication writes.

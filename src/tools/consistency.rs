@@ -1480,6 +1480,8 @@ pub fn audit_with_progress(
 
 /// Records between two progress reports of a scan over the MFT.
 const PROGRESS_RECORD_INTERVAL: u64 = 256;
+// MFT, families, names, security, allocation, indexes, system metadata, mirrors.
+const AUDIT_PROGRESS_BOUNDS: &[u32] = &[0, 35, 45, 50, 60, 70, 90, 98, 100];
 
 /// Report a scan's position at record `number` of `slots`, in the sector
 /// units every phase uses.
@@ -1490,7 +1492,7 @@ pub(crate) fn scan_progress(
     number: u64,
     slots: u64,
 ) {
-    if number % PROGRESS_RECORD_INTERVAL == 0 {
+    if number == slots || number % PROGRESS_RECORD_INTERVAL == 0 {
         let sectors = |records: u64| records * u64::from(boot.record_bytes) / u64::from(boot.bytes_per_sector);
         progress(RepairProgress::new(phase, sectors(number), sectors(slots)));
     }
@@ -1699,6 +1701,7 @@ pub(crate) fn audit_reader_with_progress(
     index_cache_bytes: u64,
     progress: &mut dyn FnMut(RepairProgress),
 ) -> io::Result<Audit> {
+    let mut progress = crate::progress_display::ProgressStages::new(progress, AUDIT_PROGRESS_BOUNDS);
     let mut volume = Volume::new(&mut source, boot)?;
     let zero = mft_image(&mut volume)?;
     let mft = MftRecord::from_decoded(&zero)?;
@@ -1771,7 +1774,7 @@ pub(crate) fn audit_reader_with_progress(
     let mut security_references = DiskInventory::new();
     let clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
     for number in 0..slots {
-        scan_progress(progress, Phase::ScanMft, boot, number, slots);
+        scan_progress(&mut progress.callback(), Phase::ScanMft, boot, number, slots);
         let raw = &mut buffers.raw;
         volume.read_mft_record(&mft, number, raw)?;
         if !mft_bit(&mut volume, bitmap, &mut mft_bits, slots, number)? {
@@ -1976,6 +1979,9 @@ pub(crate) fn audit_reader_with_progress(
         let has_attribute_list = has_list;
         records.insert(number, Record { reference, base, directory, names, has_attribute_list, canonical: None })?;
     }
+    scan_progress(&mut progress.callback(), Phase::ScanMft, boot, slots, slots);
+    progress.next();
+    progress.report(RepairProgress::new(Phase::Families, 0, 0));
     let (mut directory_lists_in_base, mut validated_extensions) =
         audit_attribute_lists(&mut volume, &mft, &records, &mut buffers.raw, &mut buffers.extension, &mut out)?;
 
@@ -2068,8 +2074,10 @@ pub(crate) fn audit_reader_with_progress(
     };
     let upcase = upcase_ready.then_some(upcase_bytes.as_slice());
 
+    progress.next();
+    scan_progress(&mut progress.callback(), Phase::Directories, boot, 0, slots);
     for number in system_record::RESERVED..slots {
-        scan_progress(progress, Phase::Directories, boot, number, slots);
+        scan_progress(&mut progress.callback(), Phase::Directories, boot, number, slots);
         let Some(mut record) = records.get(&number)? else {
             continue;
         };
@@ -2088,14 +2096,22 @@ pub(crate) fn audit_reader_with_progress(
         records.insert(number, record)?;
     }
 
+    scan_progress(&mut progress.callback(), Phase::Directories, boot, slots, slots);
+    progress.next();
+    progress.report(RepairProgress::new(Phase::Security, 0, 0));
     let mut security_references = security_references.finish()?;
     audit_security_inventory(&mut volume, &mft, &mut security_references, &mut buffers, &mut out)?;
+    progress.next();
+    progress.report(RepairProgress::new(Phase::Allocation, 0, 0));
     audit_allocation(&mut volume, &mft, extents, clusters, &mut candidate, &mut out)?;
 
+    progress.next();
+    scan_progress(&mut progress.callback(), Phase::Directories, boot, 0, slots);
     let mut links = DiskInventory::new();
     let mut entries = index_check::Entries::new()?;
     for item in records.iter() {
         let (number, metadata) = item?;
+        scan_progress(&mut progress.callback(), Phase::Directories, boot, number, slots);
         if metadata.base != 0 || !metadata.directory {
             continue;
         }
@@ -2123,11 +2139,14 @@ pub(crate) fn audit_reader_with_progress(
             out.index_needs_repair(number)?;
         }
     }
+    scan_progress(&mut progress.callback(), Phase::Directories, boot, slots, slots);
     entries.finish(&records, &mut links, &mut out, options, index_cache_bytes)?;
     let mut children = audit_links(&records, links, &mut out)?;
     audit_directory_cycles(&records, &mut children, &mut out, options)?;
     audit_reachability(&records, &mut children, slots, &mut out)?;
+    progress.next();
     if out.complete {
+        progress.report(RepairProgress::new(Phase::MetadataIndexes, 0, 0));
         recovery::audit_system_metadata_with_index_check(
             &mut volume,
             &mft,
@@ -2137,12 +2156,15 @@ pub(crate) fn audit_reader_with_progress(
         )?;
     }
     drop(volume);
+    progress.next();
+    progress.report(RepairProgress::new(Phase::Audit, 0, 0));
     audit_mirrors(&mut source, boot, &mft, slots, &mut out)?;
     if let Some(error) = out.worklist_error.take().or_else(|| out.report_error.take()) {
         return Err(error);
     }
     let report = out.report_file.as_ref().ok_or_else(|| io::Error::other("missing audit report"))?;
     out.findings = Findings::open(report, out.finding_count)?;
+    progress.report(RepairProgress::new(Phase::Complete, 0, 0));
     Ok(out)
 }
 

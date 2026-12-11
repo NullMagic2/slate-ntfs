@@ -35,6 +35,8 @@ VOLUME_INFORMATION_ATTRIBUTE = 0x70
 VOLUME_FLAGS_OFFSET = 10
 FLAGS_BYTES = 2
 DIRTY_FLAG = 1
+FILE_RECORD_LSN_OFFSET = 8
+LSN_BYTES = 8
 SID_MAP = guest.SID_MAP
 
 CONTROLLER = r'''#!/bin/sh
@@ -68,6 +70,8 @@ case "$mode" in
     prepare)
         mount -i -t ntfsrs -o "rw,compatibility=linux,sidmap=@SID_MAP@" "$device" "$root"
         printf 'retained B24 file contents\n' > "$root/witness.txt"
+        printf 'AAAAA' > "$root/winner.bin"
+        printf 'BBBBB' > "$root/loser.bin"
         mkdir -p "$root/bin" "$root/sbin" "$root/dev" "$root/proc" "$root/sys" "$root/run"
         cp /bin/busybox "$root/bin/busybox"
         cp /etc/b24-root-init "$root/sbin/init"
@@ -150,6 +154,58 @@ case "$mode" in
         /sbin/mount.ntfsrs "$device" "$root" -o "ro,sidmap=@SID_MAP@"
         test "$(cat "$root/witness.txt")" = 'retained B24 file contents'
         umount "$root"
+        ;;
+    quick-queued)
+        "$checker" --spotfix-status "$device" | grep 'metadata_requests=1'
+        result=0
+        "$checker" --repair-storage "$storage" --quick-check "$device" >/run/queue.out 2>/run/queue.err || result=$?
+        cat /run/queue.out /run/queue.err
+        test "$result" -eq 1
+        grep -q 'spotfix_allocate' /run/queue.out
+        if grep -Eq 'scanning file records|cross-checking the volume' /run/queue.err; then exit 1; fi
+        "$checker" --spotfix-status "$device" | grep 'native_log_stored_pending=0'
+        "$checker" --schedule-status "$uuid" | grep 'state=not-scheduled'
+        ;;
+    quick|quick-check|quick-repair|quick-pending)
+        before=$(sha256sum "$device")
+        "$checker" --quick --check "$device" >/run/quick-check.out 2>/run/quick-check.err
+        grep -q 'index_check=quick' /run/quick-check.out
+        grep -q 'scanning file records' /run/quick-check.err
+        test "$(sha256sum "$device")" = "$before"
+        "$checker" --recovery-status "$device" | grep '^dirty=1$'
+        operation=--$mode
+        if [ "$mode" = quick-pending ]; then
+            operation=--quick
+            "$checker" --recovery-status "$device" | grep '^log_state=replay-required$'
+        fi
+        if [ "$mode" = quick-pending ]; then
+            if SLATE_NTFS_TEST_REPAIR_STOP_AFTER_SYNC=5 "$checker" "$operation" "$device"; then exit 1; fi
+            test -n "$(find /var/lib/slate-ntfs/fsck -name '*.journal' -print)"
+        fi
+        result=0
+        if [ "$mode" = quick-check ]; then
+            "$checker" --repair-storage "$storage" "$operation" "$device" >/run/quick-repair.out 2>/run/quick-repair.err || result=$?
+        else
+            "$checker" "$operation" "$device" >/run/quick-repair.out 2>/run/quick-repair.err || result=$?
+        fi
+        cat /run/quick-repair.out /run/quick-repair.err
+        if grep -Eq 'scanning file records|checking attribute lists|cross-checking the volume' /run/quick-repair.err; then exit 1; fi
+        "$checker" --schedule-status "$uuid" | grep 'state=not-scheduled'
+        if [ "$mode" != quick-pending ]; then
+            test "$result" -eq 4
+            test "$(sha256sum "$device")" = "$before"
+            "$checker" --recovery-status "$device" | grep '^dirty=1$'
+        else
+            test "$result" -eq 1
+            "$checker" --recovery-status "$device" | grep '^dirty=0$'
+            "$checker" --quick-repair "$device" | grep 'no logged repairs needed'
+            "$checker" --check "$device"
+            /sbin/mount.ntfsrs "$device" "$root" -o "ro,sidmap=@SID_MAP@"
+            test "$(cat "$root/witness.txt")" = 'retained B24 file contents'
+            test "$(cat "$root/winner.bin")" = 'A111A'
+            test "$(cat "$root/loser.bin")" = 'BBBBB'
+            umount "$root"
+        fi
         ;;
     direct-special)
         if "$checker" --repair-log-size=8M --repair-storage "$storage" --repair "$device"; then exit 1; else test "$?" -eq 1; fi
@@ -268,6 +324,24 @@ def uuid(path):
 def file_digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def allocation_bits(path, clusters):
+    volume = Image(path)
+    bitmap_record = 6
+    data_attribute = 0x80
+    bits_per_byte = 8
+    try:
+        record = volume.get(bitmap_record)
+        runs = volume.runs(record, volume.attribute(record, data_attribute))
+        bits = []
+        for cluster in clusters:
+            offset, bit = divmod(cluster, bits_per_byte)
+            volume.file.seek(volume.physical(runs, offset))
+            bits.append(bool(volume.file.read(1)[0] & (1 << bit)))
+        return bits
+    finally:
+        volume.file.close()
 
 
 def mark_dirty(image):
@@ -430,6 +504,7 @@ def main():
     for name in ['kernel', 'module', 'checker', 'fsck', 'formatter', 'output']:
         parser.add_argument('--' + name, type=Path, required=True)
     cases = ['prepare', 'schedule', 'interrupt', 'resume', 'cancel', 'duplicate', 'busy-policy', 'fsck-entry', 'ordinary-repair',
+             'quick', 'quick-check', 'quick-repair', 'quick-pending', 'quick-queued',
              'duplicate-storage', 'root-schedule', 'root-interrupt', 'root-resume', 'root-cleanup',
              'direct-special', 'special-busy', 'index-schedule', 'intent-tamper', 'index-interrupt', 'stage-tamper', 'index-resume',
              'resize-schedule', 'resize-interrupt', 'resize-resume', 'surface-schedule', 'surface-interrupt',
@@ -457,8 +532,33 @@ def main():
                  'busy-policy', 'fsck-entry', 'duplicate-storage',
                  'root-schedule', 'root-interrupt', 'root-resume', 'root-cleanup']
     for mode in options.cases or default_cases:
-        if mode in ['schedule', 'fsck-entry', 'root-schedule', 'index-schedule', 'ordinary-repair']:
+        if mode in ['schedule', 'fsck-entry', 'root-schedule', 'index-schedule', 'ordinary-repair',
+                    'quick', 'quick-check', 'quick-repair', 'quick-pending']:
             mark_dirty(data)
+        if mode == 'quick-queued':
+            controls = Path(os.environ['SLATE_SPOTFIX_ALLOCATION_CONTROLS'])
+            shutil.copyfile(controls / 'controls/partial.img', data)
+            mark_dirty(data)
+            volume_uuid = uuid(data)
+            case = json.loads((controls / 'controls.json').read_text())['cases']['partial']
+            assert case['clusters'] == 1 and case['missing_lcns'] == [case['lcn'], case['lcn'] + 1]
+            assert allocation_bits(data, case['missing_lcns']) == [False, False]
+        if mode == 'quick-pending':
+            sys.path.insert(0, str(REPO / 'src/tests/recovery'))
+            from test_native_replay import fixture
+            history = fixture(data)
+            winner, _ = history['metadata']
+            number, _ = winner
+            volume = Image(data)
+            try:
+                # The independent history starts before this committed redo;
+                # the native writer's former LSN must not suppress it.
+                record = volume.get(number)
+                put(record, FILE_RECORD_LSN_OFFSET, 0, LSN_BYTES)
+                volume.save(number, record)
+            finally:
+                volume.file.close()
+            shutil.copyfile(data, options.output / 'pending-before-repair.img')
         output = options.output / mode
         output.mkdir()
         args = SimpleNamespace(**vars(options))
@@ -477,6 +577,13 @@ def main():
         unchanged = mode in ['intent-tamper', 'stage-tamper', 'completed-tamper', 'unsupported']
         before = file_digest(data) if unchanged else None
         boot(args, initrd, data, storage, dummy=dummy if mode in ['resume', 'index-resume', 'surface-resume', 'reassess-resume', 'root-resume'] else None, duplicate=duplicate)
+        if mode == 'quick-queued':
+            assert allocation_bits(data, case['missing_lcns']) == [True, False]
+        if mode == 'quick-pending':
+            text = (output / 'boot.log').read_text(errors='replace')
+            percentages = [int(value) for value in re.findall(r'overall \(estimated\) (\d+)%', text)]
+            assert percentages and percentages[-1] == 100, output
+            assert percentages == sorted(percentages), percentages
         if unchanged:
             assert file_digest(data) == before, f'{mode} changed the NTFS source'
         results.append(dict(case=mode, passed=True, log=str(output / 'boot.log')))

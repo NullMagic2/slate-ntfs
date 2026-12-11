@@ -22,6 +22,7 @@ pub const SERIAL_ENV: &str = "SLATE_NTFS_SCHEDULED_SERIAL";
 pub const LENGTH_ENV: &str = "SLATE_NTFS_SCHEDULED_BYTES";
 const LEGACY_RECORD_VERSION: &str = "SLATE_BOOT_REPAIR_1";
 const RECORD_VERSION: &str = "SLATE_BOOT_REPAIR_2";
+const QUICK_RECORD_VERSION: &str = "SLATE_BOOT_REPAIR_4";
 const CLEANUP_RECORD_VERSION: &str = "SLATE_BOOT_REPAIR_3";
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
@@ -59,6 +60,7 @@ impl SurfaceIntent {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Intent {
+    pub targeted: bool,
     pub surface: SurfaceIntent,
     pub audit: AuditOptions,
     pub log_bytes: Option<u64>,
@@ -67,6 +69,9 @@ pub struct Intent {
 
 impl Intent {
     pub fn validate(self) -> io::Result<()> {
+        if self.targeted && (Self { targeted: false, ..self }) != Self::default() {
+            return Err(reject("targeted repair cannot include full-scan or maintenance options"));
+        }
         if self.surface != SurfaceIntent::None
             && (AuditOptions { skip_directory_cycles: false, ..self.audit }) != AuditOptions::default()
         {
@@ -84,6 +89,9 @@ impl Intent {
     }
 
     fn stages(self) -> Vec<&'static str> {
+        if self.targeted {
+            return vec!["quick", "complete"];
+        }
         let mut stages = Vec::new();
         if self.surface != SurfaceIntent::None {
             stages.push("surface");
@@ -101,15 +109,9 @@ pub(crate) fn index_arguments(command: &mut Command, options: AuditOptions, oper
     if options.skip_directory_cycles {
         command.arg("--skip-cycles");
     }
-    let operation = match (options.index_check, operation) {
-        (IndexCheck::Quick, "--check") => "--quick-check",
-        (IndexCheck::Quick, "--repair") => "--quick-repair",
-        (IndexCheck::Quick, _) => {
-            command.arg("--quick");
-            operation
-        }
-        _ => operation,
-    };
+    if options.index_check == IndexCheck::Quick {
+        command.arg("--quick");
+    }
     let passes = match options.index_cache_passes {
         IndexCachePasses::Auto => "auto".to_owned(),
         IndexCachePasses::Streaming => "0".to_owned(),
@@ -167,6 +169,8 @@ impl Job {
         }
         let version = if self.legacy {
             LEGACY_RECORD_VERSION
+        } else if self.intent.targeted {
+            QUICK_RECORD_VERSION
         } else if self.intent.cleanup_security {
             CLEANUP_RECORD_VERSION
         } else {
@@ -183,7 +187,7 @@ impl Job {
             hexadecimal(path_text(&self.storage_directory)?.as_bytes()),
             self.job_id,
         );
-        if !self.legacy {
+        if !self.legacy && !self.intent.targeted {
             let surface = self.intent.surface.name();
             record.push_str(&format!(
                 "{surface}\n{}\n{}\n",
@@ -210,7 +214,7 @@ impl Job {
             .and_then(AuditOptions::from_index_policy_word)
             .ok_or_else(|| reject("invalid scheduled index policy"))?;
         let bytes = log_bytes.parse::<u64>().map_err(io::Error::other)?;
-        Ok(Intent { surface, audit, log_bytes: (bytes != 0).then_some(bytes), cleanup_security })
+        Ok(Intent { targeted: false, surface, audit, log_bytes: (bytes != 0).then_some(bytes), cleanup_security })
     }
 
     fn decode(text: &str) -> io::Result<Self> {
@@ -221,11 +225,14 @@ impl Job {
             return Err(reject("invalid scheduled-repair record"));
         };
         let legacy = *version == LEGACY_RECORD_VERSION;
-        if (!legacy && !matches!(*version, RECORD_VERSION | CLEANUP_RECORD_VERSION)) || !valid_uuid(uuid) {
+        if (!legacy && !matches!(*version, RECORD_VERSION | CLEANUP_RECORD_VERSION | QUICK_RECORD_VERSION))
+            || !valid_uuid(uuid)
+        {
             return Err(reject("invalid scheduled-repair record"));
         }
         let intent = match (legacy, options) {
             (true, []) => Intent::default(),
+            (false, []) if *version == QUICK_RECORD_VERSION => Intent { targeted: true, ..Intent::default() },
             (false, [surface, policy, log_bytes]) if *version == RECORD_VERSION => {
                 Self::decode_intent(surface, policy, log_bytes, false)?
             }
@@ -543,6 +550,12 @@ pub fn schedule(device: &Path, storage: Option<&Path>, intent: Intent) -> io::Re
             "volume already has a scheduled repair; use --schedule-status or --cancel-scheduled-repair",
         ));
     }
+    if intent.targeted {
+        use crate::recovery_journal::{pending, JournalKind};
+        if pending(device, JournalKind::Repair)?.is_some() || pending(device, JournalKind::Replay)?.is_some() {
+            return Err(reject("resume the existing device journal before scheduling quick repair"));
+        }
+    }
     let directory = storage.unwrap_or(Path::new(DEFAULT_STORAGE));
     let existing = directory
         .ancestors()
@@ -621,7 +634,7 @@ pub fn status(device: &Path) -> io::Result<()> {
     let uuid = identifier(device)?;
     match load(&uuid)? {
         Some(job) => println!(
-            "volume={} state={} storage={} surface={} index_policy={} log_size_bytes={} security_cleanup={}",
+            "volume={} state={} storage={} surface={} index_policy={} log_size_bytes={} security_cleanup={} targeted={}",
             job.uuid,
             phase(&job, None)?.trim().replace('\n', " "),
             job.storage_directory.display(),
@@ -635,6 +648,7 @@ pub fn status(device: &Path) -> io::Result<()> {
                 .map(|request| request.to_string())
                 .unwrap_or_else(|| "unchanged".to_owned()),
             u8::from(job.intent.cleanup_security),
+            u8::from(job.intent.targeted),
         ),
         None => println!("volume={uuid} state=not-scheduled"),
     }
@@ -707,6 +721,7 @@ fn validate_pending_stage(directory: &Path, step: &str) -> io::Result<()> {
                 let path = entry.path();
                 let relative = path.strip_prefix(root).map_err(io::Error::other)?;
                 let allowed = match step {
+                    "quick" => relative.starts_with("fsck"),
                     "surface" => relative == Path::new("surface.journal"),
                     "repair" => relative.starts_with("fsck") || relative.starts_with("replay"),
                     "resize" => relative == Path::new("log-size.journal"),
@@ -756,6 +771,9 @@ fn command(job: &Job, directory: &Path) -> Command {
 fn step_command(job: &Job, directory: &Path, step: &str) -> io::Result<Command> {
     let mut command = command(job, directory);
     match step {
+        "quick" => {
+            command.arg("--quick-repair").arg(job.device());
+        }
         "surface" => {
             let journal = directory.join("surface.journal");
             if job.intent.audit.skip_directory_cycles {
@@ -843,6 +861,19 @@ pub fn run(device: &Path, mounted_storage: Option<&Path>) -> io::Result<i32> {
     validate_pending_stage(&directory, step.trim())?;
     publish(&directory.join("state"), "running\n")?;
     let mut repaired = start != 0;
+    let weight = |stage: &str| -> u32 {
+        const SURFACE_WEIGHT: u32 = 8;
+        const REPAIR_WEIGHT: u32 = 4;
+        const MAINTENANCE_WEIGHT: u32 = 1;
+        match stage {
+            "surface" => SURFACE_WEIGHT,
+            "repair" | "quick" => REPAIR_WEIGHT,
+            "resize" | "verify" => MAINTENANCE_WEIGHT,
+            _ => 0,
+        }
+    };
+    let total_weight: u32 = stages.iter().map(|stage| weight(stage)).sum();
+    let mut completed_weight: u32 = stages[..start].iter().map(|stage| weight(stage)).sum();
     for (index, step) in stages.iter().enumerate().skip(start) {
         if *step == "complete" {
             break;
@@ -850,7 +881,9 @@ pub fn run(device: &Path, mounted_storage: Option<&Path>) -> io::Result<i32> {
         println!("scheduled_stage={step} volume={uuid}");
         {
             let mut command = step_command(&job, &directory, step)?;
-            let code = match progress_display::run(&mut command) {
+            let begin = completed_weight * recovery_io::COMPLETE_PERCENT / total_weight;
+            let end = (completed_weight + weight(step)) * recovery_io::COMPLETE_PERCENT / total_weight;
+            let code = match progress_display::run_range(&mut command, begin, end) {
                 Ok(status) => status.code().unwrap_or(FSCK_FAILED),
                 Err(error) => {
                     publish(&directory.join("state"), &format!("failed\nexit={FSCK_FAILED}\n"))?;
@@ -859,6 +892,9 @@ pub fn run(device: &Path, mounted_storage: Option<&Path>) -> io::Result<i32> {
             };
             if !matches!(code, 0 | FSCK_REPAIRED) {
                 publish(&directory.join("state"), &format!("failed\nexit={code}\n"))?;
+                if *step == "quick" && code == FSCK_UNRESOLVED && !unfinished_journal(&directory)? {
+                    retire_configuration(&job, mounted_storage)?;
+                }
                 return Ok(if code == FSCK_UNRESOLVED || code >= crate::cancellation::SIGNAL_EXIT_BASE {
                     code
                 } else {
@@ -866,6 +902,7 @@ pub fn run(device: &Path, mounted_storage: Option<&Path>) -> io::Result<i32> {
                 });
             }
             repaired |= code == FSCK_REPAIRED || matches!(*step, "surface" | "resize");
+            completed_weight += weight(step);
         }
         if std::env::var("SLATE_NTFS_TEST_SCHEDULE_STOP_AFTER_STAGE").ok().as_deref() == Some(*step) {
             publish(&directory.join("state"), &format!("failed\nexit={FSCK_FAILED}\n"))?;
@@ -879,12 +916,14 @@ pub fn run(device: &Path, mounted_storage: Option<&Path>) -> io::Result<i32> {
     }
     publish(&directory.join("state"), "complete\n")?;
     retire_configuration(&job, mounted_storage)?;
+    progress_display::complete();
     println!("scheduled_repair_complete={uuid} preimages_retained=1");
     Ok(if repaired { FSCK_REPAIRED } else { 0 })
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Operation {
+    Quick,
     Repair { audit: AuditOptions, cleanup_security: bool },
     Replay,
     Surface(bool, AuditOptions),
@@ -893,6 +932,9 @@ pub(crate) enum Operation {
 }
 
 fn operation_matches(intent: Intent, step: &str, operation: Operation) -> bool {
+    if intent.targeted || step == "quick" {
+        return intent.targeted && step == "quick" && matches!(operation, Operation::Quick);
+    }
     match (step, operation) {
         ("repair", Operation::Repair { audit, cleanup_security }) => {
             audit == intent.audit && cleanup_security == intent.cleanup_security
@@ -939,7 +981,7 @@ pub(crate) fn authorize_operation(operation: Operation, journal: &Path) -> io::R
         ("surface", _) => relative == Path::new("surface.journal"),
         ("resize", _) => relative == Path::new("log-size.journal"),
         ("repair", Operation::Replay) => relative.parent() == Some(Path::new("replay")),
-        ("repair", _) => relative.parent() == Some(Path::new("fsck")),
+        ("quick", Operation::Quick) | ("repair", _) => relative.parent() == Some(Path::new("fsck")),
         _ => false,
     };
     let allowed = expected_path && operation_matches(job.intent, step.trim(), operation);

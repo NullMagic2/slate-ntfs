@@ -1,31 +1,57 @@
 //! Module: slate_ntfs_tools::progress_display
 //! Purpose: Show the progress a repair backend reports to a person.
 //! Created: 2026-10-04
-//! Architecture: Consumes the `RepairProgress` lines ntfs-chkdsk writes with --progress.
-//! A terminal gets one redrawn bar; any other output gets occasional plain lines.
+//! Architecture: Shared stage budgets carry estimated overall progress through
+//! nested checker processes. Terminals redraw a bar; logs show each percentage.
 
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 
-use crate::recovery_io::{Phase, RepairProgress};
+use crate::recovery_io::{Phase, RepairProgress, COMPLETE_PERCENT as FULL_PERCENT};
 
 /// Cells in the drawn bar.
 const BAR_CELLS: usize = 30;
-/// Percentage points between two lines on an output that is not a terminal.
-const PLAIN_STEP_PERCENT: u32 = 25;
-const FULL_PERCENT: u32 = 100;
+const DELEGATED_PROGRESS_ENV: &str = "SLATE_NTFS_DELEGATED_PROGRESS";
 /// Return to the line start and erase it.
 const ERASE_LINE: &str = "\r\x1b[K";
 
 /// What is currently shown: the phase and its whole percentage, if known.
-type Shown = (Phase, Option<u32>);
+type Shown = (Phase, Option<u32>, Option<u32>);
+
+/// Explicit stage budgets are estimates of work, independent of elapsed time.
+pub(crate) struct ProgressStages<'a> {
+    sink: &'a mut dyn FnMut(RepairProgress),
+    bounds: &'static [u32],
+    stage: usize,
+}
+
+impl<'a> ProgressStages<'a> {
+    pub(crate) fn new(sink: &'a mut dyn FnMut(RepairProgress), bounds: &'static [u32]) -> Self {
+        debug_assert!(bounds.len() > 1 && bounds.windows(2).all(|pair| pair[0] <= pair[1]));
+        Self { sink, bounds, stage: 0 }
+    }
+
+    pub(crate) fn next(&mut self) {
+        self.stage += 1;
+        debug_assert!(self.stage + 1 < self.bounds.len());
+    }
+
+    pub(crate) fn report(&mut self, value: RepairProgress) {
+        (self.sink)(value.within(self.bounds[self.stage], self.bounds[self.stage + 1]));
+    }
+
+    pub(crate) fn callback(&mut self) -> impl FnMut(RepairProgress) + '_ + use<'_, 'a> {
+        |value| self.report(value)
+    }
+}
 
 pub struct ProgressDisplay<W: Write> {
     out: W,
     live: bool,
     shown: Option<Shown>,
     drawn: bool,
+    overall: Option<u32>,
 }
 
 /// The bar for a whole percentage, or a blank one while the total is unknown.
@@ -38,7 +64,7 @@ pub fn bar(percent: Option<u32>) -> String {
 impl<W: Write> ProgressDisplay<W> {
     /// `live` selects the redrawn bar; without it only plain lines are written.
     pub fn new(out: W, live: bool) -> Self {
-        Self { out, live, shown: None, drawn: false }
+        Self { out, live, shown: None, drawn: false, overall: None }
     }
 
     /// Show one report. Reports that would draw the same thing are skipped.
@@ -46,25 +72,39 @@ impl<W: Write> ProgressDisplay<W> {
         let Some(phase) = Phase::from_code(progress.phase) else {
             return Ok(());
         };
-        if phase == Phase::Complete {
+        let overall =
+            (progress.overall_percentage >= 0.0).then_some((progress.overall_percentage as u32).min(FULL_PERCENT));
+        self.overall = self.overall.max(overall);
+        if phase == Phase::Complete && overall.is_none() {
             self.shown = None;
             return self.clear();
         }
         let percent = (progress.percentage >= 0.0).then_some(progress.percentage as u32);
-        let now = (phase, percent);
+        let now = (phase, percent, self.overall);
         if self.shown == Some(now) {
             return Ok(());
         }
         if self.live {
-            write!(self.out, "{ERASE_LINE}{}  {}", bar(percent), phase.label())?;
+            let value = self.overall.or(percent);
+            write!(self.out, "{ERASE_LINE}{}  ", bar(value))?;
+            if self.overall.is_some() {
+                write!(self.out, "overall (estimated) — ")?;
+            }
+            write!(self.out, "{}", phase.label())?;
+            if self.overall.is_some() {
+                if let Some(percent) = percent {
+                    write!(self.out, ": {percent}%")?;
+                }
+            }
             self.drawn = true;
         } else {
-            let step = |shown: Shown| (shown.0, shown.1.map(|percent| percent / PLAIN_STEP_PERCENT));
-            if self.shown.map(step) != Some(step(now)) {
-                match percent {
-                    Some(percent) => writeln!(self.out, "  {}: {percent}%", phase.label())?,
-                    None => writeln!(self.out, "  {}", phase.label())?,
-                }
+            write!(self.out, "  ")?;
+            if let Some(overall) = self.overall {
+                write!(self.out, "overall (estimated) {overall}% — ")?;
+            }
+            match percent {
+                Some(percent) => writeln!(self.out, "{}: {percent}%", phase.label())?,
+                None => writeln!(self.out, "{}", phase.label())?,
             }
         }
         self.shown = Some(now);
@@ -103,7 +143,24 @@ pub fn run(command: &mut Command) -> io::Result<ExitStatus> {
 
 /// Inspect machine-readable result lines while forwarding output and handling cancellation.
 pub(crate) fn run_observing(command: &mut Command, mut observe: impl FnMut(&str) + Send) -> io::Result<ExitStatus> {
-    let mut child = crate::cancellation::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    run_range_observing(command, 0, FULL_PERCENT, &mut observe)
+}
+
+pub(crate) fn run_range(command: &mut Command, start: u32, end: u32) -> io::Result<ExitStatus> {
+    run_range_observing(command, start, end, |_| {})
+}
+
+/// Intermediate workers forward progress; only the outermost process renders it.
+pub(crate) fn run_range_observing(
+    command: &mut Command,
+    start: u32,
+    end: u32,
+    mut observe: impl FnMut(&str) + Send,
+) -> io::Result<ExitStatus> {
+    let delegated = std::env::var_os(DELEGATED_PROGRESS_ENV).is_some();
+    let mut child = crate::cancellation::spawn(
+        command.env(DELEGATED_PROGRESS_ENV, "1").stdout(Stdio::piped()).stderr(Stdio::piped()),
+    )?;
     let missing = || io::Error::other("backend output is not piped");
     let output = child.stdout.take().ok_or_else(missing)?;
     let reports = child.stderr.take().ok_or_else(missing)?;
@@ -127,7 +184,14 @@ pub(crate) fn run_observing(command: &mut Command, mut observe: impl FnMut(&str)
                 let line = line?;
                 let _output = crate::cancellation::output_guard();
                 match RepairProgress::parse_line(&line) {
-                    Some(progress) => locked()?.update(progress)?,
+                    Some(progress) => {
+                        let progress = progress.within(start, end);
+                        if delegated {
+                            eprintln!("{progress}");
+                        } else {
+                            locked()?.update(progress)?;
+                        }
+                    }
                     None => locked()?.message(&line)?,
                 }
             }
@@ -143,8 +207,28 @@ pub(crate) fn run_observing(command: &mut Command, mut observe: impl FnMut(&str)
         reported??;
         Ok(status)
     });
+    if status.as_ref().is_ok_and(|status| matches!(status.code(), Some(0 | 1))) {
+        let progress = RepairProgress::new(Phase::Complete, 0, 0).within(start, end);
+        if delegated {
+            eprintln!("{progress}");
+        } else {
+            locked()?.update(progress)?;
+        }
+    }
     locked()?.clear()?;
     status
+}
+
+/// A successful workflow closes its budget only after its final verification.
+pub(crate) fn complete() {
+    let progress = RepairProgress::new(Phase::Complete, 0, 0).within(0, FULL_PERCENT);
+    if std::env::var_os(DELEGATED_PROGRESS_ENV).is_some() {
+        eprintln!("{progress}");
+    } else {
+        let mut display = ProgressDisplay::new(io::stderr(), io::stderr().is_terminal());
+        let _ = display.update(progress);
+        let _ = display.message("");
+    }
 }
 
 #[cfg(test)]

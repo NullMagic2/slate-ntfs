@@ -274,24 +274,19 @@ pub(super) fn inject_unreadable(ranges: &[(u64, u64)]) {
     records::inject_unreadable(ranges);
 }
 
-pub(super) fn run(
+fn run(
     source: &Path,
     boot: BootSector,
+    plan: RepairPlan,
     original: &checker::NativeSpotfixStatus,
     progress: &mut dyn FnMut(RepairProgress),
 ) -> io::Result<SpotOutcome> {
     let state = original.state.ok_or_else(|| reject("spot repair requires a retained native log"))?;
-    let records = pending_records(source, boot)?;
+    let records = records_in_plan(source, boot, &plan)?;
     if records.len() as u64 != u64::from(state.checkpoint.pending) {
         return Err(reject("native log record count disagrees with its checkpoint; no writes made"));
     }
-    let mut context = Context {
-        source,
-        boot,
-        plan: RepairPlan::new(image_length(&crate::linux::open_image(source)?)?)?,
-        touched: Touched::default(),
-        allocation: Default::default(),
-    };
+    let mut context = Context { source, boot, plan, touched: Touched::default(), allocation: Default::default() };
     let mut completed = 0_u32;
     let mut force_full_check = false;
     for bytes in &records {
@@ -341,9 +336,14 @@ pub(super) fn run(
 }
 
 // Records are retained in ring order; acknowledgement retires them from the front.
+#[cfg(test)]
 fn pending_records(source: &Path, boot: BootSector) -> io::Result<Vec<Vec<u8>>> {
     let empty = RepairPlan::new(image_length(&crate::linux::open_image(source)?)?)?;
-    let mut volume = PlannedImage::volume(source, &empty, boot)?;
+    records_in_plan(source, boot, &empty)
+}
+
+fn records_in_plan(source: &Path, boot: BootSector, plan: &RepairPlan) -> io::Result<Vec<Vec<u8>>> {
+    let mut volume = PlannedImage::volume(source, plan, boot)?;
     let image = checker::consistency::mft_image(&mut volume)?;
     let mut records = Vec::new();
     checker::visit_native_spotfix_reader(&mut volume, &MftRecord::from_decoded(&image)?, |record| {
@@ -642,7 +642,95 @@ pub(super) fn native_spotfix_outcome(
     if original.state.is_none_or(|state| state.checkpoint.pending == 0) {
         return Ok(SpotOutcome { plan: empty, force_full_check: false });
     }
-    run(source, boot, &original, progress)
+    run(source, boot, empty, &original, progress)
+}
+
+// Quick repair accepts only work named by a validated transaction or corruption record.
+fn quick_volume_flags(source: &Path, boot: BootSector, plan: &RepairPlan) -> io::Result<u16> {
+    use ntfs_rs::volume_info::{
+        SUPPORTED_NTFS_VERSION, VOLUME_IS_DIRTY, VOLUME_SPOT_FIX_REQUIRED, WRITABLE_VOLUME_FLAGS,
+    };
+    let mut volume = PlannedImage::volume(source, plan, boot)?;
+    let image = checker::consistency::mft_image(&mut volume)?;
+    let info = planned_volume_info(&mut volume, &MftRecord::from_decoded(&image)?)?;
+    if (info.major_version, info.minor_version) != SUPPORTED_NTFS_VERSION
+        || info.flags & !(WRITABLE_VOLUME_FLAGS | VOLUME_IS_DIRTY | VOLUME_SPOT_FIX_REQUIRED) != 0
+    {
+        return Err(reject("volume requires work outside quick repair; run --repair"));
+    }
+    Ok(info.flags)
+}
+
+fn quick_log(source: &Path, boot: BootSector, changes: &RepairPlan) -> io::Result<Option<ReplayPlan>> {
+    use ntfs_rs::logfile::LogState;
+    let reader = || Ok(PlannedImage::open(source, changes)?);
+    let status = checker::inspect_recovery(reader()?, boot)?;
+    if write_gate(status.hibernation, false) != HibernationWriteGate::Clear {
+        return Err(reject("hibernation blocks quick repair"));
+    }
+    match status.log {
+        LogState::ReplayRequired | LogState::CleanShutdown => Ok(Some(plan_reader(reader, boot)?)),
+        LogState::NeedsReview => Err(reject("journal needs review; run --repair")),
+        LogState::CheckedVolume | LogState::NoActiveClients | LogState::Uninitialized => Ok(None),
+    }
+}
+
+pub(super) fn verify_quick_targets(source: &Path, boot: BootSector, changes: &RepairPlan) -> io::Result<()> {
+    quick_volume_flags(source, boot, changes)?;
+    let status = native_log_in_plan(source, boot, changes)?;
+    if native_log_unusable(&status) || status.commands.records != 0 {
+        return Err(reject("corruption queue did not converge; run --repair"));
+    }
+    if quick_log(source, boot, changes)?
+        .is_some_and(|log| !log.patches.is_empty() || !log.preparation.is_empty() || !log.publication.is_empty())
+    {
+        return Err(reject("transaction replay did not converge; run --repair"));
+    }
+    Ok(())
+}
+
+pub(super) fn quick_plan(source: &Path, progress: &mut dyn FnMut(RepairProgress)) -> io::Result<RepairPlan> {
+    use ntfs_rs::volume_info::{VOLUME_IS_DIRTY, VOLUME_SPOT_FIX_REQUIRED};
+    progress(RepairProgress::new(Phase::Planning, 0, 0));
+    let boot = checker::probe(source)?.boot;
+    let mut changes = RepairPlan::new(image_length(&crate::linux::open_image(source)?)?)?;
+    let flags = quick_volume_flags(source, boot, &changes)?;
+    progress(RepairProgress::new(Phase::Replay, 0, 0));
+    let mut logged_edits = 0;
+    if let Some(log) = quick_log(source, boot, &changes)? {
+        logged_edits = log.patches.len();
+        for patch in log.preparation.iter().chain(log.patches.iter()).chain(log.publication.iter()) {
+            changes.push(patch?)?;
+        }
+    }
+    let projected_flags = quick_volume_flags(source, boot, &changes)?;
+    if (flags ^ projected_flags) & !(VOLUME_IS_DIRTY | VOLUME_SPOT_FIX_REQUIRED) != 0 {
+        return Err(reject("replay changes persistent volume settings; run --repair"));
+    }
+    let queue = native_log_in_plan(source, boot, &changes)?;
+    if native_log_unusable(&queue) || queue.commands.full_check_requests != 0 || queue.commands.scan_requests != 0 {
+        return Err(reject("corruption queue needs a full check; run --repair"));
+    }
+    let targets = queue.commands.metadata_requests + queue.commands.surface_requests;
+    if targets == 0
+        && ((flags | projected_flags) & VOLUME_SPOT_FIX_REQUIRED != 0
+            || ((flags | projected_flags) & VOLUME_IS_DIRTY != 0 && logged_edits == 0))
+    {
+        return Err(reject("dirty volume has no recorded repair target; run --repair"));
+    }
+    println!("quick_repair_targets={targets} replay_metadata_edits={logged_edits}");
+    if queue.commands.records != 0 {
+        let outcome = run(source, boot, changes, &queue, progress)?;
+        if outcome.force_full_check {
+            return Err(reject("queued repair could not be verified; run --repair"));
+        }
+        changes = outcome.plan;
+    }
+    if !changes.is_empty() {
+        progress(RepairProgress::new(Phase::Verification, 0, 0));
+        verify_quick_targets(source, boot, &changes)?;
+    }
+    Ok(changes)
 }
 
 // Recovery and spot repair share checkpoint identity and publication ordering.

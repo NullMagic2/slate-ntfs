@@ -37,7 +37,7 @@ The checks belong to these boundaries:
 | `writing:compaction` | Export every compaction write/flush boundary with a live tail record, validate native replay and audit, and optionally judge each recovered copy in Windows |
 | `writing:access-vm` / `writing:windows` | Build inherited ACL, overwritten/truncated data and WSL metadata fixtures in a private Linux guest; judge native Windows access, content and metadata through an existing guest agent |
 | `writing:report` | Regenerate the existing writing matrix and copy its recorded evidence without rerunning test suites |
-| `checker:plan-progress` | Disposable images: automatic repair-plan phases, explicit machine progress, unchanged plans and refusal diagnostics |
+| `checker:plan-progress` | Disposable images: automatic check/plan phases, structured progress, unchanged reports and quick-repair dispatch |
 | `writing:prefix` | Run keyboard delivery, sharing, atomic save and reopen controls in private Wine/Proton prefixes; optionally capture an installed-game copy under Wine for review |
 | `kernel:desktop-permissions` | Disposable mounted image: GIO capabilities, create/write/rename/delete, group rights, read-only transitions and attribute notifications |
 | `kernel:hidden-moves` / `kernel:hidden-chooser` | Disposable mount: complete GIO moves, default display hiding and GTK show-hidden toggles |
@@ -431,8 +431,8 @@ to see the hexadecimal word and the names of all set bits. More than one can be 
 | `0x4000` | Windows check-session marker | Requires a passing full check. |
 | `0x8000` | Volume modified by CHKDSK | Preserve for Windows. |
 
-With `0x0008` or `0x0040`, run `ntfs-chkdsk --repair` offline. Even a quick repair
-checks the full indexes and directory cycles before clearing those bits. For
+With `0x0008` or `0x0040`, quick repair reports that full offline repair is required.
+Run `ntfs-chkdsk --repair` to check the indexes and directory cycles before clearing those bits. For
 `0x0008`, an existing change journal receives a new ID. Its lowest valid USN
 advances to the old end rounded up to the larger of 8 KiB and one cluster.
 
@@ -452,6 +452,11 @@ two repair steps. While holding the lock, both publish their active phase to
 `/run/slate-ntfs/offline-MAJOR:MINOR.status`, so a waiting repair reports what
 the mount helper is doing and a refused mount logs the active offline phase.
 The mount helper requires the lock before mounting or replaying the journal.
+Progress reports retain measured phase coverage and a separate stage-weighted
+overall estimate. Budgets compose across planner audits, journal publication,
+offline checks and scheduled workers. Only the outer process renders progress;
+terminal and log output update at each reported percentage point. Repeated audits
+retain the overall position, and the final workflow budget closes after verification.
 Offline repair uses the mount table to identify the device's views, including
 bind mounts. It can normally unmount a single read-only mount. Multiple
 mount points or busy handles require the caller to release the mounts first.
@@ -586,9 +591,11 @@ The external logfile tests compare complete captured publication windows;
 writer:checked-markers exercises clean restart and every initialization write
 and flush boundary. checker:checked-markers verifies dirty and partial states.
 
-Full directory-index checking is the default. Use --quick-repair for repair
-with reduced index checking and suspect-target fallback. Use --quick-check for
-read-only checking with that policy, or --quick before --schedule-repair to
+Full directory-index checking is the default. Use --quick, --quick-check or
+--quick-repair to replay supported transactions and repair records named in the native corruption queue.
+The checker verifies staged and written targets under an exclusive device claim. A dirty flag without
+a recorded target, a full-check request or an unusable queue leaves the volume for --repair.
+Use --quick --check for assessment with reduced index checking, or --quick before --schedule-repair to
 retain it for a scheduled repair.
 Generated boot and repair commands retain their recorded checking policy.
 Surface recovery continues to require full checking.

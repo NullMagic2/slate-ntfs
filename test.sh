@@ -26,7 +26,7 @@ No selector (or --list) lists choices without running tests. No implicit all.
   checker:consistency  Allocation/graph/security/mirror diagnostics
   checker:broader      Attribute-list ownership, collation and security inventory
   checker:repair       Copy-only allocation repair and interrupted publication
-  checker:plan-progress --image IMAGE [--pending-image IMAGE] Automatic repair-plan phase reporting
+  checker:plan-progress --image IMAGE [--pending-image IMAGE] Check/plan progress and quick-repair dispatch
   checker:filename-cache Cached filename preservation and genuine bitmap repair
   checker:semantic     Quota/object-ID repair and reserved bitmap reconstruction
   checker:objects --all|--cases CASE[,CASE]  Object-ID and reparse repair controls

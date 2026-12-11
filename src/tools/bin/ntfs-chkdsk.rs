@@ -7,7 +7,9 @@
 use slate_ntfs_tools::checker::consistency::{self, Audit, AuditOptions, IndexCachePasses, IndexCheck};
 use slate_ntfs_tools::checker::KIB;
 use slate_ntfs_tools::recovery_io::CompletionMode;
-use slate_ntfs_tools::{boot_repair, cancellation, checker, offline_check, progress_display, recovery_io, recovery_journal};
+use slate_ntfs_tools::{
+    boot_repair, cancellation, checker, offline_check, progress_display, recovery_io, recovery_journal,
+};
 
 use ntfs_rs::hibernation::HibernationState;
 use ntfs_rs::logfile::LogState;
@@ -28,7 +30,7 @@ const HIBERNATION_SAMPLE_BYTES: usize = 4096;
 const USAGE: &str = "\
 usage: ntfs-chkdsk [--check|--audit|--status|--recovery-status|--log-inventory|--replay-plan|--validate-replay|--hibernation-page|--plan-hibernation-discard] <NTFS image or device>
        ntfs-chkdsk [--force] [--log PATH] --auto|--repair UNMOUNTED_DEVICE (automatic check and repair; exit 0 clean, 1 repaired, 4 unresolved)
-       ntfs-chkdsk [--force] --quick-repair UNMOUNTED_DEVICE (repair with reduced index checking)
+       ntfs-chkdsk [--force] --quick|--quick-check|--quick-repair UNMOUNTED_DEVICE (repair only logged transactions and queued defects)
        ntfs-chkdsk [--repair-storage DIRECTORY] --schedule-repair DEVICE (repair before its next boot-time mount)
        ntfs-chkdsk [--recover-data|--rescan-bad] [--security-cleanup] --schedule-repair DEVICE
        --quick, --skip-cycles, --index-cache-passes=auto|0|N and --repair-log-size=SIZE also apply.
@@ -43,7 +45,7 @@ usage: ntfs-chkdsk [--check|--audit|--status|--recovery-status|--log-inventory|-
        ntfs-chkdsk [--progress] --resize-log SIZE SOURCE_IMAGE NEW_IMAGE (SIZE: auto, default, bytes, K, M, or G)
        ntfs-chkdsk [--progress] --resize-log-in-place|--resume-log-resize SIZE UNMOUNTED_DEVICE EXTERNAL_JOURNAL
        auto keeps an in-range log; default selects the volume-based size. Resume with the original SIZE or policy.
-       ntfs-chkdsk [--json] [--skip-cycles] [--index-cache-passes=auto|0|N] --check|--quick-check SOURCE_IMAGE
+       ntfs-chkdsk [--json] [--quick] [--skip-cycles] [--index-cache-passes=auto|0|N] --check SOURCE_IMAGE
        ntfs-chkdsk [--progress] --surface-check SOURCE (allocated and free sectors)
        ntfs-chkdsk [--progress] --recover-for-mount UNMOUNTED_DEVICE (supported journal recovery only)
        ntfs-chkdsk [--progress] --replay-in-place|--resume-replay UNMOUNTED_DEVICE EXTERNAL_JOURNAL
@@ -78,7 +80,9 @@ Scheduled repair: --recover-data scans the full surface and may report file loss
        Surface recovery requires full index checking; --skip-cycles may omit the directory-cycle walk.
        --skip-cycles applies to checks, repairs and scans; success covers only the selected checks.
 Recovery: --rescan-bad reassesses recorded bad clusters after a full surface read; retain archive, loss map and journal to resume.
-Repair plans show their current phase automatically; --progress selects structured progress lines.
+Checks and repair plans show their current phase automatically; --progress selects structured progress lines.
+       Overall progress is a stage-weighted estimate; phase percentages report measured work coverage.
+       --quick DEVICE, --quick-check DEVICE and --quick-repair DEVICE repair logged targets without a volume-wide scan. With --check or --audit, --quick selects reduced index checking.
 Prefixes: --json for a read-only full check; --progress for check and offline repair phase/sector progress;
        --log PATH before --check, --audit, --online-check, or --online-scan saves all findings.
 ";
@@ -245,6 +249,7 @@ fn main() {
     let mut args = Arguments(all.into_iter().peekable());
     let mut check_options = AuditOptions::default();
     let mut index_options_set = false;
+    let mut quick = false;
     let mut json = false;
     let mut show_progress = false;
     let mut force = false;
@@ -281,6 +286,7 @@ fn main() {
         } else {
             match value {
                 "--quick" => {
+                    quick = true;
                     check_options.index_check = IndexCheck::Quick;
                     index_options_set = true;
                 }
@@ -312,16 +318,21 @@ fn main() {
         args.0.next();
     }
     let first = args.value();
+    // An explicit command controls the operation; standalone quick aliases
+    // all use the same journaled repair workflow.
+    let quick_repair = quick && !first.to_string_lossy().starts_with('-');
+    let targeted = quick_repair
+        || matches!(first.to_str(), Some("--quick-check" | "--quick-repair"))
+        || (quick
+            && matches!(first.to_str(), Some("--auto" | "--repair"))
+            && env::var_os(boot_repair::SERIAL_ENV).is_none());
     let command = match first.to_str().unwrap_or("") {
+        _ if quick_repair => "--repair",
         "--auto" => "--repair",
         "--quick-check" | "--quick-repair" => {
             check_options.index_check = IndexCheck::Quick;
             index_options_set = true;
-            if first == "--quick-check" {
-                "--check"
-            } else {
-                "--repair"
-            }
+            "--repair"
         }
         command => command,
     };
@@ -391,6 +402,7 @@ fn main() {
         refuse("--rescan-bad requires --repair-to or a file recovery command");
     }
     let scheduled_intent = boot_repair::Intent {
+        targeted,
         cleanup_security: maintenance.cleanup_security,
         surface: if maintenance.rescan_bad_clusters {
             boot_repair::SurfaceIntent::Reassess
@@ -399,7 +411,7 @@ fn main() {
         } else {
             boot_repair::SurfaceIntent::None
         },
-        audit: check_options,
+        audit: if targeted { AuditOptions { index_check: IndexCheck::Full, ..check_options } } else { check_options },
         log_bytes: repair_log_bytes,
     };
     let intent_set = maintenance.cleanup_security
@@ -438,9 +450,13 @@ fn main() {
         exit_unless(report.passed());
         return;
     }
+    let mut display = progress_display::ProgressDisplay::new(io::stderr(), io::stderr().is_terminal());
     let mut progress = |value: recovery_io::RepairProgress| {
         if show_progress {
             eprintln!("{value}");
+        } else if !json {
+            // Diagnostic output must not change checking or repair results.
+            let _ = display.update(value);
         }
     };
     let progress: &mut dyn FnMut(recovery_io::RepairProgress) = &mut progress;
@@ -815,6 +831,7 @@ fn main() {
         "--help" => print!("{USAGE}"),
         _ => {
             let (mode, path) = match command {
+                _ if quick_repair => ("--repair", PathBuf::from(&first)),
                 _ if !command.starts_with('-') => ("--check", PathBuf::from(&first)),
                 "--check"
                 | "--audit"
@@ -839,6 +856,7 @@ fn main() {
                     repair_storage,
                     scheduled_intent,
                     intent_set,
+                    progress,
                 );
             }
             if force {
@@ -847,6 +865,7 @@ fn main() {
             inspect(mode, &path, log_path, check_options, progress);
         }
     }
+    let _ = display.clear();
 }
 
 fn recover_for_mount(source: PathBuf, progress: &mut dyn FnMut(recovery_io::RepairProgress)) -> io::Result<()> {
@@ -1026,6 +1045,7 @@ fn repair(
     storage: Option<PathBuf>,
     intent: boot_repair::Intent,
     intent_set: bool,
+    progress: &mut dyn FnMut(recovery_io::RepairProgress),
 ) -> ! {
     const EXIT_REBOOT_REQUIRED: i32 = 2;
     if std::env::var_os(boot_repair::SERIAL_ENV).is_none()
@@ -1039,6 +1059,9 @@ fn repair(
     if defer && !unmount && finish(boot_repair::busy(&device), "device lock") {
         finish(boot_repair::schedule(&device, storage.as_deref(), intent), "schedule repair");
         std::process::exit(EXIT_REBOOT_REQUIRED);
+    }
+    if intent.targeted && (storage.is_none() || std::env::var_os(boot_repair::SERIAL_ENV).is_some()) {
+        std::process::exit(finish(offline_check::targeted_repair(&device, unmount, progress), "quick repair"));
     }
     if std::env::var_os(boot_repair::SERIAL_ENV).is_none() && intent != boot_repair::Intent::default() {
         let busy = finish(boot_repair::busy(&device), "device lock");

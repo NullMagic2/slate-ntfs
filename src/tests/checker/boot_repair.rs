@@ -230,17 +230,9 @@ fn generated_index_arguments_select_direct_commands_and_preserve_repair_modes() 
                 index_arguments(&mut command, AuditOptions { index_check: mode, ..Default::default() }, operation);
             let arguments: Vec<_> = command.get_args().map(|argument| argument.to_str().unwrap()).collect();
             let quick = mode == IndexCheck::Quick;
-            let expected = match (quick, operation) {
-                (true, "--check") => "--quick-check",
-                (true, "--repair") => "--quick-repair",
-                _ => operation,
-            };
-            assert_eq!(selected, expected);
-            let expected_arguments = if quick && selected == operation {
-                vec!["--quick", "--index-cache-passes=auto"]
-            } else {
-                vec!["--index-cache-passes=auto"]
-            };
+            assert_eq!(selected, operation);
+            let expected_arguments =
+                if quick { vec!["--quick", "--index-cache-passes=auto"] } else { vec!["--index-cache-passes=auto"] };
             assert_eq!(arguments, expected_arguments);
         }
     }
@@ -258,4 +250,19 @@ fn scheduled_log_size_policies_survive_encoding_and_generate_readable_commands()
         let args: Vec<_> = command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
         assert!(args.windows(2).any(|pair| pair == ["--resize-log-in-place", &request.to_string()]));
     }
+}
+
+#[test]
+fn targeted_jobs_keep_their_scope_across_a_restart() {
+    let mut scheduled = job();
+    scheduled.intent.targeted = true;
+    let encoded = scheduled.encode().unwrap();
+    assert_eq!(Job::decode(&encoded).unwrap(), scheduled);
+    assert_eq!(scheduled.intent.stages(), ["quick", "complete"]);
+    assert!(operation_matches(scheduled.intent, "quick", Operation::Quick));
+    assert!(!operation_matches(scheduled.intent, "quick", Operation::Replay));
+    assert!(!operation_matches(Intent::default(), "quick", Operation::Quick));
+    assert!(scheduled.intent.validate().is_ok());
+    scheduled.intent.cleanup_security = true;
+    assert!(scheduled.intent.validate().is_err());
 }

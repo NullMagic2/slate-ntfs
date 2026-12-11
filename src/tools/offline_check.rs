@@ -18,6 +18,12 @@ use crate::{checker, progress_display, recovery_io};
 const LOCK_DIRECTORY: &str = "/run/slate-ntfs";
 const LOCK_WAIT_POLL: Duration = Duration::from_millis(100);
 const MAX_STATUS_BYTES: u64 = 1024;
+// Estimated shares of the complete workflow, including optional recovery work.
+const CHECK_PROGRESS_END: u32 = 15;
+const REPLAY_PROGRESS_END: u32 = 30;
+const RECHECK_PROGRESS_END: u32 = 35;
+const REPAIR_PROGRESS_END: u32 = 85;
+const RESIZE_PROGRESS_END: u32 = 90;
 
 /// One volume to check, and how.
 #[derive(Debug)]
@@ -37,7 +43,7 @@ pub struct Request {
     pub cleanup_security: bool,
 }
 
-fn check(request: &Request, repair_summaries: bool) -> io::Result<i32> {
+fn check(request: &Request, repair_summaries: bool, start: u32, end: u32) -> io::Result<i32> {
     let Request { checker, device, program, .. } = request;
     let mut command = Command::new(checker);
     let operation = crate::boot_repair::index_arguments(&mut command, request.audit, "--check");
@@ -46,10 +52,15 @@ fn check(request: &Request, repair_summaries: bool) -> io::Result<i32> {
     }
     println!("{program}: checking {}", device.display());
     let mut stale = false;
-    let result = progress_display::run_observing(command.arg("--progress").arg(operation).arg(device), |line| {
-        let code = line.strip_prefix("finding=").and_then(|finding| finding.split_once(' '));
-        stale |= code.is_some_and(|(code, _)| code == checker::consistency::STALE_DIRECTORY_ENTRY);
-    })?
+    let result = progress_display::run_range_observing(
+        command.arg("--progress").arg(operation).arg(device),
+        start,
+        end,
+        |line| {
+            let code = line.strip_prefix("finding=").and_then(|finding| finding.split_once(' '));
+            stale |= code.is_some_and(|(code, _)| code == checker::consistency::STALE_DIRECTORY_ENTRY);
+        },
+    )?
     .code()
     .unwrap_or(8);
     if result != 0 {
@@ -99,13 +110,11 @@ fn replay_pending(device: &Path) -> io::Result<bool> {
     if recovery_journal::pending(device, JournalKind::Replay)?.is_some() {
         return Ok(true);
     }
-    let recovery = checker::probe(device)
-        .and_then(|probe| checker::inspect_recovery(checker::Image::open(device)?, probe.boot));
+    let recovery =
+        checker::probe(device).and_then(|probe| checker::inspect_recovery(checker::Image::open(device)?, probe.boot));
     match recovery {
-        Ok(status) => Ok(
-            status.log == ntfs_rs::logfile::LogState::ReplayRequired
-                && !recovery_io::replay_is_empty(device).unwrap_or(false),
-        ),
+        Ok(status) => Ok(status.log == ntfs_rs::logfile::LogState::ReplayRequired
+            && !recovery_io::replay_is_empty(device).unwrap_or(false)),
         // Structural repair can reconstruct the metadata needed to inspect
         // the journal. Its planner checks replay and hibernation before writes.
         Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(false),
@@ -329,6 +338,82 @@ pub fn run(options: Request, consent: Option<&mut dyn FnMut(&Path, bool) -> bool
 /// An explicit unmount request uses ordinary unmount semantics; busy handles
 /// keep the volume mounted and no repair publication is authorized.
 pub fn run_with_unmount(
+    options: Request,
+    consent: Option<&mut dyn FnMut(&Path, bool) -> bool>,
+    unmount_writable: bool,
+) -> io::Result<i32> {
+    let result = run_with_unmount_inner(options, consent, unmount_writable);
+    if matches!(result, Ok(0 | 1)) {
+        progress_display::complete();
+    }
+    result
+}
+
+fn prepare_offline(device: &Path, program: &str, repair: bool, unmount_writable: bool) -> io::Result<bool> {
+    let mounts = mount_points(device)?;
+    if mounts.len() > 1 {
+        eprintln!("{program}: {} has multiple mount points; unmount them first", device.display());
+        return Ok(false);
+    }
+    if let Some((place, read_only)) = mounts.first() {
+        // The mount helper mounts a volume it could not recover read-only,
+        // and does so again after every unmount. Holding the lock, a repair
+        // may end that mount itself; nothing can be lost from a read-only one.
+        let place_display = place.display();
+        if !(repair && place != Path::new("/") && (*read_only || unmount_writable) && unmount(place)) {
+            let hint = if *read_only { "close the programs using it" } else { "unmount it first" };
+            eprintln!("{program}: {} is mounted at {place_display}; {hint}", device.display());
+            return Ok(false);
+        }
+        println!("{program}: unmounted {place_display} for offline repair");
+    }
+    Ok(true)
+}
+
+/// Execute only logged work under the same mount lock and exclusive claim as offline repair.
+pub fn targeted_repair(
+    device: &Path,
+    unmount: bool,
+    progress: &mut dyn FnMut(recovery_io::RepairProgress),
+) -> io::Result<i32> {
+    let device = fs::canonicalize(device)?;
+    let _lock = offline_lock(&device, "ntfs-chkdsk")?;
+    if !prepare_offline(&device, "ntfs-chkdsk", true, unmount)? {
+        return Ok(8);
+    }
+    if recovery_journal::pending(&device, JournalKind::Replay)?.is_some() {
+        eprintln!("ntfs-chkdsk: unfinished recovery journal; resume with --repair");
+        return Ok(4);
+    }
+    let pending = recovery_journal::pending(&device, JournalKind::Repair)?;
+    let resume = pending.is_some();
+    let journal = match pending {
+        Some(path) => path,
+        None => recovery_journal::new(&device, JournalKind::Repair)?,
+    };
+    match recovery_io::quick_repair_in_place(&device, &journal, resume, progress) {
+        Ok(()) => {
+            let repaired = journal.with_extension("journal.completed").try_exists()?;
+            let message = if repaired { "logged repairs verified" } else { "no logged repairs needed" };
+            println!("ntfs-chkdsk: {message}");
+            progress(
+                recovery_io::RepairProgress::new(recovery_io::Phase::Complete, 0, 0)
+                    .within(0, recovery_io::COMPLETE_PERCENT),
+            );
+            Ok(i32::from(repaired))
+        }
+        Err(error)
+            if !journal.try_exists()?
+                && matches!(error.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidData) =>
+        {
+            eprintln!("ntfs-chkdsk: quick repair unresolved: {error}");
+            Ok(4)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn run_with_unmount_inner(
     mut options: Request,
     consent: Option<&mut dyn FnMut(&Path, bool) -> bool>,
     unmount_writable: bool,
@@ -339,22 +424,8 @@ pub fn run_with_unmount(
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", options.device.display())))?;
     let program = options.program;
     let lock = offline_lock(&options.device, program)?;
-    let mounts = mount_points(&options.device)?;
-    if mounts.len() > 1 {
-        eprintln!("{program}: {} has multiple mount points; unmount them first", options.device.display());
+    if !prepare_offline(&options.device, program, consent.is_some(), unmount_writable)? {
         return Ok(8);
-    }
-    if let Some((place, read_only)) = mounts.first() {
-        // The mount helper mounts a volume it could not recover read-only,
-        // and does so again after every unmount. Holding the lock, a repair
-        // may end that mount itself; nothing can be lost from a read-only one.
-        let place_display = place.display();
-        if !(consent.is_some() && place != Path::new("/") && (*read_only || unmount_writable) && unmount(place)) {
-            let hint = if *read_only { "close the programs using it" } else { "unmount it first" };
-            eprintln!("{program}: {} is mounted at {place_display}; {hint}", options.device.display());
-            return Ok(8);
-        }
-        println!("{program}: unmounted {place_display} for offline repair");
     }
     let checker = options.checker.clone();
     let pending = pending_journal(&options)?;
@@ -375,13 +446,13 @@ pub fn run_with_unmount(
         }
     }
     let Some(consent) = consent else {
-        return check(&options, false);
+        return check(&options, false, 0, recovery_io::COMPLETE_PERCENT);
     };
     // An interrupted journal resize resumes on its own path below.
     let pending_resize = pending.as_deref().map(recovery_io::retained_log_resize_request).transpose()?.flatten();
     let resize_pending = pending_resize.is_some();
     if pending.is_none() {
-        let result = check(&options, true)?;
+        let result = check(&options, true, 0, CHECK_PROGRESS_END)?;
         if (result == 0 && !options.cleanup_security) || result == 16 || result >= 128 {
             return Ok(result);
         }
@@ -394,8 +465,10 @@ pub fn run_with_unmount(
             lock.set_activity(program, "replaying the journal");
         }
         println!("{program}: replaying the journal of {}", options.device.display());
-        let replayed = progress_display::run(
+        let replayed = progress_display::run_range(
             Command::new(&checker).arg("--progress").arg("--recover-for-mount").arg(&options.device),
+            CHECK_PROGRESS_END,
+            REPLAY_PROGRESS_END,
         )?
         .code()
         .unwrap_or(8);
@@ -403,7 +476,7 @@ pub fn run_with_unmount(
             return Ok(replayed);
         }
         if replayed == 0 {
-            let checked = check(&options, true)?;
+            let checked = check(&options, true, REPLAY_PROGRESS_END, RECHECK_PROGRESS_END)?;
             if checked == 0 && !options.cleanup_security {
                 return Ok(1);
             }
@@ -435,10 +508,13 @@ pub fn run_with_unmount(
             command.arg("--security-cleanup");
         }
         let operation = crate::boot_repair::index_arguments(&mut command, options.audit, operation);
-        let result =
-            progress_display::run(command.arg("--progress").arg(operation).arg(&options.device).arg(&journal))?
-                .code()
-                .unwrap_or(8);
+        let result = progress_display::run_range(
+            command.arg("--progress").arg(operation).arg(&options.device).arg(&journal),
+            RECHECK_PROGRESS_END,
+            REPAIR_PROGRESS_END,
+        )?
+        .code()
+        .unwrap_or(8);
         if result != 0 {
             return Ok(result);
         }
@@ -464,13 +540,15 @@ pub fn run_with_unmount(
             options.device.display(),
             journal.display()
         );
-        let result = progress_display::run(
+        let result = progress_display::run_range(
             Command::new(&checker)
                 .arg("--progress")
                 .arg(operation)
                 .arg(request.to_string())
                 .arg(&options.device)
                 .arg(&journal),
+            REPAIR_PROGRESS_END,
+            RESIZE_PROGRESS_END,
         )?
         .code()
         .unwrap_or(8);
@@ -479,7 +557,7 @@ pub fn run_with_unmount(
         }
     }
     // Only completed work followed by a successful full check reports 1.
-    let checked = check(&options, true)?;
+    let checked = check(&options, true, RESIZE_PROGRESS_END, recovery_io::COMPLETE_PERCENT)?;
     Ok(if checked == 0 { 1 } else { checked })
 }
 

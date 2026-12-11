@@ -148,6 +148,7 @@ impl RecoveryJournal {
 pub(super) enum InPlaceOperation<'a> {
     Repair,
     NativeSpotfix,
+    Quick,
     Replay(completion::CompletionMode),
     ResizeLog(u64),
     RepairWithOptions(RepairOptions),
@@ -163,6 +164,9 @@ impl InPlaceOperation<'_> {
             Self::Repair | Self::RepairWithOptions(_) => flags_after_repair(flags_after_mount_repair(flags)),
             Self::Recover(_) => flags_after_check(flags_after_mount_repair(flags)),
             Self::NativeSpotfix => flags_after_repair(flags),
+            Self::Quick => {
+                flags & !(ntfs_rs::volume_info::VOLUME_IS_DIRTY | ntfs_rs::volume_info::VOLUME_SPOT_FIX_REQUIRED)
+            }
             Self::Replay(_) => flags_after_check(flags),
             Self::ResizeLog(_) => flags & !VOLUME_RESIZE_LOG_FILE,
         }
@@ -170,7 +174,7 @@ impl InPlaceOperation<'_> {
 
     pub(super) fn header_bytes(self) -> usize {
         match self {
-            Self::Repair | Self::NativeSpotfix | Self::Replay(Mode::Replay(_) | Mode::Summaries(_)) => 40,
+            Self::Quick | Self::Repair | Self::NativeSpotfix | Self::Replay(Mode::Replay(_) | Mode::Summaries(_)) => 40,
             Self::ResizeLog(_) | Self::RepairWithOptions(_) => 48,
             Self::Recover(recovery) if recovery.index_audit.skip_directory_cycles => {
                 RECOVERY_POLICY_OFFSET + std::mem::size_of::<u64>()
@@ -184,6 +188,7 @@ impl InPlaceOperation<'_> {
         match self {
             Self::Repair => b"SLTRPR01",
             Self::NativeSpotfix => NATIVE_SPOTFIX_JOURNAL_MAGIC,
+            Self::Quick => b"SLTQCK01",
             Self::Replay(Mode::Replay(_)) => b"SLTRPL01",
             Self::Replay(Mode::Summaries(_)) => b"SLTRDS01",
             Self::Replay(Mode::Widths(_)) => b"SLTRW001",
@@ -210,6 +215,7 @@ impl InPlaceOperation<'_> {
         match self {
             Self::Repair => Operation::Repair { audit: Default::default(), cleanup_security: false },
             Self::NativeSpotfix => Operation::Other,
+            Self::Quick => Operation::Quick,
             Self::RepairWithOptions(options) if options.discard_crosslinked_data => Operation::Other,
             Self::RepairWithOptions(options) => {
                 Operation::Repair { audit: options.index_audit, cleanup_security: options.cleanup_security }
@@ -231,7 +237,11 @@ pub(super) fn index_policy_word(options: checker::consistency::AuditOptions) -> 
     options.index_policy_word()
 }
 
-fn select_repair_operation(journal: &Path, resume: bool, options: RepairOptions) -> io::Result<InPlaceOperation<'static>> {
+fn select_repair_operation(
+    journal: &Path,
+    resume: bool,
+    options: RepairOptions,
+) -> io::Result<InPlaceOperation<'static>> {
     if options.rescan_bad_clusters {
         return Err(reject("use recovery mode to reassess bad clusters"));
     }
@@ -239,7 +249,9 @@ fn select_repair_operation(journal: &Path, resume: bool, options: RepairOptions)
         && !options.discard_crosslinked_data
         && options.index_audit == checker::consistency::AuditOptions::default()
     {
-        if resume && retained_native_spotfix(journal)? {
+        if resume && journal_matches(journal, InPlaceOperation::Quick.magic())? {
+            Ok(InPlaceOperation::Quick)
+        } else if resume && retained_native_spotfix(journal)? {
             Ok(InPlaceOperation::NativeSpotfix)
         } else {
             Ok(InPlaceOperation::Repair)
@@ -258,6 +270,18 @@ pub fn repair_in_place(
 ) -> io::Result<()> {
     let operation = select_repair_operation(journal, resume, options)?;
     repair_in_place_queued(source, journal, resume, None, operation, progress)
+}
+
+pub(crate) fn quick_repair_in_place(
+    source: &Path,
+    journal: &Path,
+    resume: bool,
+    progress: &mut dyn FnMut(RepairProgress),
+) -> io::Result<()> {
+    if resume && !journal_matches(journal, InPlaceOperation::Quick.magic())? {
+        return Err(reject("unfinished offline repair requires --repair"));
+    }
+    repair_in_place_queued(source, journal, resume, None, InPlaceOperation::Quick, progress)
 }
 
 pub(crate) fn validate_log_size(bytes: u64) -> io::Result<()> {
@@ -298,9 +322,13 @@ fn read_prefix(file: &mut File, output: &mut [u8]) -> io::Result<bool> {
 }
 
 pub(super) fn retained_native_spotfix(path: &Path) -> io::Result<bool> {
+    journal_matches(path, NATIVE_SPOTFIX_JOURNAL_MAGIC)
+}
+
+fn journal_matches(path: &Path, expected: &[u8; 8]) -> io::Result<bool> {
     let mut file = open_retained_journal(path)?;
-    let mut magic = [0; NATIVE_SPOTFIX_JOURNAL_MAGIC.len()];
-    Ok(read_prefix(&mut file, &mut magic)? && &magic == NATIVE_SPOTFIX_JOURNAL_MAGIC)
+    let mut magic = [0; 8];
+    Ok(read_prefix(&mut file, &mut magic)? && &magic == expected)
 }
 
 fn open_retained_journal(path: &Path) -> io::Result<File> {
@@ -342,7 +370,15 @@ pub(super) fn repair_in_place_queued(
     operation: InPlaceOperation<'_>,
     progress: &mut dyn FnMut(RepairProgress),
 ) -> io::Result<()> {
-    apply_in_place_journal(claim_in_place_source(source)?, journal, resume, queued, operation, repair_stop_after()?, progress)
+    apply_in_place_journal(
+        claim_in_place_source(source)?,
+        journal,
+        resume,
+        queued,
+        operation,
+        repair_stop_after()?,
+        progress,
+    )
 }
 
 fn repair_stop_after() -> io::Result<Option<u64>> {
@@ -550,7 +586,15 @@ pub(super) fn recover_archive_on_claimed_source(
             latest_classification: options.rescan_bad_clusters,
         };
     }
-    apply_in_place_journal(device, journal, resume, None, InPlaceOperation::Recover(&recovery), repair_stop_after()?, progress)?;
+    apply_in_place_journal(
+        device,
+        journal,
+        resume,
+        None,
+        InPlaceOperation::Recover(&recovery),
+        repair_stop_after()?,
+        progress,
+    )?;
     if let Some(template) = template {
         std::fs::remove_file(template)?;
     }
@@ -772,7 +816,8 @@ fn verify_spotfix_queue(
             return Err(reject("spotfix cannot authorize optional data or security maintenance"));
         }
         InPlaceOperation::RepairWithOptions(options) => options.index_audit,
-        InPlaceOperation::NativeSpotfix
+        InPlaceOperation::Quick
+        | InPlaceOperation::NativeSpotfix
         | InPlaceOperation::ResizeLog(_)
         | InPlaceOperation::Recover(_)
         | InPlaceOperation::Replay(_) => {
@@ -909,7 +954,11 @@ fn validate_retained_journal(
         let patch = match read_repair_patch(reader, length) {
             Ok(patch) => patch,
             Err(_) if can_supersede => {
-                return JournalValidation::supersede("invalid repair journal range", "earlier repair journal is damaged", false);
+                return JournalValidation::supersede(
+                    "invalid repair journal range",
+                    "earlier repair journal is damaged",
+                    false,
+                );
             }
             Err(error) => return Err(error),
         };
@@ -926,7 +975,11 @@ fn validate_retained_journal(
         }
     }
     if reader.stream_position()? != journal_length - JOURNAL_CHECKSUM_BYTES {
-        return JournalValidation::supersede("trailing repair journal data", "earlier repair journal is damaged", false);
+        return JournalValidation::supersede(
+            "trailing repair journal data",
+            "earlier repair journal is damaged",
+            false,
+        );
     }
     let Some(matching_finalizers) = guards
         .iter()
@@ -957,9 +1010,8 @@ fn validate_retained_journal(
         if index >= 2 && index < count - 2 {
             for (guard, finalizer) in guards.iter().zip(&matching_finalizers) {
                 for i in 0..2 {
-                    if let Some(at) = (guard.physical + i as u64)
-                        .checked_sub(patch.physical)
-                        .filter(|at| *at < observed.len() as u64)
+                    if let Some(at) =
+                        (guard.physical + i as u64).checked_sub(patch.physical).filter(|at| *at < observed.len() as u64)
                     {
                         let byte = &mut observed[at as usize];
                         if *byte != guard.before[i] && *byte != guard.after[i] && *byte != finalizer.after[i] {
@@ -993,7 +1045,11 @@ fn validate_retained_journal(
     Ok(JournalValidation::Ready(RetainedJournal { count, total, guards, finalizers, matching_finalizers }))
 }
 
-fn guards_and_finalizers_valid(operation: InPlaceOperation<'_>, guards: &[Patch], matching_finalizers: &[Patch]) -> bool {
+fn guards_and_finalizers_valid(
+    operation: InPlaceOperation<'_>,
+    guards: &[Patch],
+    matching_finalizers: &[Patch],
+) -> bool {
     guards.iter().zip(matching_finalizers).all(|(guard, finalizer)| {
         if guard.before.len() != 2
             || guard.after.len() != 2
@@ -1013,7 +1069,9 @@ fn guards_and_finalizers_valid(operation: InPlaceOperation<'_>, guards: &[Patch]
             return true;
         }
         match operation {
-            InPlaceOperation::NativeSpotfix if settled_word(guard, force_full_check_flags).as_slice() == finalizer.after => {
+            InPlaceOperation::NativeSpotfix
+                if settled_word(guard, force_full_check_flags).as_slice() == finalizer.after =>
+            {
                 true
             }
             InPlaceOperation::Repair
@@ -1027,7 +1085,7 @@ fn guards_and_finalizers_valid(operation: InPlaceOperation<'_>, guards: &[Patch]
                     || settled_word(guard, ntfs_rs::volume_info::flags_after_check).as_slice() == finalizer.after
                     || settled_word(guard, ntfs_rs::volume_info::flags_after_repair).as_slice() == finalizer.after
             }
-            InPlaceOperation::ResizeLog(_) | InPlaceOperation::Replay(_) => false,
+            InPlaceOperation::Quick | InPlaceOperation::ResizeLog(_) | InPlaceOperation::Replay(_) => false,
         }
     })
 }
@@ -1042,6 +1100,9 @@ fn validate_post_repair(
 ) -> io::Result<()> {
     match operation {
         InPlaceOperation::Replay(_) => completion::validate_completed_targets(stable, length, matching_finalizers),
+        InPlaceOperation::Quick => {
+            spot_repair::verify_quick_targets(stable, checker::probe(stable)?.boot, &RepairPlan::new(length)?)
+        }
         InPlaceOperation::NativeSpotfix => {
             if !native_spotfix_plan(stable, progress)?.is_empty() {
                 return Err(reject("post-spotfix validation failed; dirty flags and journal retained"));
@@ -1098,6 +1159,8 @@ pub(super) fn apply_repair_journal(
     progress: &mut dyn FnMut(RepairProgress),
     policy: ResumePolicy<'_>,
 ) -> io::Result<()> {
+    const APPLY_PROGRESS_BOUNDS: &[u32] = &[0, 60, 75, 99, 100];
+    let mut progress = crate::progress_display::ProgressStages::new(progress, APPLY_PROGRESS_BOUNDS);
     crate::boot_repair::authorize_operation(operation.scheduled_operation(), journal)?;
     crate::cancellation::checkpoint()?;
     let mut sync_point = 0_u64;
@@ -1171,7 +1234,7 @@ pub(super) fn apply_repair_journal(
             operation,
             &policy,
             &mut stop,
-            progress,
+            &mut progress.callback(),
         )? {
             Some(file) => file,
             None => return Ok(()),
@@ -1188,7 +1251,7 @@ pub(super) fn apply_repair_journal(
     let journal_length = journal_file.metadata()?.len();
     let header_bytes = operation.header_bytes();
     let mut reader = std::io::BufReader::new(&journal_file);
-    let retained = match validate_retained_journal(
+    let validation = validate_retained_journal(
         &mut reader,
         journal_length,
         &mut device,
@@ -1199,8 +1262,9 @@ pub(super) fn apply_repair_journal(
         scheduled_identity,
         operation,
         can_supersede,
-        progress,
-    )? {
+        &mut progress.callback(),
+    )?;
+    let retained = match validation {
         JournalValidation::Ready(retained) => retained,
         JournalValidation::Supersede { exact, summary, require_bootstrap } => {
             if !can_supersede {
@@ -1219,7 +1283,7 @@ pub(super) fn apply_repair_journal(
                 None,
                 operation,
                 stop_after,
-                progress,
+                &mut progress.callback(),
                 ResumePolicy::Superseding(&journal_file),
             );
         }
@@ -1240,6 +1304,7 @@ pub(super) fn apply_repair_journal(
     }
     // Complete each logged range from either its preimage, postimage, or a
     // sector/byte mixture caused by interruption. Foreign bytes stop repair.
+    progress.next();
     let mut done = 0;
     reader.seek(SeekFrom::Start(header_bytes as u64))?;
     let mut _final_publication = None;
@@ -1248,13 +1313,14 @@ pub(super) fn apply_repair_journal(
         let mut patch = read_repair_patch(&mut reader, length)?;
         if index == retained.count - 2 {
             crate::linux::flush_block_cache(&device)?;
+            progress.next();
             validate_post_repair(
                 operation,
                 &stable,
                 length,
                 &retained.finalizers,
                 &retained.matching_finalizers,
-                progress,
+                &mut progress.callback(),
             )?;
             crate::cancellation::checkpoint()?;
             // Once validated, complete both flag words and the journal rename
@@ -1278,11 +1344,12 @@ pub(super) fn apply_repair_journal(
         }
         stop()?; // One preimage-checked redo unit is durable.
         done += sector_work(patch.physical, patch.after.len());
-        progress(RepairProgress::new(Phase::Repair, done, retained.total));
+        progress.report(RepairProgress::new(Phase::Repair, done, retained.total));
     }
     journal_file.sync_all()?;
     stop()?; // Completion record/journal durable; link not published.
-    progress(RepairProgress::new(Phase::Publication, 0, 0));
+    progress.next();
+    progress.report(RepairProgress::new(Phase::Publication, 0, 0));
     if !already_linked {
         std::fs::hard_link(journal, completed)?;
         parent.sync_all()?;
@@ -1293,7 +1360,7 @@ pub(super) fn apply_repair_journal(
     }
     parent.sync_all()?;
     stop()?; // Final name only; successful operation can be audited.
-    progress(RepairProgress::new(Phase::Complete, retained.total, retained.total));
+    progress.report(RepairProgress::new(Phase::Complete, retained.total, retained.total));
     Ok(())
 }
 
@@ -1311,6 +1378,8 @@ fn stage_and_publish_journal(
     stop: &mut dyn FnMut() -> io::Result<()>,
     progress: &mut dyn FnMut(RepairProgress),
 ) -> io::Result<Option<File>> {
+    const STAGING_PROGRESS_BOUNDS: &[u32] = &[0, 90, 100];
+    let mut progress = crate::progress_display::ProgressStages::new(progress, STAGING_PROGRESS_BOUNDS);
     let planned;
     let mut force_full_check = false;
     let changes = if let InPlaceOperation::Recover(recovery) = operation {
@@ -1318,16 +1387,19 @@ fn stage_and_publish_journal(
     } else {
         planned = match operation {
             InPlaceOperation::Replay(mode) => completion::completion_plan(stable, mode)?,
-            InPlaceOperation::Repair => structural_repair_plan(stable, progress, PlanInputs::default())?,
+            InPlaceOperation::Repair => {
+                structural_repair_plan(stable, &mut progress.callback(), PlanInputs::default())?
+            }
+            InPlaceOperation::Quick => spot_repair::quick_plan(stable, &mut progress.callback())?,
             InPlaceOperation::NativeSpotfix => {
-                let outcome = native_spotfix_outcome(stable, progress)?;
+                let outcome = native_spotfix_outcome(stable, &mut progress.callback())?;
                 force_full_check = outcome.force_full_check;
                 outcome.plan
             }
             InPlaceOperation::RepairWithOptions(options) => {
-                structural_repair_plan(stable, progress, PlanInputs { options, ..Default::default() })?
+                structural_repair_plan(stable, &mut progress.callback(), PlanInputs { options, ..Default::default() })?
             }
-            InPlaceOperation::ResizeLog(bytes) => log_resize::plan_resize(stable, bytes, progress)?,
+            InPlaceOperation::ResizeLog(bytes) => log_resize::plan_resize(stable, bytes, &mut progress.callback())?,
             InPlaceOperation::Recover(_) => unreachable!(),
         };
         &planned
@@ -1338,7 +1410,19 @@ fn stage_and_publish_journal(
         }
         _ => stable,
     };
-    let (boot, initial) = bootstrap_repairs(guard_source)?;
+    let (boot, initial) = if matches!(operation, InPlaceOperation::Quick) {
+        let (boot, fixes) = bootstrap_boot(guard_source)?;
+        if !fixes.is_empty() {
+            return Err(reject("boot copies need structural repair; run --repair"));
+        }
+        // Derive guards from the actual primary and mirror, without MFT reconstruction.
+        completion::volume_flag_patches(stable, &RepairPlan::new(length)?, boot, |flags| {
+            InPlaceOperation::Quick.completed_flags(flags)
+        })?;
+        (boot, fixes)
+    } else {
+        bootstrap_repairs(guard_source)?
+    };
     let mut bootstrap = RepairPlan::new(length)?;
     for patch in initial {
         bootstrap.push(patch)?;
@@ -1374,7 +1458,8 @@ fn stage_and_publish_journal(
             parent.sync_all()?;
             stop()?; // Active journal retired without touching a clean volume.
         }
-        progress(RepairProgress::new(Phase::Complete, 0, 0));
+        progress.next();
+        progress.report(RepairProgress::new(Phase::Complete, 0, 0));
         return Ok(None);
     }
     let attr = record.stream(ntfs_rs::volume_info::ATTR_VOLUME_INFORMATION, &[])?;
@@ -1410,8 +1495,11 @@ fn stage_and_publish_journal(
         let mut original = [0; 2];
         read_in_place_range(device, direct, physical, &mut original)?;
         let original_u16 = u16::from_le_bytes(original);
-        let guard_target =
-            if force_full_check { force_full_check_flags(original_u16) } else { operation.completed_flags(original_u16) };
+        let guard_target = if force_full_check {
+            force_full_check_flags(original_u16)
+        } else {
+            operation.completed_flags(original_u16)
+        };
         if (original_u16 | ntfs_rs::volume_info::VOLUME_IS_DIRTY) != dirty_u16 || guard_target != target_flags {
             return Err(reject("bootstrap changed volume flags before dirty-guard admission"));
         }
@@ -1423,10 +1511,12 @@ fn stage_and_publish_journal(
         .collect();
     // Clear the mirror first; the primary dirty flag is the final gate.
     finalizers.reverse();
+    progress.next();
     let count = changes.len() as u64 + 4;
-    let total = changes.iter().try_fold(operation.header_bytes() as u64 + 8 + 4 * 20, |sum, patch| -> io::Result<u64> {
-        sum.checked_add(16 + 2 * patch?.after.len() as u64).ok_or_else(|| reject("journal size overflow"))
-    })?;
+    let total =
+        changes.iter().try_fold(operation.header_bytes() as u64 + 8 + 4 * 20, |sum, patch| -> io::Result<u64> {
+            sum.checked_add(16 + 2 * patch?.after.len() as u64).ok_or_else(|| reject("journal size overflow"))
+        })?;
     crate::cancellation::checkpoint()?;
     let _journal_publication = crate::cancellation::defer();
     let nonce = unique_nonce()?;
@@ -1450,7 +1540,7 @@ fn stage_and_publish_journal(
             writer.write_all(bytes)?;
             crc = repair_checksum(crc, bytes);
             written += bytes.len() as u64;
-            progress(RepairProgress::new(Phase::Journal, written.div_ceil(512), total.div_ceil(512)));
+            progress.report(RepairProgress::new(Phase::Journal, written.div_ceil(512), total.div_ceil(512)));
             Ok(())
         };
         emit(operation.magic())?;
@@ -1473,7 +1563,8 @@ fn stage_and_publish_journal(
                     emit(&index_policy_word(recovery.index_audit).to_le_bytes())?;
                 }
             }
-            InPlaceOperation::Repair
+            InPlaceOperation::Quick
+            | InPlaceOperation::Repair
             | InPlaceOperation::NativeSpotfix
             | InPlaceOperation::Replay(Mode::Replay(_) | Mode::Summaries(_)) => {}
         }
