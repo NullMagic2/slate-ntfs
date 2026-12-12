@@ -125,6 +125,8 @@ const CAPABILITIES: &str = concat!(
     ",\"spotfix_queue_versions\":[3,4,5]",
     ",\"spotfix_stable_volume_identity\":true",
     ",\"spotfix_targeted_classes\":[\"ea-summary\",\"allocation-bitmap\",\"hardlink-count\",\"reparse-flag\"]",
+    ",\"quick_repair_scope\":\"journal-and-recorded-targets\"",
+    ",\"quick_repair_full_audit_required\":false",
     ",\"spotfix_full_audit_required\":true",
     ",\"spotfix_exported_command_version\":1",
     ",\"spotfix_native_log_acknowledgement\":true",
@@ -329,11 +331,7 @@ fn main() {
     let command = match first.to_str().unwrap_or("") {
         _ if quick_repair => "--repair",
         "--auto" => "--repair",
-        "--quick-check" | "--quick-repair" => {
-            check_options.index_check = IndexCheck::Quick;
-            index_options_set = true;
-            "--repair"
-        }
+        "--quick-check" | "--quick-repair" => "--repair",
         command => command,
     };
     if (unmount_requested || schedule_if_busy) && command != "--repair" {
@@ -417,6 +415,7 @@ fn main() {
     let intent_set = maintenance.cleanup_security
         || recover_data
         || maintenance.rescan_bad_clusters
+        || targeted
         || index_options_set
         || check_options.skip_directory_cycles
         || repair_log_bytes.is_some();

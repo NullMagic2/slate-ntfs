@@ -1,13 +1,13 @@
 # Module: ntfs_permissions.package
 # Purpose: Configure the permissions frontend and privileged policy crate.
 # Created: 2026-10-02
-# Architecture: Cargo builds the shared policy library and its GTK and backend command adapters.
+# Architecture: Cargo builds the shared policy library and its HexTk and backend command adapters.
 
 [package]
 name = "slate-ntfs-permissions"
 version = "0.8.2"
 edition = "2021"
-description = "NTFS Permissions Manager (GTK 3) and its privileged backend"
+description = "NTFS Permissions Manager (HexTk) and its privileged backend"
 license = "MIT"
 publish = false
 
@@ -17,15 +17,22 @@ path = "src/lib.rs"
 
 [features]
 default = ["gui"]
-# The root backend (slate-ntfs-policy) is built without GTK.
-gui = ["dep:gtk"]
+# The root backend (slate-ntfs-policy) is built without HexTk.
+gui = ["dep:hex-toolkit"]
 
 [dependencies]
 libc = "0.2"
 serde_json = "1"
 # Validate every generated SID map with the driver's own parser.
 slate-ntfs = { path = "../.." }
-gtk = { version = "0.18", optional = true }
+slate-ntfs-tools = { path = "../../src/tools" }
+# Build with the matching libhextk-dev package from the Slate release.
+# Use only the two custom crates from libhextk-dev. A registry replacement
+# would prevent Cargo from resolving Slate's own dependencies.
+hex-toolkit = { path = "/usr/share/hextk/rust-vendor/hex-toolkit-0.5.0", features = ["optical-kerning"], optional = true }
+
+[patch.crates-io]
+harfrust = { path = "/usr/share/hextk/rust-vendor/harfrust-0.14.0+hex.1" }
 
 [[bin]]
 name = "slate-ntfs-policy"

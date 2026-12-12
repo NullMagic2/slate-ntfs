@@ -1359,12 +1359,9 @@ pub(super) fn bad_record(context: &mut Context<'_>, record: Record<'_>) -> io::R
             Frs::Live(family) => family,
         }
     };
-    let mut work = context.fork()?;
-    let step = fix_live_record(&mut work, family)?;
-    if matches!(step, Step::Fixed) {
-        context.adopt(work);
-    }
-    Ok(step)
+    crate::progress_display::FileProgress::new().record(number, &Mft::from_decoded(&family.logical)?);
+    // Dispatch already stages this command in an isolated plan.
+    fix_live_record(context, family)
 }
 
 /// VerifyAndFixFrsSd (180071914): an inline $SECURITY_DESCRIPTOR that does
@@ -1754,8 +1751,9 @@ fn fix_live_record(work: &mut Context<'_>, family: RepairFamily) -> io::Result<S
         .into_iter()
         .filter(|counted| *counted)
         .count() as u16;
-    if !name_changes.is_empty() && le16(members.base(), record_layout::LINK_COUNT_OFFSET) != links {
+    if number >= FIRST_FILE_RECORD && links != 0 && le16(members.base(), record_layout::LINK_COUNT_OFFSET) != links {
         e::p16(members.base(), record_layout::LINK_COUNT_OFFSET, links)?;
+        fixes.push("hardlink-count".into());
     }
     // MFT bit of each in-use family member (FrsVerify end, VerifyAndFixMultiFrsFile).
     let bitmap = mft.stream(ATTR_BITMAP, &[])?;
@@ -1834,8 +1832,7 @@ fn fix_live_record(work: &mut Context<'_>, family: RepairFamily) -> io::Result<S
 
 // ----- AllocateRecord -------------------------------------------------------
 
-/// NTFS_SPOTFIX_COMMANDS::FRSAllocate (18007b9a0): if the attribute still maps
-/// the logged range in one run and every cluster of it is free, allocate it.
+/// Preserve allocated bits and restore missing bits only inside the logged mapping.
 fn allocate(context: &mut Context<'_>, request: &AllocationRequest<'_>) -> io::Result<Step> {
     let count = u64::from(request.clusters);
     {
@@ -1847,6 +1844,8 @@ fn allocate(context: &mut Context<'_>, request: &AllocationRequest<'_>) -> io::R
             Frs::Corrupt(reason) => return Ok(Step::Failed(reason)),
             Frs::Live(family) => family,
         };
+        crate::progress_display::FileProgress::new()
+            .record(reference_number(request.reference), &Mft::from_decoded(&family.logical)?);
         let Stream::Runs(runs) = query_stream(&family, request.kind, request.name)? else {
             return Ok(Step::Clean);
         };
@@ -1857,14 +1856,40 @@ fn allocate(context: &mut Context<'_>, request: &AllocationRequest<'_>) -> io::R
         }
         let image = volume_bitmap(&mut volume, &mft)?;
         let bitmap = Mft::from_decoded(&image)?.stream(ATTR_DATA, &[])?;
-        // IsFree over the whole range; a partly allocated range is left alone.
-        if allocated_count(&mut volume, bitmap, request.lcn, count)? != 0 {
+        if allocated_count(&mut volume, bitmap, request.lcn, count)? == count {
             return Ok(Step::Clean);
         }
     }
     println!("spotfix_allocate frn={} lcn={} clusters={count}", reference_number(request.reference), request.lcn);
     set_clusters(context, request.lcn, count, true)?;
     Ok(Step::Fixed)
+}
+
+/// Acknowledging a range must not hide a second hole in the same stream.
+/// Check after all queued commands so adjacent requests can complete together.
+pub(super) fn verify_allocation(context: &Context<'_>, request: &AllocationRequest<'_>) -> io::Result<()> {
+    let mut volume = context.volume()?;
+    let zero = checker::consistency::mft_image(&mut volume)?;
+    let mft = Mft::from_decoded(&zero)?;
+    let Frs::Live(family) = frs_structure(&mut volume, &mft, request.reference, false)? else {
+        return Err(reject("allocation target is stale; run --repair"));
+    };
+    let Stream::Runs(runs) = query_stream(&family, request.kind, request.name)? else {
+        return Err(reject("allocation stream changed; run --repair"));
+    };
+    if !maps_range(&runs, request.vcn, request.lcn, u64::from(request.clusters)) {
+        return Err(reject("allocation mapping changed; run --repair"));
+    }
+    let image = volume_bitmap(&mut volume, &mft)?;
+    let bitmap = Mft::from_decoded(&image)?.stream(ATTR_DATA, &[])?;
+    for run in runs {
+        if let Some(lcn) = run.lcn {
+            if allocated_count(&mut volume, bitmap, lcn, run.len)? != run.len {
+                return Err(reject("target stream has unrecorded allocation damage; run --repair"));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn allocate_record(context: &mut Context<'_>, record: Record<'_>) -> io::Result<Step> {

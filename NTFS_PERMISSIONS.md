@@ -48,7 +48,40 @@ The same controls are available everywhere:
 - Desktop configuration `/etc/slate-ntfs/permissions/<UUID>.conf`, edited by the
   **NTFS Permissions Manager** app. Its *Simple* mode shows these as Read / Write / Execute for
   Owner, Group and Everyone else (Read gives folders r+x, Write needs Read, Execute runs
-  programs); its *Strict* mode sets per-person Windows levels.
+  programs). Its *Strict* mode sets per-person Windows levels.
+
+The panel embeds 256×256 Yaru drive icons, 64×48 language flags and
+Ubuntu Regular, Medium and Bold. It renders vector icons at four times
+their layout dimensions. HexTk scales these images to the display density
+while keeping button sizes and spacing unchanged.
+It keeps the system font map for monospace device names and characters
+missing from Ubuntu. To rebuild the panel, use the matching
+`libhextk-dev` package (0.5.0-1+hexface7+slate29) from the Slate release.
+The installed app runs without the SDK or a system icon theme.
+
+The panel keeps fractional advances and uses the font's own kerning first.
+HexTk applies optical kerning to eligible Latin pairs that begin with an
+uppercase letter and have no font adjustment. Its renderer
+follows [WebKit's Core Text drawing policy](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/platform/graphics/coretext/FontCascadeCoreText.cpp#L316-L335)
+for antialiased text, separating [glyph positioning](https://developer.apple.com/documentation/coregraphics/cgcontext/setshouldsubpixelpositionfonts%28_%3A%29)
+from [position quantization](https://developer.apple.com/documentation/coregraphics/cgcontext/setshouldsubpixelquantizefonts%28_%3A%29).
+At integer scales HexTk first rounds the horizontal position to the nearest
+quarter pixel. It can then shift the outline by up to a quarter pixel to
+align a long vertical stroke. These are HexTk choices. Fractional scales
+keep the original horizontal positions. HexTk fits separated parts of a
+ligature independently so the dot over an i cannot stretch the hook of an f.
+The Rust renderer computes grayscale coverage at the output size.
+
+In *Repair*, quick repair handles recorded problems and pending journal work.
+Choose full repair to look for unrecorded damage. Both use `ntfs-chkdsk`
+and request an ordinary unmount. *Check only* requires an unmounted volume
+and reports findings without repair. Progress includes sampled filenames
+and record numbers when available.
+
+*Format* creates a new NTFS filesystem on an unmounted NTFS partition.
+It erases access to the existing files. Review the selected device and type
+its exact path to confirm. The formatter checks the volume serial again
+after obtaining exclusive access.
 
 NTFS stores owner and group SIDs, an ordered DACL, and an optional SACL in a
 self-relative security descriptor. An absent DACL, a null DACL, and an empty

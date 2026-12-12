@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
 Module: permissions.authorization_policy
-Purpose: Define the privileged authorization action for saving drive permissions.
+Purpose: Define the privileged authorization action for NTFS drive administration.
 Created: 2026-10-02
 Architecture: PolicyKit checks this action before launching the policy backend; the backend
 validates and applies the requested policy.
@@ -12,18 +12,18 @@ validates and applies the requested policy.
   <vendor>Slate NTFS</vendor>
   <icon_name>slate-ntfs-permissions</icon_name>
   <action id="org.slate-ntfs.permissions.save">
-    <description>Change NTFS drive permissions</description>
-    <description xml:lang="pt_BR">Alterar permissões de unidades NTFS</description>
-    <description xml:lang="es">Cambiar permisos de unidades NTFS</description>
-    <description xml:lang="el">Αλλαγή δικαιωμάτων μονάδων NTFS</description>
-    <message>Authentication is required to change who can use NTFS drives</message>
-    <message xml:lang="pt_BR">É necessária autenticação para alterar quem pode usar unidades NTFS</message>
-    <message xml:lang="es">Se requiere autenticación para cambiar quién puede usar las unidades NTFS</message>
-    <message xml:lang="el">Απαιτείται έλεγχος ταυτότητας για να αλλάξει ποιος μπορεί να χρησιμοποιεί μονάδες NTFS</message>
+    <description>Manage NTFS volumes</description>
+    <description xml:lang="pt_BR">Gerenciar volumes NTFS</description>
+    <description xml:lang="es">Administrar volúmenes NTFS</description>
+    <description xml:lang="el">Διαχείριση τόμων NTFS</description>
+    <message>Authenticate to manage NTFS permissions, check, repair or format volumes</message>
+    <message xml:lang="pt_BR">Autentique-se para gerenciar permissões NTFS, verificar, reparar ou formatar volumes</message>
+    <message xml:lang="es">Autentíquese para administrar permisos NTFS, comprobar, reparar o formatear volúmenes</message>
+    <message xml:lang="el">Απαιτείται ταυτοποίηση για διαχείριση δικαιωμάτων NTFS, έλεγχο, επιδιόρθωση ή διαμόρφωση τόμων</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/slate-ntfs/slate-ntfs-policy</annotate>
   </action>

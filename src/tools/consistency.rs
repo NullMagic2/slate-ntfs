@@ -1479,7 +1479,7 @@ pub fn audit_with_progress(
 }
 
 /// Records between two progress reports of a scan over the MFT.
-const PROGRESS_RECORD_INTERVAL: u64 = 256;
+pub(crate) const PROGRESS_RECORD_INTERVAL: u64 = 256;
 // MFT, families, names, security, allocation, indexes, system metadata, mirrors.
 const AUDIT_PROGRESS_BOUNDS: &[u32] = &[0, 35, 45, 50, 60, 70, 90, 98, 100];
 
@@ -1771,6 +1771,7 @@ pub(crate) fn audit_reader_with_progress(
         ea_canonical: vec![0; ntfs_rs::ea::MAX_STREAM],
     };
     let mut mft_bits = [0; BITMAP_READ_BYTES];
+    let mut files = crate::progress_display::FileProgress::new();
     let mut security_references = DiskInventory::new();
     let clusters = boot.total_sectors / u64::from(boot.sectors_per_cluster);
     for number in 0..slots {
@@ -1796,6 +1797,7 @@ pub(crate) fn audit_reader_with_progress(
                 continue;
             }
         };
+        files.record(number, &record);
         let flags = record.flags()?;
         if flags & record_layout::IN_USE == 0 {
             out.finding("mft-bitmap-used", Some(number), "bitmap allocates a free record");
@@ -2109,6 +2111,7 @@ pub(crate) fn audit_reader_with_progress(
     scan_progress(&mut progress.callback(), Phase::Directories, boot, 0, slots);
     let mut links = DiskInventory::new();
     let mut entries = index_check::Entries::new()?;
+    let mut files = crate::progress_display::FileProgress::new();
     for item in records.iter() {
         let (number, metadata) = item?;
         scan_progress(&mut progress.callback(), Phase::Directories, boot, number, slots);
@@ -2117,6 +2120,7 @@ pub(crate) fn audit_reader_with_progress(
         }
         volume.read_mft_record(&mft, number, &mut buffers.raw)?;
         let directory = MftRecord::parse(&mut buffers.raw, boot.bytes_per_sector)?;
+        files.record(number, &directory);
         out.directories += 1;
         let validated_list =
             metadata.has_attribute_list && audit_slot(&mut directory_lists_in_base, number, None)?.is_some();

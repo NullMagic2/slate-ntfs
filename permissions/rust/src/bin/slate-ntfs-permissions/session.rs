@@ -1,7 +1,7 @@
 //! Module: ntfs_permissions::session
 //! Purpose: Keep one administrator helper for the frontend session.
 //! Created: 2026-10-01
-//! Architecture: The GTK application starts the policy server through pkexec at launch;
+//! Architecture: The HexTk panel unlocks the policy server through pkexec on demand;
 //! requests share that process so authentication occurs once.
 
 use ntfs_permissions::core;
@@ -32,9 +32,6 @@ pub enum Refusal {
 
 impl RootSession {
     pub fn active(&self) -> bool {
-        if core::is_root() {
-            return true;
-        }
         let mut guard = self.helper.lock().unwrap();
         match guard.as_mut() {
             Some(helper) => matches!(helper.child.try_wait(), Ok(None)),
@@ -44,20 +41,19 @@ impl RootSession {
 
     /// Blocking (run it off the main thread). None on success.
     pub fn start(&self) -> Option<Refusal> {
-        if core::is_root() {
-            return None;
-        }
-        let mut child = match Command::new("pkexec")
-            .arg(HELPER)
-            .arg("serve")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(_) => return Some(Refusal::Text("The pkexec program is not installed.")),
+        // Root and ordinary desktop sessions use the same request validation.
+        let mut command = if core::is_root() {
+            Command::new(HELPER)
+        } else {
+            let mut command = Command::new("pkexec");
+            command.arg(HELPER);
+            command
         };
+        let mut child =
+            match command.arg("serve").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+                Ok(child) => child,
+                Err(_) => return Some(Refusal::Text("The pkexec program is not installed.")),
+            };
         let input = child.stdin.take().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
@@ -88,35 +84,25 @@ impl RootSession {
     }
 
     /// Blocking. Sends one request to the helper and returns its result.
-    pub fn request(&self, message: &Value) -> Result<Value, String> {
-        if core::is_root() {
-            if message.get("cmd").and_then(Value::as_str) == Some("save") {
-                if let Some(Value::Object(changes)) = message.get("changes") {
-                    return Ok(ntfs_permissions::core::save_and_apply(
-                        std::path::Path::new(ntfs_permissions::core::POLICY_DIR),
-                        changes,
-                    ));
-                }
-            }
-            if message.get("cmd").and_then(Value::as_str) == Some("rename") {
-                let uuid = message.get("uuid").and_then(Value::as_str).unwrap_or("");
-                let label = message.get("label").and_then(Value::as_str).unwrap_or("");
-                let result = ntfs_permissions::label::rename_drive(uuid, label);
-                return Ok(json!({"status": result.status.name(), "message": result.message,
-                    "detail": result.detail}));
-            }
-            return Err("unknown request".into());
-        }
+    pub fn request(&self, message: &Value, progress: impl Fn(Value)) -> Result<Value, String> {
         let mut guard = self.helper.lock().unwrap();
         let helper = guard.as_mut().ok_or("administrator session ended")?;
         let ended = |e: std::io::Error| format!("administrator session ended ({e})");
         writeln!(helper.input, "{message}").map_err(ended)?;
         helper.input.flush().map_err(ended)?;
         let mut line = String::new();
-        if helper.output.read_line(&mut line).map_err(ended)? == 0 {
-            return Err("administrator session ended".into());
-        }
-        let reply: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        let reply = loop {
+            line.clear();
+            if helper.output.read_line(&mut line).map_err(ended)? == 0 {
+                return Err("administrator session ended".into());
+            }
+            let event: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            if event.get("progress").is_some() {
+                progress(event);
+            } else {
+                break event;
+            }
+        };
         if reply.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(reply.get("error").and_then(Value::as_str).unwrap_or("request failed").to_owned());
         }

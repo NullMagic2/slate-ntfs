@@ -183,17 +183,28 @@ if [[ -f "$package/DEBIAN/conffiles.extra" ]]; then
     rm "$package/DEBIAN/conffiles.extra"
 fi
 install -m 0755 "$here/mount-ntfs" "$package/sbin/mount.ntfs"
-# NTFS Permissions: GTK 3 per-drive access manager and its privileged backend.
+# Statically link the HexTk Rust crates into the desktop panel.
 perm="$repo/permissions"
-# Native Rust + GTK 3 programs (needs libgtk-3-dev on the build host). The
-# window links GTK; the root helper is built without it. Clear the static
-# musl flags exported above: they would also disable proc-macro crates here.
+# The SDK supplies the GUI crates at build time. Keep Slate's offline
+# dependencies alongside them without modifying either vendor tree.
+sdk=/usr/share/hextk/rust-vendor
+raster_license="$sdk/ab_glyph_rasterizer-0.1.10/LICENSE"
+if [[ ! -f "$raster_license" ]]; then
+    echo 'Install the matching libhextk-dev package from the Slate release to build the panel' >&2
+    exit 1
+fi
+for crate in "$sdk"/*; do
+    [[ -e "$stage/vendor-perm/${crate##*/}" ]] || ln -s "$crate" "$stage/vendor-perm/"
+done
 (cd "$perm/rust" && RUSTFLAGS='' cargo build --release --locked --offline \
     --config 'source.crates-io.replace-with="vendored-sources"' \
     --config "source.vendored-sources.directory=\"$stage/vendor-perm\"" \
     --target-dir "$CARGO_TARGET_DIR/permissions")
 install -D -m 0755 "$CARGO_TARGET_DIR/permissions/release/slate-ntfs-permissions" "$package/usr/bin/slate-ntfs-permissions"
 install -D -m 0755 "$CARGO_TARGET_DIR/permissions/release/slate-ntfs-policy" "$package/usr/lib/slate-ntfs/slate-ntfs-policy"
+install -D -m 0644 "$sdk/hex-toolkit-0.5.0/LICENSE" "$package/usr/share/doc/slate-ntfs/HexTk-LICENSE"
+install -D -m 0644 "$raster_license" "$package/usr/share/doc/slate-ntfs/ab_glyph_rasterizer-LICENSE"
+install -D -m 0644 "$perm/fonts/LICENCE.txt" "$package/usr/share/doc/slate-ntfs/Ubuntu-Font-LICENCE"
 # One shortcut per person at login: desktop icon, or the Dash on icon-less GNOME.
 install -D -m 0755 "$perm/desktop-shortcut" "$package/usr/lib/slate-ntfs/desktop-shortcut"
 install -D -m 0644 "$perm/slate-ntfs-desktop-shortcut.desktop" "$package/etc/xdg/autostart/slate-ntfs-desktop-shortcut.desktop"
@@ -242,7 +253,7 @@ Section: kernel
 Priority: optional
 Architecture: $arch
 Maintainer: Slate NTFS contributors <slate-ntfs@example.invalid>
-Depends: python3, python3-cryptography, libkeyutils1, libgtk-3-0t64 | libgtk-3-0, pkexec | policykit-1, acl, udisks2, udev, util-linux, dkms, initramfs-tools, kmod, build-essential, binutils, dwarves, ca-certificates, $headers, libc6 (>= $min_libc), libgcc-s1$rust_dependencies
+Depends: python3, python3-cryptography, libkeyutils1, libx11-6, pkexec | policykit-1, acl, udisks2, udev, util-linux, dkms, initramfs-tools, kmod, build-essential, binutils, dwarves, ca-certificates, $headers, libc6 (>= $min_libc), libgcc-s1$rust_dependencies
 Conflicts: ntfs-3g
 Description: Slate NTFS driver and tools for $label
  DKMS builds slate-ntfs for the running kernel and future kernel updates.

@@ -1,10 +1,13 @@
 //! Module: ntfs_permissions::slate_ntfs_policy
 //! Purpose: Serve privileged drive-policy, mount-option and label requests.
 //! Created: 2026-10-01
-//! Architecture: The GTK session sends line-delimited JSON to this root helper. options
+//! Architecture: The HexTk session sends line-delimited JSON to this root helper. options
 //! supplies mount policy; save persists and applies changes; serve handles
 //! session requests. Defaults allow only the mounting user. Environment
 //! settings are never trusted because pkexec runs this process as root.
+
+#[path = "../maintenance.rs"]
+mod maintenance;
 
 use ntfs_permissions::core;
 use serde_json::{json, Value};
@@ -34,6 +37,15 @@ fn serve() -> i32 {
             Ok(request) => match (request.get("cmd").and_then(Value::as_str), request.get("changes")) {
                 (Some("save"), Some(Value::Object(changes))) => {
                     json!({"ok": true, "result": core::save_and_apply(dir, changes)})
+                }
+                (Some("repair" | "format"), _) => {
+                    match maintenance::execute(&request, |event| {
+                        // A closed window must not interrupt a journaled operation.
+                        let _ = reply(&mut out, &event);
+                    }) {
+                        Ok(result) => json!({"ok": true, "result": result}),
+                        Err(error) => json!({"ok": false, "error": error}),
+                    }
                 }
                 (Some("ping"), _) => json!({"ok": true, "result": "pong"}),
                 (Some("rename"), _) => {

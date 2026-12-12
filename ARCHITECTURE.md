@@ -1022,21 +1022,24 @@ ntfs_utils/
 │   └── bin/                    ntfs-format, ntfs-mount, ntfs-permissions, ntfs-run
 └── python/                     Python bindings for the userspace library
 
-permissions/rust/               GTK permissions manager and privileged policy backend
+permissions/rust/               HexTk drive manager and privileged policy backend
 └── src/
     ├── lib.rs                  Shared policy/UI library module root
     ├── core.rs                 Policies, accounts, SID maps and save/apply workflow
     ├── mount.rs                Live mount inspection, safe remount and verification
     ├── label.rs                Journaled volume-label updates
+    ├── maintenance.rs          Validated checker and formatter requests, live progress
     ├── i18n.rs                 Language selection, translation lookup and private catalogs
     └── bin/
         ├── slate-ntfs-policy.rs Administrator backend and mount-option CLI
         └── slate-ntfs-permissions/
-            ├── main.rs         GTK application entry point
+            ├── main.rs         HexTk application entry point
             ├── model.rs        Saved selections, pending edits and live mount state
-            ├── window.rs       Permission controls, mount warnings and retry action
+            ├── window.rs       Drives, Users, Repair and Format tabs and confirmations
+            ├── rounded.rs      Rounded panel backgrounds and control borders
+            ├── typography.rs   Panel font map and embedded Ubuntu text faces
             ├── session.rs      Authenticated administrator-helper session
-            └── icons.rs        Interface icon and avatar loading
+            └── icons.rs        Embedded Yaru drive images and interface glyphs
 
 tests/                         Integration support, Windows cases, and saved results
 ├── writing/                   Matrix snapshot, renderer and compaction recovery runner

@@ -326,6 +326,15 @@ fn image_in_use(meta: &fs::Metadata) -> io::Result<bool> {
 /// This destroys the old filesystem. Never creates a partition table or image.
 /// Uses the caller's filesystem credentials, not a simulated UID/SID policy.
 pub fn format_device(path: impl AsRef<Path>, options: &FormatOptions) -> OperationResult {
+    format_selected_device(path, options, None)
+}
+
+/// Bind desktop confirmation to the original NTFS volume after exclusive open.
+pub fn format_selected_device(
+    path: impl AsRef<Path>,
+    options: &FormatOptions,
+    expected_serial: Option<u64>,
+) -> OperationResult {
     if options.label.encode_utf16().count() > 128
         || options.label.chars().any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
     {
@@ -367,6 +376,14 @@ pub fn format_device(path: impl AsRef<Path>, options: &FormatOptions) -> Operati
             check_rc(unsafe { libc::ioctl(file.as_raw_fd(), 0x80081272_u64 as _, &mut size) })?;
             (size, logical_sector as u32)
         };
+        if let Some(serial) = expected_serial {
+            use std::os::unix::fs::FileExt;
+            let mut boot = [0; ntfs_rs::boot::BOOT_SECTOR_BYTES];
+            file.read_exact_at(&mut boot, 0)?;
+            if !ntfs_rs::boot::BootSector::parse(&boot).is_ok_and(|sector| sector.serial_number == serial) {
+                return Err(io::Error::other("selected NTFS volume changed before format"));
+            }
+        }
         let plan = crate::format_backend::Plan::new(size, options, device_sector)?;
         if options.dry_run {
             return Ok(OperationResult::new(Status::Success, plan.summary()));

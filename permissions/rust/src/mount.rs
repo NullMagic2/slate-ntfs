@@ -2,7 +2,7 @@
 //! Purpose: inspect live mount state and apply saved permissions safely.
 //! Created: 2026-10-01
 //! Architecture: the privileged policy backend calls this module to remount
-//! drives; the GTK model reads it to show actual read-only state. The kernel
+//! drives; the panel model reads it to show actual read-only state. The kernel
 //! writer remains responsible for deciding whether NTFS can accept writes.
 
 use crate::core::{Applied, Outcome, Result};

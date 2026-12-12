@@ -1,7 +1,7 @@
 # Module: permissions.desktop_entry
 # Purpose: Expose the NTFS Permissions Manager to desktop launchers.
 # Created: 2026-10-02
-# Architecture: Launches the installed GTK frontend; the privileged policy backend owns changes
+# Architecture: Launches the installed HexTk frontend; the privileged policy backend owns changes
 # to mounted drives.
 
 [Desktop Entry]
@@ -17,15 +17,15 @@ GenericName[pt_BR]=Permissões NTFS
 GenericName[pt]=Permissões NTFS
 GenericName[es]=Permisos NTFS
 GenericName[el]=Δικαιώματα NTFS
-Comment=Choose who can read and change your NTFS drives
-Comment[pt_BR]=Escolha quem pode ler e alterar suas unidades NTFS
-Comment[pt]=Escolha quem pode ler e alterar as suas unidades NTFS
-Comment[es]=Elige quién puede leer y cambiar tus unidades NTFS
-Comment[el]=Επιλέξτε ποιος μπορεί να διαβάζει και να αλλάζει τις μονάδες NTFS σας
+Comment=Manage permissions, check, repair or format NTFS volumes
+Comment[pt_BR]=Gerencie permissões, verifique, repare ou formate volumes NTFS
+Comment[pt]=Gerir permissões, verificar, reparar ou formatar volumes NTFS
+Comment[es]=Administre permisos, compruebe, repare o formatee volúmenes NTFS
+Comment[el]=Διαχείριση δικαιωμάτων, έλεγχος, επιδιόρθωση ή διαμόρφωση τόμων NTFS
 Icon=slate-ntfs-permissions
 Exec=slate-ntfs-permissions
 Terminal=false
-Categories=System;Filesystem;GTK;
+Categories=System;Filesystem;
 Keywords=NTFS;Windows;drive;disk;permission;permissions;manager;users;group;share;access;
 Keywords[pt_BR]=NTFS;Windows;unidade;disco;permissão;permissões;gerenciador;usuários;grupo;compartilhar;acesso;permission;manager;
 Keywords[pt]=NTFS;Windows;unidade;disco;permissão;permissões;gestor;gerenciador;utilizadores;grupo;partilhar;acesso;permission;manager;

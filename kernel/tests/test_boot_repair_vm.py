@@ -155,6 +155,57 @@ case "$mode" in
         test "$(cat "$root/witness.txt")" = 'retained B24 file contents'
         umount "$root"
         ;;
+    panel)
+        test -b /dev/vda1
+        test "$(blkid -s UUID -o value /dev/vda1)" = "$uuid"
+        policy=/usr/lib/slate-ntfs/slate-ntfs-policy
+        request()
+        {
+            printf '{"device":"/dev/vda1","uuid":"%s",%s}\n' "$uuid" "$1" | "$policy" serve >/run/panel.out
+            cat /run/panel.out
+        }
+        request '"cmd":"repair","mode":"quick"'
+        grep -q 'Recorded repairs verified' /run/panel.out
+        grep -q '"file":"[^"]*  #36"' /run/panel.out
+        before=$(sha256sum "$device")
+        request '"cmd":"repair","mode":"quick"'
+        grep -q 'No recorded repairs needed' /run/panel.out
+        test "$(sha256sum "$device")" = "$before"
+        request '"cmd":"repair","mode":"check"'
+        grep -q 'No filesystem errors found' /run/panel.out
+        grep -q 'progress":"scanning file records' /run/panel.out
+        grep -q '"percent":100' /run/panel.out
+        request '"cmd":"repair","mode":"full"'
+        grep -q 'progress":"scanning file records' /run/panel.out
+        grep -q '"success":true' /run/panel.out
+        before=$(sha256sum "$device")
+        request '"cmd":"format","mode":"quick","label":"PANEL","confirm":"/dev/vda2"'
+        grep -q '"ok":false' /run/panel.out
+        if ntfs-format "$device" --expect-uuid 0 --yes; then exit 1; fi
+        test "$(sha256sum "$device")" = "$before"
+        request '"cmd":"format","mode":"quick","label":"PANEL","confirm":"/dev/vda1"'
+        grep -q 'NTFS format verified' /run/panel.out
+        test "$(blkid -p -s LABEL -o value /dev/vda1)" = PANEL
+        "$checker" --check /dev/vda1
+        ;;
+    quick-partial|quick-stale)
+        before=$(sha256sum "$device")
+        result=0
+        "$checker" --quick "$device" >/run/refusal.out 2>/run/refusal.err || result=$?
+        cat /run/refusal.out /run/refusal.err
+        test "$result" -eq 4
+        grep -q 'run --repair' /run/refusal.err
+        test "$(sha256sum "$device")" = "$before"
+        ;;
+    quick-links)
+        result=0
+        SLATE_NTFS_PROGRESS_FILES=1 "$checker" --progress --quick-repair "$device" >/run/links.out 2>/run/links.err || result=$?
+        cat /run/links.out /run/links.err
+        test "$result" -eq 1
+        grep -q 'hardlink-count' /run/links.out
+        grep -q '^progress_file ' /run/links.err
+        "$checker" --check "$device"
+        ;;
     quick-queued)
         "$checker" --spotfix-status "$device" | grep 'metadata_requests=1'
         result=0
@@ -378,6 +429,10 @@ def stage(args, mode, volume_uuid, store_uuid):
             ('/usr/lib/systemd/systemd-udevd', '/usr/lib/systemd/systemd-udevd'),
         ]:
             guest.copy_program(root, source, destination)
+        if mode == 'panel':
+            guest.copy_program(root, args.policy, '/usr/lib/slate-ntfs/slate-ntfs-policy')
+            guest.copy_program(root, args.formatter, '/usr/bin/ntfs-format')
+            guest.copy_program(root, '/usr/bin/lsblk')
         for name in ['cp', 'find', 'stat', 'tail', 'sed', 'awk', 'tr', 'reboot', 'halt', 'sha256sum']:
             (root / 'bin' / name).symlink_to('busybox')
         shutil.copy2(REPO / 'generate_packages/deb/mount-ntfs', root / 'sbin/mount.ntfsrs')
@@ -503,8 +558,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ['kernel', 'module', 'checker', 'fsck', 'formatter', 'output']:
         parser.add_argument('--' + name, type=Path, required=True)
-    cases = ['prepare', 'schedule', 'interrupt', 'resume', 'cancel', 'duplicate', 'busy-policy', 'fsck-entry', 'ordinary-repair',
-             'quick', 'quick-check', 'quick-repair', 'quick-pending', 'quick-queued',
+    parser.add_argument('--policy', type=Path, help='Slate policy binary for the panel test')
+    cases = ['panel', 'prepare', 'schedule', 'interrupt', 'resume', 'cancel', 'duplicate', 'busy-policy', 'fsck-entry', 'ordinary-repair',
+             'quick', 'quick-check', 'quick-repair', 'quick-pending', 'quick-queued', 'quick-partial', 'quick-links', 'quick-stale',
              'duplicate-storage', 'root-schedule', 'root-interrupt', 'root-resume', 'root-cleanup',
              'direct-special', 'special-busy', 'index-schedule', 'intent-tamper', 'index-interrupt', 'stage-tamper', 'index-resume',
              'resize-schedule', 'resize-interrupt', 'resize-resume', 'surface-schedule', 'surface-interrupt',
@@ -515,6 +571,8 @@ def main():
     parser.add_argument('--qemu', default='qemu-system-x86_64')
     parser.add_argument('--accel', choices=('kvm', 'tcg'), default='kvm')
     options = parser.parse_args()
+    if options.cases and 'panel' in options.cases and (not options.policy or options.cases != ['panel']):
+        parser.error('panel needs --policy and its own disposable partition')
     for name in ['kernel', 'module', 'checker', 'fsck', 'formatter', 'output']:
         setattr(options, name, getattr(options, name).resolve())
     options.output.mkdir(exist_ok=False)
@@ -535,14 +593,33 @@ def main():
         if mode in ['schedule', 'fsck-entry', 'root-schedule', 'index-schedule', 'ordinary-repair',
                     'quick', 'quick-check', 'quick-repair', 'quick-pending']:
             mark_dirty(data)
-        if mode == 'quick-queued':
-            controls = Path(os.environ['SLATE_SPOTFIX_ALLOCATION_CONTROLS'])
-            shutil.copyfile(controls / 'controls/partial.img', data)
+        if mode == 'panel':
+            # Wrap the corrupted fixture in a partition table like the desktop uses.
+            source = Path(os.environ['SLATE_SPOTFIX_RECORD_CONTROLS']) / 'links.img'
+            volume_uuid = uuid(source)
+            length = source.stat().st_size
+            with data.open('wb') as disk, source.open('rb') as image:
+                disk.seek(MIB)
+                shutil.copyfileobj(image, disk, MIB)
+            sector = 512
+            table = f'label: dos\nstart={MIB // sector},size={length // sector},type=7\n'
+            run(['/usr/sbin/sfdisk', '--no-reread', '--wipe', 'never', '--wipe-partitions', 'never', str(data)],
+                input=table, text=True, capture_output=True)
+        if mode in ['quick-links', 'quick-stale']:
+            fixture_dir = Path(os.environ['SLATE_SPOTFIX_RECORD_CONTROLS'])
+            name = 'links' if mode == 'quick-links' else 'stale-damaged'
+            shutil.copyfile(fixture_dir / (name + '.img'), data)
             mark_dirty(data)
             volume_uuid = uuid(data)
-            case = json.loads((controls / 'controls.json').read_text())['cases']['partial']
-            assert case['clusters'] == 1 and case['missing_lcns'] == [case['lcn'], case['lcn'] + 1]
-            assert allocation_bits(data, case['missing_lcns']) == [False, False]
+        if mode in ['quick-queued', 'quick-partial']:
+            controls = Path(os.environ['SLATE_SPOTFIX_ALLOCATION_CONTROLS'])
+            name = 'single' if mode == 'quick-queued' else 'partial'
+            shutil.copyfile(controls / 'controls' / (name + '.img'), data)
+            mark_dirty(data)
+            volume_uuid = uuid(data)
+            case = json.loads((controls / 'controls.json').read_text())['cases'][name]
+            assert case['clusters'] == 1
+            assert not any(allocation_bits(data, case['missing_lcns']))
         if mode == 'quick-pending':
             sys.path.insert(0, str(REPO / 'src/tests/recovery'))
             from test_native_replay import fixture
@@ -578,7 +655,7 @@ def main():
         before = file_digest(data) if unchanged else None
         boot(args, initrd, data, storage, dummy=dummy if mode in ['resume', 'index-resume', 'surface-resume', 'reassess-resume', 'root-resume'] else None, duplicate=duplicate)
         if mode == 'quick-queued':
-            assert allocation_bits(data, case['missing_lcns']) == [True, False]
+            assert allocation_bits(data, case['missing_lcns']) == [True]
         if mode == 'quick-pending':
             text = (output / 'boot.log').read_text(errors='replace')
             percentages = [int(value) for value in re.findall(r'overall \(estimated\) (\d+)%', text)]

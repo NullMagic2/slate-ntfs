@@ -1,7 +1,7 @@
 //! Module: slate_ntfs_permissions::model
 //! Purpose: track saved policies, edits, local accounts and live mount state.
 //! Created: 2026-10-01
-//! Architecture: The GTK window reads this model; core resolves access policy
+//! Architecture: The HexTk window reads this model; core resolves access policy
 //! and mount.rs supplies verified state without granting the GUI root access.
 
 use ntfs_permissions::core::{self, Class, Drive, Group, Level, Mode, Policy, User};
@@ -93,8 +93,8 @@ impl Model {
     }
 
     pub fn edit(&mut self, uuid: &str) -> &mut Policy {
-        let saved = self.saved.get(uuid).cloned().unwrap_or_default();
-        self.edits.entry(uuid.to_owned()).or_insert(saved)
+        let saved = self.saved.get(uuid);
+        self.edits.entry(uuid.to_owned()).or_insert_with(|| saved.cloned().unwrap_or_default())
     }
 
     pub fn owner(&self, uuid: &str, saved: bool) -> Option<u32> {
@@ -105,7 +105,8 @@ impl Model {
         if let Some(gid) = self.policy(uuid, saved).group {
             return Some(gid);
         }
-        self.owner(uuid, saved).and_then(core::getpwuid).map(|p| p.gid)
+        let uid = self.owner(uuid, saved)?;
+        self.user(uid).map(|user| user.gid).or_else(|| core::getpwuid(uid).map(|user| user.gid))
     }
 
     pub fn group_info(&self, gid: u32) -> Option<&Group> {
@@ -206,7 +207,7 @@ impl Model {
     }
 
     pub fn change_count(&self) -> usize {
-        self.changed_drives().len()
+        self.drives.iter().filter(|drive| self.is_changed(&drive.uuid)).count()
     }
 
     pub fn set_mode(&mut self, uuid: &str, mode: Mode) {

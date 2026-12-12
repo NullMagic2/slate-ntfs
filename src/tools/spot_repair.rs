@@ -279,6 +279,7 @@ fn run(
     boot: BootSector,
     plan: RepairPlan,
     original: &checker::NativeSpotfixStatus,
+    quick: bool,
     progress: &mut dyn FnMut(RepairProgress),
 ) -> io::Result<SpotOutcome> {
     let state = original.state.ok_or_else(|| reject("spot repair requires a retained native log"))?;
@@ -293,6 +294,11 @@ fn run(
         crate::cancellation::checkpoint()?;
         progress(RepairProgress::new(Phase::Planning, u64::from(completed), records.len() as u64));
         let record = Record::parse(bytes)?;
+        if let Some(index) = record.index_request()? {
+            if std::env::var_os(crate::progress_display::FILE_PROGRESS_ENV).is_some() {
+                eprintln!("{}{} ", crate::progress_display::FILE_PREFIX, reference_number(index.reference));
+            }
+        }
         let mut command = context.fork()?;
         let step = dispatch(&mut command, record)?;
         if matches!(step, Step::Clean | Step::Fixed) {
@@ -316,6 +322,22 @@ fn run(
         if let Step::Failed(reason) = settle(family::flush_table(&mut context).map(|()| Step::Fixed))? {
             println!("spotfix_table_settle failed={reason}");
             force_full_check = true;
+        }
+    }
+    if quick && !force_full_check {
+        for bytes in &records {
+            let record = Record::parse(bytes)?;
+            if let Some(request) = record.allocation()? {
+                records::verify_allocation(&context, &request)?;
+            }
+            if let Some(reference) = record.record_reference()? {
+                let mut volume = context.volume()?;
+                let zero = checker::consistency::mft_image(&mut volume)?;
+                let mft = MftRecord::from_decoded(&zero)?;
+                if !matches!(frs_verify(&mut volume, &mft, reference, false)?, Frs::Live(_)) {
+                    return Err(reject("file record target is stale or unresolved; run --repair"));
+                }
+            }
         }
     }
     match verify_touched(&context) {
@@ -642,7 +664,7 @@ pub(super) fn native_spotfix_outcome(
     if original.state.is_none_or(|state| state.checkpoint.pending == 0) {
         return Ok(SpotOutcome { plan: empty, force_full_check: false });
     }
-    run(source, boot, empty, &original, progress)
+    run(source, boot, empty, &original, false, progress)
 }
 
 // Quick repair accepts only work named by a validated transaction or corruption record.
@@ -720,7 +742,7 @@ pub(super) fn quick_plan(source: &Path, progress: &mut dyn FnMut(RepairProgress)
     }
     println!("quick_repair_targets={targets} replay_metadata_edits={logged_edits}");
     if queue.commands.records != 0 {
-        let outcome = run(source, boot, changes, &queue, progress)?;
+        let outcome = run(source, boot, changes, &queue, true, progress)?;
         if outcome.force_full_check {
             return Err(reject("queued repair could not be verified; run --repair"));
         }

@@ -208,6 +208,7 @@ pub(super) fn record_repairs(
     let mut bits = (u64::MAX, [0; 8192]);
     let mut extra = RepairPlan::new(patches.length)?;
     let mut original = vec![0; boot.record_bytes as usize];
+    let mut files = crate::progress_display::FileProgress::new();
     for number in 0..slots {
         checker::consistency::scan_progress(progress, Phase::ScanMft, boot, number, slots);
         volume.read_mft_record(&mft, number, &mut original).map_err(|error| {
@@ -268,6 +269,7 @@ pub(super) fn record_repairs(
                 format!("MFT record {number} has no trustworthy decoded copy (source checksum {:016x}): {error}; source bytes preserved",
                     repair_checksum(0, &original))))?;
         let record = MftRecord::from_decoded(&after)?;
+        files.record(number, &record);
         let sequence = record.sequence_number()?;
         if number >= 16 && sequence == 0 {
             return Err(reject("in-use record has a zero sequence number"));

@@ -8,6 +8,7 @@ const USAGE: &str = "usage: ntfs-format DEVICE_OR_IMAGE --yes [OPTIONS] [NUMBER_
 Destructive native Rust NTFS 3.1 data-volume format. Quick is not secure erasure.
   -Q, -f, --quick, --fast       Quick format (default)
   --full                       Zero the selected volume before formatting
+  --expect-uuid HEX            Require this existing NTFS volume serial before formatting
   -L, --label TEXT              Volume label
   -s, --sector-size BYTES       Logical sector size (default: device/512)
   -c, --cluster-size BYTES      Cluster size (default: automatic)
@@ -34,6 +35,7 @@ fn run() -> Option<(OperationResult, bool)> {
     let mut args = std::env::args_os().skip(1);
     let mut path = None;
     let mut options = FormatOptions::default();
+    let mut expected_serial = None;
     let mut yes = false;
     let mut quiet = false;
     let mut verbose = false;
@@ -44,6 +46,9 @@ fn run() -> Option<(OperationResult, bool)> {
                 return Some((OperationResult::new(Status::Success, "slate-ntfs native formatter 0.2"), false))
             }
             Some("--yes") => yes = true,
+            Some("--expect-uuid") if expected_serial.is_none() => {
+                expected_serial = Some(u64::from_str_radix(args.next()?.to_str()?, 16).ok()?);
+            }
             Some("--full") => options.quick = false,
             Some("--quick" | "--fast" | "-Q" | "-f") => options.quick = true,
             Some("--no-action" | "--dry-run" | "-n") => options.dry_run = true,
@@ -87,7 +92,7 @@ fn run() -> Option<(OperationResult, bool)> {
         return None;
     }
     let path = path?;
-    let mut result = format_device(&path, &options);
+    let mut result = ntfs_utils::admin::format_selected_device(&path, &options, expected_serial);
     if verbose && result.is_success() && !options.dry_run {
         options.dry_run = true;
         let plan = format_device(&path, &options);

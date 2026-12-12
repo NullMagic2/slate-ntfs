@@ -12,7 +12,47 @@ use crate::recovery_io::{Phase, RepairProgress, COMPLETE_PERCENT as FULL_PERCENT
 
 /// Cells in the drawn bar.
 const BAR_CELLS: usize = 30;
-const DELEGATED_PROGRESS_ENV: &str = "SLATE_NTFS_DELEGATED_PROGRESS";
+pub const DELEGATED_PROGRESS_ENV: &str = "SLATE_NTFS_DELEGATED_PROGRESS";
+/// Opt in to sampled filenames separately from the stable C progress ABI.
+pub const FILE_PROGRESS_ENV: &str = "SLATE_NTFS_PROGRESS_FILES";
+pub const FILE_PREFIX: &str = "progress_file ";
+
+/// Sample decoded records without extra reads or logging filenames by default.
+pub(crate) struct FileProgress {
+    next: Option<u64>,
+}
+
+impl FileProgress {
+    pub(crate) fn new() -> Self {
+        Self { next: std::env::var_os(FILE_PROGRESS_ENV).map(|_| 0) }
+    }
+
+    pub(crate) fn record(&mut self, number: u64, record: &ntfs_rs::mft::MftRecord<'_>) {
+        if self.next.is_none_or(|next| number < next) {
+            return;
+        }
+        // Show the first names on small volumes too, without flooding the
+        // desktop with one event per record on a large drive.
+        let interval = crate::checker::consistency::PROGRESS_RECORD_INTERVAL;
+        let step = if number < interval { 1 } else { interval };
+        self.next = Some(number.saturating_add(step));
+        let name = record.attributes().flatten().find_map(|attribute| {
+            if attribute.kind != ntfs_rs::mft::ATTR_FILE_NAME {
+                return None;
+            }
+            let parsed = ntfs_rs::filename::FileNameValue::parse(attribute.resident_value().ok()?).ok()?;
+            let units = parsed.name.utf16le.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+            Some(
+                char::decode_utf16(units)
+                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .filter(|c| !c.is_control())
+                    .collect::<String>(),
+            )
+        });
+        let _ = writeln!(io::stderr(), "{FILE_PREFIX}{number} {}", name.as_deref().unwrap_or_default());
+    }
+}
+
 /// Return to the line start and erase it.
 const ERASE_LINE: &str = "\r\x1b[K";
 
